@@ -94,6 +94,7 @@ type Frontend struct {
 	sticky   map[string]stickyInfo // by run ID
 	inflight map[string]*wtItem    // the workflow task in flight, by run ID
 	runs     map[string]*localRun  // runs this process is running, by run ID
+	upd      updNotifier           // update RPCs waiting for a stage
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]
@@ -273,6 +274,7 @@ type wtItem struct {
 // OK is durable.
 type wtResult struct {
 	completed *workflowservice.RespondWorkflowTaskCompletedRequest
+	reply     *workflowservice.RespondWorkflowTaskCompletedResponse // the driver fills it in before ack
 	failed    *workflowservice.RespondWorkflowTaskFailedRequest
 	query     *workflowservice.RespondQueryTaskCompletedRequest
 	timedOut  bool

@@ -144,6 +144,12 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	case *historypb.ExternalWorkflowExecutionCancelRequestedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED
 		e.Attributes = &historypb.HistoryEvent_ExternalWorkflowExecutionCancelRequestedEventAttributes{ExternalWorkflowExecutionCancelRequestedEventAttributes: a}
+	case *historypb.WorkflowExecutionUpdateAcceptedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{WorkflowExecutionUpdateAcceptedEventAttributes: a}
+	case *historypb.WorkflowExecutionUpdateCompletedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{WorkflowExecutionUpdateCompletedEventAttributes: a}
 	default:
 		panic(fmt.Sprintf("newEvent: unsupported attributes %T", attrs))
 	}
@@ -345,6 +351,11 @@ func describe(e *historypb.HistoryEvent) string {
 		return fmt.Sprintf("%d %s(%s to %s)", e.EventId, name, at.GetSignalName(), at.GetWorkflowExecution().GetWorkflowId())
 	case *historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
 		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes.GetWorkflowExecution().GetWorkflowId())
+	case *historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes:
+		at := a.WorkflowExecutionUpdateAcceptedEventAttributes
+		return fmt.Sprintf("%d %s(%s %s)", e.EventId, name, at.GetAcceptedRequest().GetInput().GetName(), at.GetProtocolInstanceId())
+	case *historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.WorkflowExecutionUpdateCompletedEventAttributes.GetMeta().GetUpdateId())
 	}
 	return fmt.Sprintf("%d %s", e.EventId, name)
 }

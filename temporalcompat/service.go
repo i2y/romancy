@@ -74,10 +74,11 @@ func (s *service) RespondWorkflowTaskCompleted(ctx context.Context, req *workflo
 	if it == nil {
 		return nil, serviceerror.NewNotFound("workflow task not found")
 	}
-	if err := respond(ctx, it.result, it.gone, wtResult{completed: req, ack: make(chan error, 1)}, "workflow task"); err != nil {
+	reply := &workflowservice.RespondWorkflowTaskCompletedResponse{}
+	if err := respond(ctx, it.result, it.gone, wtResult{completed: req, reply: reply, ack: make(chan error, 1)}, "workflow task"); err != nil {
 		return nil, err
 	}
-	return &workflowservice.RespondWorkflowTaskCompletedResponse{}, nil
+	return reply, nil
 }
 
 func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowservice.RespondWorkflowTaskFailedRequest) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {

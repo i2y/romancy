@@ -1086,7 +1086,6 @@ func TestQueries(t *testing.T) {
 
 func TestUpdates(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "updates: UpdateWorkflowExecution is not implemented")
 	const wfName = "update-workflow"
 
 	wf := func(ctx workflow.Context) (int, error) {
