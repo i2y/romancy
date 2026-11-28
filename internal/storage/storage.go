@@ -655,6 +655,9 @@ type FileStore interface {
 	// FSList returns objects whose path starts with prefix, ordered by
 	// path. Listing is metadata-only — Data is left nil.
 	FSList(ctx context.Context, prefix string) ([]*FSObject, error)
+
+	// FSListData is FSList with each object's Data.
+	FSListData(ctx context.Context, prefix string) ([]*FSObject, error)
 }
 
 // ActorTask is a claimable unit of work posted to a channel (Vercel

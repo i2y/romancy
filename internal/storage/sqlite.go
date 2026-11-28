@@ -2583,8 +2583,20 @@ func (s *SQLiteStorage) FSDelete(ctx context.Context, path string, expectedVersi
 }
 
 func (s *SQLiteStorage) FSList(ctx context.Context, prefix string) ([]*FSObject, error) {
+	return s.fsList(ctx, prefix, false)
+}
+
+func (s *SQLiteStorage) FSListData(ctx context.Context, prefix string) ([]*FSObject, error) {
+	return s.fsList(ctx, prefix, true)
+}
+
+func (s *SQLiteStorage) fsList(ctx context.Context, prefix string, withData bool) ([]*FSObject, error) {
+	data := "NULL"
+	if withData {
+		data = "data"
+	}
 	rows, err := s.getConn(ctx).QueryContext(ctx,
-		`SELECT path, COALESCE(owner, ''), version FROM actor_fs
+		`SELECT path, COALESCE(owner, ''), `+data+`, version FROM actor_fs
 			WHERE path LIKE ?1 ESCAPE '\' ORDER BY path`,
 		likeEscape(prefix)+"%")
 	if err != nil {
@@ -2594,7 +2606,7 @@ func (s *SQLiteStorage) FSList(ctx context.Context, prefix string) ([]*FSObject,
 	var objs []*FSObject
 	for rows.Next() {
 		var obj FSObject
-		if err := rows.Scan(&obj.Path, &obj.Owner, &obj.Version); err != nil {
+		if err := rows.Scan(&obj.Path, &obj.Owner, &obj.Data, &obj.Version); err != nil {
 			return nil, err
 		}
 		objs = append(objs, &obj)

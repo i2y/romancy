@@ -527,6 +527,9 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 		ParentNamespaceId: a.GetParentWorkflowNamespaceId(),
 		RootExecution:     a.GetRootWorkflowExecution(),
 	}
+	if info.RootExecution == nil { // a run that no parent started is its own root
+		info.RootExecution = info.Execution
+	}
 	ext := &workflowpb.WorkflowExecutionExtendedInfo{}
 	if v.closed != nil {
 		info.Status = closeStatus(v.closed.EventType)

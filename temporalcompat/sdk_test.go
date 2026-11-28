@@ -1369,7 +1369,6 @@ func TestCronSchedule(t *testing.T) {
 
 func TestListAndCountWorkflow(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "visibility: ListWorkflowExecutions is not implemented")
 	const typeA = "list-type-a"
 	const typeB = "list-type-b"
 

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -65,6 +66,10 @@ type Options struct {
 	PollInterval time.Duration
 	// NoSticky sends every workflow task with the full history.
 	NoSticky bool
+	// SearchAttributes are the registered custom search attributes, with
+	// their types (default: DevServerSearchAttributes). A query may also
+	// name an attribute that some run has, whatever its registration.
+	SearchAttributes map[string]enumspb.IndexedValueType
 	// WaitInProcess is how close a timer (or another deadline) must be for
 	// a waiting run to wait for it in the process instead of suspending
 	// (10s). A suspended run comes back half this long before its next
@@ -108,6 +113,9 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.Namespace == "" {
 		opts.Namespace = Namespace
+	}
+	if opts.SearchAttributes == nil {
+		opts.SearchAttributes = DevServerSearchAttributes
 	}
 	if opts.WaitInProcess == 0 {
 		opts.WaitInProcess = 10 * time.Second

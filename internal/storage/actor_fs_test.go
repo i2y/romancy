@@ -98,5 +98,18 @@ func TestStorage_FSList(t *testing.T) {
 		if err != nil || len(lst) != 1 || lst[0].Path != "/shared/a_b/real" {
 			t.Fatalf("escaped _ = %+v, %v", lst, err)
 		}
+		if err := s.FSPut(ctx, "/actor/wf-1/b.txt", []byte("y"), "wf-1", 1); err != nil {
+			t.Fatal(err)
+		}
+		lst, err = s.FSListData(ctx, "/actor/wf-1/")
+		if err != nil || len(lst) != 2 {
+			t.Fatalf("list with data = %d, %v", len(lst), err)
+		}
+		if string(lst[0].Data) != "x" || string(lst[1].Data) != "y" || lst[1].Version != 2 || lst[1].Owner != "wf-1" {
+			t.Fatalf("with data = %+v, %+v", lst[0], lst[1])
+		}
+		if lst, err = s.FSListData(ctx, "/shared/a_b/"); err != nil || len(lst) != 1 || string(lst[0].Data) != "x" {
+			t.Fatalf("escaped _ with data = %+v, %v", lst, err)
+		}
 	})
 }

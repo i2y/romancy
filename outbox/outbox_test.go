@@ -384,6 +384,10 @@ func (m *mockStorage) FSList(ctx context.Context, prefix string) ([]*storage.FSO
 	return nil, nil
 }
 
+func (m *mockStorage) FSListData(ctx context.Context, prefix string) ([]*storage.FSObject, error) {
+	return nil, nil
+}
+
 func (m *mockStorage) PutBlob(ctx context.Context, hash string, data []byte, createdBy string) error {
 	return nil
 }
