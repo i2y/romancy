@@ -66,6 +66,24 @@ func TestRunTimeoutFailsAStartedTask(t *testing.T) {
 	requireForceClosed(t, events[3], 2, 3)
 }
 
+// TestRunTimeoutKeepsTheInputsOfAnUntakenRetry: the inputs that came while a
+// transient retry waited for a worker are written; the retry is not.
+func TestRunTimeoutKeepsTheInputsOfAnUntakenRetry(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "timeout-untaken-retry"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{
+		ID: wfID, TaskQueue: idleTaskQueue, WorkflowRunTimeout: 1500 * time.Millisecond, WorkflowTaskTimeout: 10 * time.Second,
+	}, "timeout-workflow")
+	h.fail(h.poll(1))
+	if err := h.signal(wfID, "s"); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	requireHistory(t, "after the timeout", waitClosed(t, e, wfID, run.GetRunID()),
+		evStarted, evWTSched, evWTStarted, evWTFailed, evSignaled, evTimedOut)
+}
+
 // TestRunTimeoutDropsATransientTask: a transient retry that a worker has
 // when the run times out leaves no events, as on a Temporal server.
 func TestRunTimeoutDropsATransientTask(t *testing.T) {

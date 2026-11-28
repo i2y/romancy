@@ -1001,7 +1001,8 @@ func (r *run) forceClosed(b *wtBuild, taken, speculative bool) ([]*historypb.His
 	evs := []*historypb.HistoryEvent{}
 	switch {
 	case r.wtAttempt > 1:
-		evs = append(evs, b.late...)
+		// What came before its scheduled event, which is not written.
+		evs = append(evs, b.events[:len(b.carry)+len(b.late)]...)
 	case !taken && speculative:
 	case !taken:
 		evs = append(evs, b.events[:len(b.events)-1]...)
