@@ -1,6 +1,6 @@
 module github.com/i2y/romancy
 
-go 1.24.3
+go 1.26.0
 
 require (
 	github.com/cloudevents/sdk-go/v2 v2.16.2

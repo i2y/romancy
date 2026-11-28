@@ -9,7 +9,7 @@ run:
   # Include test files
   tests: true
   # Go version
-  go: "1.24"
+  go: "1.26"
 
 linters:
   # Use standard as default (enables commonly used linters)

@@ -7,7 +7,7 @@ This guide explains how to set up and use the Tilt-based development environment
 
 ## Prerequisites
 
-- Go 1.24+
+- Go 1.26+
 - Docker (OrbStack recommended)
 - [Tilt](https://tilt.dev/)
 

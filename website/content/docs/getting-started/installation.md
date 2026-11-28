@@ -7,7 +7,7 @@ This guide will help you install Romancy and set up your development environment
 
 ## Prerequisites
 
-- **Go 1.24 or higher**
+- **Go 1.26 or higher**
 
 ## Installing Romancy
 
