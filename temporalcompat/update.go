@@ -317,12 +317,10 @@ func admitIn(tx context.Context, st storage.Storage, ns, runID string, upd *upda
 // does, and fills in what it fills in: an update ID, the wait stage
 // ACCEPTED.
 func validateUpdate(req *workflowservice.UpdateWorkflowExecutionRequest) error {
-	switch exec := req.GetWorkflowExecution(); {
-	case exec == nil:
-		return serviceerror.NewInvalidArgument("Execution is not set on request.")
-	case exec.GetWorkflowId() == "":
-		return serviceerror.NewInvalidArgument("WorkflowId is not set on request.")
-	case req.GetRequest().GetMeta() == nil:
+	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
+		return err
+	}
+	if req.GetRequest().GetMeta() == nil {
 		return serviceerror.NewInvalidArgument("Update meta is not set on request.")
 	}
 	if meta := req.GetRequest().GetMeta(); meta.GetUpdateId() == "" {

@@ -397,7 +397,7 @@ func TestWorkflowExecutionHistoryReverseAdmin(t *testing.T) {
 	defer cancel()
 	_, err := ws.GetWorkflowExecutionHistoryReverse(ctx, &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
 		Namespace: temporalcompat.Namespace,
-		Execution: &commonpb.WorkflowExecution{WorkflowId: "missing", RunId: "missing"},
+		Execution: &commonpb.WorkflowExecution{WorkflowId: "missing", RunId: uuid.NewString()},
 	})
 	requireNotFound(t, err, "reverse history of an unknown execution")
 }
@@ -477,5 +477,5 @@ func TestDeleteWorkflowExecutionAdmin(t *testing.T) {
 	requireNotFound(t, describeExecution(openID, openRun.GetRunID()), "describe deleted open run")
 	requireNotFound(t, history(openID, openRun.GetRunID()), "history of deleted open run")
 
-	requireNotFound(t, deleteExecution("missing", "missing"), "delete an unknown run")
+	requireNotFound(t, deleteExecution("missing", uuid.NewString()), "delete an unknown run")
 }

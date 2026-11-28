@@ -154,6 +154,12 @@ func (s *service) ShutdownWorker(_ context.Context, req *workflowservice.Shutdow
 }
 
 func (s *service) ResetStickyTaskQueue(_ context.Context, req *workflowservice.ResetStickyTaskQueueRequest) (*workflowservice.ResetStickyTaskQueueResponse, error) {
+	if err := validateExecution(req.GetExecution()); err != nil {
+		return nil, err
+	}
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
 	s.f.forgetSticky(req.GetExecution().GetRunId())
 	return &workflowservice.ResetStickyTaskQueueResponse{}, nil
 }
@@ -174,10 +180,10 @@ func errInvalid(format string, a ...any) error {
 }
 
 func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservice.StartWorkflowExecutionRequest) (*workflowservice.StartWorkflowExecutionResponse, error) {
-	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+	if err := validateStart(req); err != nil {
 		return nil, err
 	}
-	if err := validateStart(req); err != nil {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
 	var res startResult
@@ -195,35 +201,12 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	}, nil
 }
 
-// validateStart checks a start request as a Temporal server's frontend
-// does (not its retry policy, cron schedule or timeouts).
-func validateStart(req *workflowservice.StartWorkflowExecutionRequest) error {
-	reuse, conflict := req.GetWorkflowIdReusePolicy(), req.GetWorkflowIdConflictPolicy()
-	switch {
-	case req.GetWorkflowId() == "":
-		return serviceerror.NewInvalidArgument("WorkflowId is not set on request.")
-	case req.GetCronSchedule() != "" && req.GetWorkflowStartDelay() != nil:
-		return serviceerror.NewInvalidArgument("CronSchedule and WorkflowStartDelay may not be used together.")
-	case req.GetWorkflowType().GetName() == "":
-		return serviceerror.NewInvalidArgument("WorkflowType is not set on request.")
-	case req.GetTaskQueue() == nil:
-		return serviceerror.NewInvalidArgument("taskQueue is not set")
-	case req.GetTaskQueue().GetName() == "":
-		return serviceerror.NewInvalidArgument("missing task queue name")
-	case conflict != enumspb.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED && reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING: //nolint:staticcheck // deprecated, still sent by older clients
-		return serviceerror.NewInvalidArgument("Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy")
-	case conflict == enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING && reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE:
-		return serviceerror.NewInvalidArgument("Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING")
-	}
-	return nil
-}
-
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {
-	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+	if err := validateSignalWithStart(req); err != nil {
 		return nil, err
 	}
-	if req.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL {
-		return nil, errInvalid("SignalWithStart does not take WorkflowIdConflictPolicy FAIL")
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
 	}
 	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
 	start := &workflowservice.StartWorkflowExecutionRequest{
@@ -371,28 +354,57 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 // run the request names, or NotFound: no such workflow, or its run (the one
 // named, or the current one) closed.
 func (f *Frontend) openRun(tx context.Context, exec *commonpb.WorkflowExecution) (*wfRecord, int64, error) {
-	st := f.app.Storage()
-	rec, version, err := lockRecord[wfRecord](tx, st, wfPath(f.opts.Namespace, exec.GetWorkflowId()))
+	rec, version, open, err := f.findRun(tx, exec)
 	if err != nil {
 		return nil, 0, err
 	}
+	if !open {
+		return nil, 0, errWorkflowCompleted()
+	}
+	return rec, version, nil
+}
+
+// findRun takes the workflow ID's record lock in tx and reports whether the
+// run the request names (or the current one) is open. Only the current run
+// can be: rec is the workflow ID's record. A run that does not exist is
+// NotFound.
+func (f *Frontend) findRun(tx context.Context, exec *commonpb.WorkflowExecution) (rec *wfRecord, version int64, open bool, err error) {
+	st := f.app.Storage()
+	rec, version, err = lockRecord[wfRecord](tx, st, wfPath(f.opts.Namespace, exec.GetWorkflowId()))
+	if err != nil {
+		return nil, 0, false, err
+	}
 	if rec == nil {
-		return nil, 0, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
+		return nil, 0, false, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
 	}
 	if run := exec.GetRunId(); run != "" && run != rec.RunID {
 		rr, err := readRecord[runRecord](tx, st, runPath(f.opts.Namespace, run))
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if rr == nil || rr.WorkflowID != exec.GetWorkflowId() {
-			return nil, 0, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", exec.GetWorkflowId(), run)
+			return nil, 0, false, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", exec.GetWorkflowId(), run)
 		}
-		return nil, 0, serviceerror.NewNotFound("workflow execution already completed")
+		return rec, version, false, nil
 	}
-	if !rec.Open {
-		return nil, 0, serviceerror.NewNotFound("workflow execution already completed")
+	return rec, version, rec.Open, nil
+}
+
+// chainRun is the execution a cancel or terminate request names. With the
+// first run of a chain, it is the workflow ID's current run, whatever run
+// ID the request has, as on a Temporal server; the caller checks that the
+// current run belongs to that chain.
+func chainRun(exec *commonpb.WorkflowExecution, firstRunID string) *commonpb.WorkflowExecution {
+	if firstRunID == "" {
+		return exec
 	}
-	return rec, version, nil
+	return &commonpb.WorkflowExecution{WorkflowId: exec.GetWorkflowId()}
+}
+
+// errNotInChain is the error for a current run that is not of the chain a
+// request names.
+func errNotInChain() error {
+	return serviceerror.NewNotFound("workflow execution not found")
 }
 
 // send puts a message into the inbox of the open run a request names.
@@ -415,6 +427,15 @@ func (f *Frontend) send(ctx context.Context, exec *commonpb.WorkflowExecution, m
 }
 
 func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowservice.SignalWorkflowExecutionRequest) (*workflowservice.SignalWorkflowExecutionResponse, error) {
+	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
+		return nil, err
+	}
+	if err := validateSignalName(req.GetSignalName()); err != nil {
+		return nil, err
+	}
+	if len(req.GetRequestId()) > maxIDLength {
+		return nil, serviceerror.NewInvalidArgument("RequestId length exceeds limit.")
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -425,13 +446,39 @@ func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowserv
 	return &workflowservice.SignalWorkflowExecutionResponse{}, nil
 }
 
+// RequestCancelWorkflowExecution puts a cancel request into the run's
+// inbox. As on a Temporal server, a request for a run that has closed
+// succeeds and changes nothing, and so does a second request (the run adds
+// no second event).
 func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workflowservice.RequestCancelWorkflowExecutionRequest) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
+	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	first := req.GetFirstExecutionRunId()
+	exec := chainRun(req.GetWorkflowExecution(), first)
 	m := InboxMessage{Kind: "cancel", Identity: req.GetIdentity(), Reason: req.GetReason()}
-	if err := s.f.send(ctx, req.GetWorkflowExecution(), m); err != nil {
+	var sent *sentMessage
+	err := s.f.inTx(ctx, func(tx context.Context) error {
+		sent = nil
+		rec, _, open, err := s.f.findRun(tx, exec)
+		if err != nil || !open {
+			return err
+		}
+		if first != "" && rec.FirstRunID != first {
+			return errNotInChain()
+		}
+		id, data, err := publishInbox(tx, s.store(), rec.RunID, m)
+		sent = &sentMessage{runID: rec.RunID, id: id, data: data}
+		return err
+	})
+	if err != nil {
 		return nil, err
+	}
+	if sent != nil {
+		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
 	}
 	return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil
 }
@@ -442,14 +489,22 @@ func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workf
 // the process) or when it records its next round and finds the workflow
 // ID's record changed.
 func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflowservice.TerminateWorkflowExecutionRequest) (*workflowservice.TerminateWorkflowExecutionResponse, error) {
+	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	first := req.GetFirstExecutionRunId()
+	exec := chainRun(req.GetWorkflowExecution(), first)
 	var runID string
 	err := s.f.inTx(ctx, func(tx context.Context) error {
-		rec, version, err := s.f.openRun(tx, req.GetWorkflowExecution())
+		rec, version, err := s.f.openRun(tx, exec)
 		if err != nil {
 			return err
+		}
+		if first != "" && rec.FirstRunID != first {
+			return errNotInChain()
 		}
 		if err := s.f.terminateIn(tx, rec, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
 			return err
@@ -466,6 +521,9 @@ func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflows
 }
 
 func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+	if err := validateExecution(req.GetExecution()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -512,6 +570,9 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 
 func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowservice.DescribeWorkflowExecutionRequest) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
+	if err := validateExecution(req.GetExecution()); err != nil {
 		return nil, err
 	}
 	v, err := s.f.view(ctx, req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId())

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -111,9 +110,6 @@ func checkStartOp(req *workflowservice.StartWorkflowExecutionRequest) error {
 		return serviceerror.NewInvalidArgument("RequestEagerExecution is not supported.")
 	case req.GetWorkflowStartDelay().AsDuration() > 0:
 		return serviceerror.NewInvalidArgument("WorkflowStartDelay is not supported.")
-	}
-	if req.RequestId == "" {
-		req.RequestId = uuid.NewString()
 	}
 	return nil
 }

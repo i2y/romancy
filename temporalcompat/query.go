@@ -42,11 +42,17 @@ func queryFirstTaskWait(ctx context.Context) time.Duration {
 
 func (s *service) QueryWorkflow(ctx context.Context, req *workflowservice.QueryWorkflowRequest) (*workflowservice.QueryWorkflowResponse, error) {
 	f := s.f
-	if err := f.checkNamespace(req.GetNamespace()); err != nil {
+	if err := validateExecution(req.GetExecution()); err != nil {
 		return nil, err
 	}
-	if req.GetQuery().GetQueryType() == "" {
-		return nil, errInvalid("query type is not set")
+	switch {
+	case req.GetQuery() == nil:
+		return nil, serviceerror.NewInvalidArgument("WorkflowQuery is not set on request.")
+	case req.GetQuery().GetQueryType() == "":
+		return nil, serviceerror.NewInvalidArgument("QueryType is not set on request.")
+	}
+	if err := f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
 	}
 	wfID, runID := req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId()
 	if runID == "" {

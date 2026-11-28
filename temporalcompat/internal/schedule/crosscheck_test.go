@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robfig/cron"
+	"github.com/robfig/cron/v3"
 	schedulepb "go.temporal.io/api/schedule/v1"
 )
 
@@ -18,12 +18,11 @@ var crossCheckCrons = []string{
 }
 
 // TestNextMatchesRobfigCron compares Next with another implementation of
-// five-field cron strings, in UTC and in zones with daylight saving time on
-// both sides of UTC. robfig/cron v1 misreads zones with half-hour offsets
-// (it truncates to whole hours of UTC), so those are checked against brute
-// force below.
+// five-field cron strings (robfig/cron v3, which a Temporal server uses for
+// cron workflows), in UTC, in zones with daylight saving time on both sides
+// of UTC, and in zones with offsets of 30 and 45 minutes.
 func TestNextMatchesRobfigCron(t *testing.T) {
-	for _, tz := range []string{"UTC", "Europe/Berlin", "America/New_York", "Australia/Sydney", "Asia/Tokyo"} {
+	for _, tz := range []string{"UTC", "Europe/Berlin", "America/New_York", "Australia/Sydney", "Asia/Tokyo", "Asia/Kolkata", "Australia/Adelaide", "Asia/Kathmandu"} {
 		loc, err := time.LoadLocation(tz)
 		if err != nil {
 			t.Fatal(err)
@@ -33,7 +32,7 @@ func TestNextMatchesRobfigCron(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", expr, err)
 			}
-			theirs, err := cron.ParseStandard(expr) // v1 reads the clock in the zone of the time it is given
+			theirs, err := cron.ParseStandard(expr) // it reads the clock in the zone of the time it is given
 			if err != nil {
 				t.Fatalf("%s: %v", expr, err)
 			}

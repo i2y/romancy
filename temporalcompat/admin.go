@@ -193,6 +193,9 @@ type reverseHistoryToken struct {
 }
 
 func (s *service) GetWorkflowExecutionHistoryReverse(ctx context.Context, req *workflowservice.GetWorkflowExecutionHistoryReverseRequest) (*workflowservice.GetWorkflowExecutionHistoryReverseResponse, error) {
+	if err := validateExecution(req.GetExecution()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -247,14 +250,14 @@ func (s *service) GetWorkflowExecutionHistoryReverse(ctx context.Context, req *w
 }
 
 func (s *service) DeleteWorkflowExecution(ctx context.Context, req *workflowservice.DeleteWorkflowExecutionRequest) (*workflowservice.DeleteWorkflowExecutionResponse, error) {
+	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
 	exec := req.GetWorkflowExecution()
 	wfID := exec.GetWorkflowId()
-	if wfID == "" {
-		return nil, errInvalid("workflow ID is required")
-	}
 	ns := s.f.opts.Namespace
 	err := s.f.inTx(ctx, func(tx context.Context) error {
 		st := s.store()
