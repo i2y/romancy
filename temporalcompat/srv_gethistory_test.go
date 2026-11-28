@@ -20,7 +20,6 @@ import (
 )
 
 func TestSrvGetHistoryGetWorkflowExecutionHistory_All(t *testing.T) {
-	t.Skip("temporalcompat: GetWorkflowExecutionHistory returns no next page token for an open workflow")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

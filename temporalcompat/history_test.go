@@ -1,0 +1,230 @@
+package temporalcompat_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+
+	"github.com/i2y/romancy/temporalcompat"
+)
+
+// historyRead is a GetWorkflowExecutionHistory request.
+type historyRead struct {
+	runID     string
+	size      int32
+	token     []byte
+	longPoll  bool
+	closeOnly bool
+}
+
+func (h *handWorker) readHistory(ctx context.Context, wfID string, r historyRead) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+	filter := enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT
+	if r.closeOnly {
+		filter = enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT
+	}
+	return h.ws.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: temporalcompat.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+		MaximumPageSize: r.size, NextPageToken: r.token, WaitNewEvent: r.longPoll, HistoryEventFilterType: filter,
+	})
+}
+
+func markerCommand(name string) *commandpb.Command {
+	return &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
+		Attributes: &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{
+			MarkerName: name,
+		}},
+	}
+}
+
+// TestHistoryPages: as on a Temporal server, a history read hands out at
+// most MaximumPageSize events (256 at most, and by default) with a token
+// for the rest, and the last page has none.
+func TestHistoryPages(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-pages"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	markers := make([]*commandpb.Command, 300)
+	for i := range markers {
+		markers[i] = markerCommand(fmt.Sprintf("m%d", i))
+	}
+	if err := h.complete(h.poll(1), markers...); err != nil {
+		t.Fatalf("record the markers: %v", err)
+	}
+	full := collectHistory(t, e.client, wfID, run.GetRunID())
+	if len(full) != 304 {
+		t.Fatalf("the history has %d events, want 304", len(full))
+	}
+	for _, c := range []struct {
+		size  int32
+		pages []int
+	}{
+		{size: 0, pages: []int{256, 48}},
+		{size: 1000, pages: []int{256, 48}},
+		{size: 100, pages: []int{100, 100, 100, 4}},
+	} {
+		var got []*historypb.HistoryEvent
+		var sizes []int
+		var token []byte
+		for {
+			resp, err := h.readHistory(h.ctx, wfID, historyRead{size: c.size, token: token})
+			if err != nil {
+				t.Fatalf("read page %d of size %d: %v", len(sizes)+1, c.size, err)
+			}
+			got = append(got, resp.GetHistory().GetEvents()...)
+			sizes = append(sizes, len(resp.GetHistory().GetEvents()))
+			if token = resp.GetNextPageToken(); token == nil {
+				break
+			}
+		}
+		if !slices.Equal(sizes, c.pages) {
+			t.Fatalf("pages of size %d hold %v events, want %v", c.size, sizes, c.pages)
+		}
+		for i, ev := range full {
+			if got[i].GetEventId() != ev.GetEventId() || got[i].GetEventType() != ev.GetEventType() {
+				t.Fatalf("pages of size %d: event %d is %d %v, want %d %v", c.size, i, got[i].GetEventId(), got[i].GetEventType(), ev.GetEventId(), ev.GetEventType())
+			}
+		}
+	}
+}
+
+// TestHistoryLongPoll: as on a Temporal server, the last page of a long
+// poll of an open run has a token (a read that is not a long poll has
+// none), a long poll with it waits for the next event, and the page with
+// the close has none.
+func TestHistoryLongPoll(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-long-poll"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	first, err := h.readHistory(h.ctx, wfID, historyRead{longPoll: true})
+	if err != nil {
+		t.Fatalf("first long poll: %v", err)
+	}
+	requireHistory(t, "the first page", first.GetHistory().GetEvents(), evStarted, evWTSched)
+	if first.GetNextPageToken() == nil {
+		t.Fatal("the long poll of an open run has no token")
+	}
+	if plain, err := h.readHistory(h.ctx, wfID, historyRead{}); err != nil || plain.GetNextPageToken() != nil {
+		t.Fatalf("a read that is not a long poll: token %q, err %v; want no token", plain.GetNextPageToken(), err)
+	}
+
+	signaled := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		signaled <- e.client.SignalWorkflow(h.ctx, wfID, "", "s", nil)
+	}()
+	start := time.Now()
+	next, err := h.readHistory(h.ctx, wfID, historyRead{token: first.GetNextPageToken(), longPoll: true})
+	if err != nil {
+		t.Fatalf("second long poll: %v", err)
+	}
+	if err := <-signaled; err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	if waited := time.Since(start); waited < 250*time.Millisecond {
+		t.Fatalf("the long poll returned after %v, before the signal", waited)
+	}
+	requireHistory(t, "the next page", next.GetHistory().GetEvents(), evSignaled)
+	if id := next.GetHistory().GetEvents()[0].GetEventId(); id != 3 {
+		t.Fatalf("the signal is event %d, want 3", id)
+	}
+	if next.GetNextPageToken() == nil {
+		t.Fatal("the second long poll has no token")
+	}
+
+	if err := e.client.TerminateWorkflow(h.ctx, wfID, run.GetRunID(), "over"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	last, err := h.readHistory(h.ctx, wfID, historyRead{token: next.GetNextPageToken(), longPoll: true})
+	if err != nil {
+		t.Fatalf("last long poll: %v", err)
+	}
+	requireHistory(t, "the last page", last.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED)
+	if last.GetNextPageToken() != nil {
+		t.Fatal("the page with the close has a token")
+	}
+}
+
+// TestHistoryPageTokenErrors: the server's answers to a token it cannot read
+// and to one of another run; a request that names no run reads the
+// token's.
+func TestHistoryPageTokenErrors(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-page-token"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	_, err := h.readHistory(h.ctx, wfID, historyRead{token: []byte("not a token")})
+	requireInvalidArgumentMessage(t, "an unreadable token", err, "Invalid NextPageToken.")
+	first, err := h.readHistory(h.ctx, wfID, historyRead{size: 1})
+	if err != nil || first.GetNextPageToken() == nil {
+		t.Fatalf("first page: token %q, err %v; want a token", first.GetNextPageToken(), err)
+	}
+	_, err = h.readHistory(h.ctx, wfID, historyRead{runID: "3a0b6e4c-1f2d-4c5b-9e8f-7a6b5c4d3e2f", token: first.GetNextPageToken()})
+	requireInvalidArgumentMessage(t, "another run's token", err, "RunId in the request does not match the NextPageToken.")
+	rest, err := h.readHistory(h.ctx, wfID, historyRead{token: first.GetNextPageToken()})
+	if err != nil {
+		t.Fatalf("the rest: %v", err)
+	}
+	requireHistory(t, "the rest", rest.GetHistory().GetEvents(), evWTSched)
+}
+
+// TestHistoryCloseEventWaitsForTheClose: as on a Temporal server, which
+// asks for an event past the last there can be (EndEventID), a read of the
+// close event of an open run waits for the close, a long poll or not: a
+// request whose deadline comes first runs out.
+func TestHistoryCloseEventWaitsForTheClose(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-close-event"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	ctx, cancel := context.WithTimeout(h.ctx, 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := h.readHistory(ctx, wfID, historyRead{closeOnly: true})
+	var deadline *serviceerror.DeadlineExceeded
+	if !errors.As(err, &deadline) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read of an open run's close event: %v, want DeadlineExceeded", err)
+	}
+	if waited := time.Since(start); waited < 400*time.Millisecond {
+		t.Fatalf("the read returned after %v", waited)
+	}
+
+	terminated := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		terminated <- e.client.TerminateWorkflow(h.ctx, wfID, run.GetRunID(), "over")
+	}()
+	resp, err := h.readHistory(h.ctx, wfID, historyRead{closeOnly: true})
+	if err != nil {
+		t.Fatalf("read the close event: %v", err)
+	}
+	if err := <-terminated; err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	requireHistory(t, "the close event", resp.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED)
+	if resp.GetNextPageToken() != nil {
+		t.Fatal("the close event has a token")
+	}
+}

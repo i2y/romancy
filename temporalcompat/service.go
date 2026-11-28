@@ -845,42 +845,104 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	exec := req.GetExecution()
-	if exec.GetRunId() == "" {
+	wfID, runID := req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId()
+	var tok *historyToken
+	if b := req.GetNextPageToken(); len(b) > 0 {
+		t, err := decodeHistoryToken(b)
+		if err != nil {
+			return nil, serviceerror.NewInvalidArgument("Invalid NextPageToken.")
+		}
+		if runID != "" && t.RunID != "" && runID != t.RunID {
+			return nil, serviceerror.NewInvalidArgument("RunId in the request does not match the NextPageToken.")
+		}
+		if t.RunID != "" {
+			runID = t.RunID // the pages follow the run of the first one
+		}
+		tok = t
+	}
+	if runID == "" {
 		// A long poll follows the run that is current now.
-		runID, err := s.f.currentRun(ctx, exec.GetWorkflowId())
+		current, err := s.f.currentRun(ctx, wfID)
 		if err != nil {
 			return nil, err
 		}
-		exec = &commonpb.WorkflowExecution{WorkflowId: exec.GetWorkflowId(), RunId: runID}
+		runID = current
 	}
-	closeOnly := req.GetHistoryEventFilterType() == enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT
-	if !closeOnly {
-		// As on a Temporal server, the history has what the requests that
-		// returned before this one wrote.
-		s.f.awaitSettled(ctx, exec.GetRunId())
+	if req.GetHistoryEventFilterType() == enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT {
+		return s.closeEvent(ctx, wfID, runID, req.GetWaitNewEvent())
 	}
+	// As on a Temporal server, the history has what the requests that
+	// returned before this one wrote.
+	s.f.awaitSettled(ctx, runID)
+	events, open, err := s.f.historyNow(ctx, wfID, runID)
+	if err != nil {
+		return nil, err
+	}
+	longPoll := req.GetWaitNewEvent()
+	running := false // whether the run was open when looked at now
+	switch {
+	case tok == nil:
+		running = open
+		tok = &historyToken{RunID: runID, First: 1, Next: nextEventID(events), Running: open}
+	case !tok.Paging && longPoll && tok.Running:
+		// A long poll waits, at most pollWait, for an event after the
+		// ones handed out, or the close.
+		deadline := time.Now().Add(pollWait)
+		for open && nextEventID(events) <= tok.Next && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+			if events, open, err = s.f.historyNow(ctx, wfID, runID); err != nil {
+				return nil, err
+			}
+		}
+		running = open
+		tok.First, tok.Next, tok.Running = tok.Next, nextEventID(events), open
+	}
+	resp := &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: []*historypb.HistoryEvent{}}}
+	if tok.First >= tok.Next {
+		if !running {
+			tok = nil
+		}
+	} else {
+		page, more := historyPage(events, tok.First, tok.Next, historyPageSize(req.GetMaximumPageSize()))
+		resp.History.Events = page
+		switch {
+		case more:
+			tok.First, tok.Paging = page[len(page)-1].GetEventId()+1, true
+		case !tok.Running || !longPoll:
+			tok = nil
+		default:
+			tok.Paging = false // the next long poll waits for what comes after Next
+		}
+	}
+	if tok != nil {
+		resp.NextPageToken = tok.encode()
+	}
+	return resp, nil
+}
+
+// closeEvent is a read of the close event only. As on a Temporal server,
+// it waits for the close, for at most pollWait, even when it is not a long
+// poll; a long poll that finds the run open gets a token to wait again.
+func (s *service) closeEvent(ctx context.Context, wfID, runID string, longPoll bool) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
 	deadline := time.Now().Add(pollWait)
 	for {
-		v, err := s.f.view(ctx, exec.GetWorkflowId(), exec.GetRunId())
+		v, err := s.f.view(ctx, wfID, runID)
 		if err != nil {
 			return nil, err
 		}
-		switch {
-		case !closeOnly:
-			// The history of an open run has the events of the workflow
-			// task in flight. The worker of this process asks for them
-			// while it handles the task (a sticky cache miss).
-			if v.closed == nil {
-				if full := s.f.inflightHistory(exec.GetRunId()); full != nil {
-					return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: full}}, nil
-				}
-			}
-			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: v.events}}, nil
-		case v.closed != nil:
+		if v.closed != nil {
 			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: []*historypb.HistoryEvent{v.closed}}}, nil
-		case !req.GetWaitNewEvent() || !time.Now().Before(deadline):
-			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{}, NextPageToken: []byte("wait")}, nil
+		}
+		if !time.Now().Before(deadline) {
+			resp := &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{}}
+			if longPoll {
+				resp.NextPageToken = (&historyToken{RunID: runID, Running: true}).encode()
+			}
+			return resp, nil
 		}
 		select {
 		case <-ctx.Done():
