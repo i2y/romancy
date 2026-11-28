@@ -555,6 +555,13 @@ func TestDescribeParentRootAndPendingChildren(t *testing.T) {
 	})
 	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "desc-top"}, "desc-top-wf")
 	waitForStatus(t, e, "desc-grandchild", enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	// A parent records its child's start after the child is created, on a
+	// Temporal server too (the transfer task's RecordChildExecutionStarted):
+	// the grandchild can run before then.
+	waitForCondition(t, "the top's record of the child's start", 10*time.Second, func() (bool, error) {
+		p := describeRaw(t, e, "desc-top", "").GetPendingChildren()
+		return len(p) == 1 && p[0].GetRunId() != "", nil
+	})
 
 	ctx, cancel := rpcCtx(5 * time.Second)
 	defer cancel()
