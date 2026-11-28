@@ -1195,7 +1195,7 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 		e := newEvent(term.At, &historypb.WorkflowExecutionTerminatedEventAttributes{
 			Reason: term.Reason, Identity: term.Identity, Details: payloads(term.Details),
 		})
-		e.EventId = last.EventId + 1
+		e.EventId, e.TaskId = last.EventId+1, term.TaskID
 		v.events = append(v.events, e)
 		v.closed = e
 	}

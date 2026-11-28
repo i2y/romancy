@@ -44,6 +44,9 @@ type StartInput struct {
 	UserMetadata json.RawMessage `json:"user_metadata,omitempty"`
 	// RequestID is the start request's ID (Describe's RequestIdInfos).
 	RequestID string `json:"request_id,omitempty"`
+	// TaskID is event 1's TaskId (nextTaskID), given when the run is
+	// created.
+	TaskID int64 `json:"task_id,omitempty"`
 }
 
 // Output is the romancy output of a Temporal run.
@@ -727,6 +730,7 @@ func (r *run) layout(b *wtBuild) {
 	id := r.nextID + int64(len(b.carry))
 	sched := proto.Clone(b.sched).(*historypb.HistoryEvent)
 	events := slices.Clone(b.carry)
+	lateAt := len(events)
 	if b.afterLate {
 		events = append(events, r.numbered(b.late, id)...)
 		id += int64(len(b.late))
@@ -735,10 +739,23 @@ func (r *run) layout(b *wtBuild) {
 	} else {
 		sched.EventId = id
 		events = append(events, sched)
+		lateAt++
 		events = append(events, r.numbered(b.late, id+1)...)
 		id += int64(len(b.late))
 	}
 	id++
+	// The events written before the task starts take their TaskIds now, in
+	// order, before a reader sees them; a late input keeps its TaskId when
+	// the next layout numbers it again.
+	for i, e := range events {
+		if e.TaskId != 0 || (e == sched && !b.written()) {
+			continue
+		}
+		e.TaskId = nextTaskID()
+		if j := i - lateAt; j >= 0 && j < len(b.late) {
+			b.late[j].TaskId = e.TaskId
+		}
+	}
 	size, count := r.histBytes, id
 	for _, e := range events {
 		size += eventBytes(e)
@@ -1700,6 +1717,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 	a.Attempt, a.TaskQueue = 1, tr.tq
 	b.sched = sched
 	r.layout(b)
+	b.sched.TaskId = nextTaskID() // the start writes it, after the late inputs
 	msgs, err := r.updateMessages(b.started.EventId)
 	if err != nil {
 		return err
@@ -2174,6 +2192,7 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 // task did to updates; the unhandled round does nothing to them.
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
+	events, unhandled = withTaskIDs(events), withTaskIDs(unhandled)
 	unstuck, stickyTimeout, attempt := r.taskUnstuck, r.stickyTimeout, r.roundAttempt
 	r.taskUnstuck, r.stickyTimeout, r.roundAttempt = false, 0, 0
 	if sticky == "" {

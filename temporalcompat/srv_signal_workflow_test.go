@@ -1079,7 +1079,6 @@ CheckHistoryLoopForCancelSent:
 }
 
 func TestSrvSignalWorkflowSignalExternalWorkflowCommand_SignalSelf(t *testing.T) {
-	t.Skip("temporalcompat: SignalExternalWorkflowExecution may signal its own execution")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq")
 

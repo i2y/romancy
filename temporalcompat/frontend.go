@@ -625,6 +625,9 @@ func (it *wtItem) takeLocked(identity, queue string, now *timestamppb.Timestamp)
 		if it.started != nil { // a query task has no events
 			it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
 			it.started.EventTime = now
+			if it.resp.GetAttempt() <= 1 && !it.speculative && it.started.TaskId == 0 {
+				it.started.TaskId = nextTaskID() // written now, unlike a transient or speculative task's
+			}
 		}
 		it.resp.StartedTime = now
 		close(it.taken)

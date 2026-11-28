@@ -228,3 +228,122 @@ func TestHistoryCloseEventWaitsForTheClose(t *testing.T) {
 		t.Fatal("the close event has a token")
 	}
 }
+
+// TestHistoryTaskIDsIncrease: as on a Temporal server, whose events take
+// TaskIds from its shard's sequence as they are written, a run's events
+// have increasing TaskIds: those of its rounds, and those a terminate
+// writes, the task in flight's and the terminated event.
+func TestHistoryTaskIDsIncrease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-task-ids"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the first task: %v", err)
+	}
+	h.signals(wfID, 1)
+	wt := h.poll(1) // in flight when the run is terminated
+	requireTaskIDsIncrease(t, "the task's history", wt.GetHistory().GetEvents())
+	inflight := collectHistory(t, e.client, wfID, run.GetRunID())
+	requireHistory(t, "with the task in flight", inflight, evStarted, evWTSched, evWTStarted, evWTDone, evSignaled, evWTSched, evWTStarted)
+	requireTaskIDsIncrease(t, "with the task in flight", inflight)
+	if err := e.client.TerminateWorkflow(h.ctx, wfID, run.GetRunID(), "over"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	events := collectHistory(t, e.client, wfID, run.GetRunID())
+	requireHistory(t, "at the end", events, evStarted, evWTSched, evWTStarted, evWTDone, evSignaled, evWTSched, evWTStarted, evWTFailed,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED)
+	requireTaskIDsIncrease(t, "at the end", events)
+	for i, ev := range inflight {
+		if events[i].GetTaskId() != ev.GetTaskId() {
+			t.Fatalf("event %d had TaskId %d in flight, %d at the end", ev.GetEventId(), ev.GetTaskId(), events[i].GetTaskId())
+		}
+	}
+}
+
+// TestHistoryTaskIDsOfATransientTask: as on a Temporal server, which writes
+// a later attempt's scheduled and started events only when the attempt
+// completes, the worker gets them without TaskIds, and they take theirs,
+// after the events before them, when they are written.
+func TestHistoryTaskIDsOfATransientTask(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-task-ids-transient"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	h.fail(h.poll(1))
+	wt := h.poll(2)
+	got := wt.GetHistory().GetEvents()
+	requireHistory(t, "the second attempt", got, evStarted, evWTSched, evWTStarted, evWTFailed, evWTSched, evWTStarted)
+	requireTaskIDsIncrease(t, "the second attempt's history", got[:4])
+	for _, ev := range got[4:] {
+		if ev.GetTaskId() != 0 {
+			t.Fatalf("the transient event %d has TaskId %d", ev.GetEventId(), ev.GetTaskId())
+		}
+	}
+	if err := h.complete(wt); err != nil {
+		t.Fatalf("complete the second attempt: %v", err)
+	}
+	events := collectHistory(t, e.client, wfID, run.GetRunID())
+	requireHistory(t, "after the second attempt", events, evStarted, evWTSched, evWTStarted, evWTFailed, evWTSched, evWTStarted, evWTDone)
+	requireTaskIDsIncrease(t, "after the second attempt", events)
+	if err := e.client.TerminateWorkflow(h.ctx, wfID, run.GetRunID(), "over"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+}
+
+// requireTaskIDsIncrease fails unless each event has a TaskId, larger than
+// the one before.
+func requireTaskIDsIncrease(t *testing.T, what string, events []*historypb.HistoryEvent) {
+	t.Helper()
+	var last int64
+	for _, ev := range events {
+		if ev.GetTaskId() <= last {
+			t.Fatalf("%s: event %d has TaskId %d, after %d", what, ev.GetEventId(), ev.GetTaskId(), last)
+		}
+		last = ev.GetTaskId()
+	}
+}
+
+// TestHistoryTaskIDsOfLateInputsStay: as on a Temporal server, which writes
+// an input that comes before a worker takes the task as it comes, the
+// input's TaskId does not change when another one comes, nor when the task
+// is recorded.
+func TestHistoryTaskIDsOfLateInputsStay(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-task-ids-late"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "history-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	waitForCondition(t, "the first task is scheduled", 5*time.Second, func() (bool, error) {
+		return len(collectHistory(t, e.client, wfID, run.GetRunID())) == 2, nil
+	})
+	var reads [][]*historypb.HistoryEvent
+	for n := 3; n <= 4; n++ {
+		if err := h.signal(wfID, "s"); err != nil {
+			t.Fatalf("signal: %v", err)
+		}
+		var events []*historypb.HistoryEvent
+		waitForCondition(t, "the signal shows", 5*time.Second, func() (bool, error) {
+			events = collectHistory(t, e.client, wfID, run.GetRunID())
+			return len(events) == n, nil
+		})
+		requireTaskIDsIncrease(t, "before the task starts", events)
+		reads = append(reads, events)
+	}
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the task: %v", err)
+	}
+	final := collectHistory(t, e.client, wfID, run.GetRunID())
+	requireHistory(t, "after the task", final, evStarted, evWTSched, evSignaled, evSignaled, evWTStarted, evWTDone)
+	requireTaskIDsIncrease(t, "after the task", final)
+	for _, read := range reads {
+		for i, ev := range read {
+			if final[i].GetTaskId() != ev.GetTaskId() {
+				t.Fatalf("event %d had TaskId %d before the task started, %d after it", ev.GetEventId(), ev.GetTaskId(), final[i].GetTaskId())
+			}
+		}
+	}
+}

@@ -434,14 +434,20 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 	timedOut := func(tt enumspb.TimeoutType) (attemptResult, error) {
 		return ended(attemptResult{Kind: "timed_out", TimeoutType: tt}), nil
 	}
+	// The deadlines of the timers: when two are due as the attempt looks, a
+	// Temporal server's timer queue times it out on the earlier one.
 	var startToClose, scheduleToStart, scheduleToClose <-chan time.Time
+	var startToCloseAt, scheduleToStartAt, scheduleToCloseAt time.Time
+	earlier := func(at, than time.Time) bool { return !at.IsZero() && at.Before(than) && !time.Now().Before(at) }
 	if d := attrs.GetScheduleToStartTimeout().AsDuration(); d > 0 {
+		scheduleToStartAt = time.Now().Add(d)
 		t := time.NewTimer(d)
 		defer t.Stop()
 		scheduleToStart = t.C
 	}
 	if d := attrs.GetScheduleToCloseTimeout().AsDuration(); d > 0 {
-		t := time.NewTimer(time.Until(a.scheduledAt.Add(d)))
+		scheduleToCloseAt = a.scheduledAt.Add(d)
+		t := time.NewTimer(time.Until(scheduleToCloseAt))
 		defer t.Stop()
 		scheduleToClose = t.C
 	}
@@ -459,6 +465,7 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 		select {
 		case <-taken:
 			taken, scheduleToStart = nil, nil
+			startToCloseAt = time.Now().Add(attrs.GetStartToCloseTimeout().AsDuration())
 			startToCloseTimer = time.NewTimer(attrs.GetStartToCloseTimeout().AsDuration())
 			startToClose = startToCloseTimer.C
 		case res := <-it.result:
@@ -477,12 +484,24 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			}
 			return out, nil
 		case <-startToClose:
+			if earlier(scheduleToCloseAt, startToCloseAt) {
+				return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE)
+			}
 			return timedOut(enumspb.TIMEOUT_TYPE_START_TO_CLOSE)
 		case <-scheduleToStart:
 			if q.remove(it) {
+				if earlier(scheduleToCloseAt, scheduleToStartAt) {
+					return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE)
+				}
 				return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START)
 			}
 		case <-scheduleToClose:
+			switch {
+			case earlier(startToCloseAt, scheduleToCloseAt):
+				return timedOut(enumspb.TIMEOUT_TYPE_START_TO_CLOSE)
+			case scheduleToStart != nil && earlier(scheduleToStartAt, scheduleToCloseAt) && q.remove(it):
+				return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START)
+			}
 			return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE)
 		case <-tick.C:
 			if hbTimeout > 0 && taken == nil {

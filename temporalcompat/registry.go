@@ -227,6 +227,9 @@ type newRun struct {
 // The run subscribes again when it starts, which keeps this cursor.
 func createRun(tx context.Context, st storage.Storage, nr newRun) error {
 	in := nr.in
+	if in.TaskID == 0 {
+		in.TaskID = nextTaskID() // after the events of the run it follows (record)
+	}
 	data, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -354,6 +357,8 @@ type terminateRecord struct {
 	Identity string          `json:"identity"`
 	Details  json.RawMessage `json:"details,omitempty"`
 	At       time.Time       `json:"at"`
+	// TaskID is the terminated event's TaskId (nextTaskID).
+	TaskID int64 `json:"task_id,omitempty"`
 }
 
 // publishInbox puts a message into a run's inbox, in tx. Waking the run is

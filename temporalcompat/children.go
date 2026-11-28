@@ -295,6 +295,11 @@ func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated i
 			WorkflowExecution: target, InitiatedEventId: initiated, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
 		})
 	}
+	if target.GetWorkflowId() == in.WorkflowID {
+		// As a Temporal server's transfer task (processSignalExecution):
+		// a run's own workflow ID, whatever run the command names.
+		return failed(enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND), nil
+	}
 	rec, version, ok, err := f.openTarget(tx, target)
 	if err != nil {
 		return nil, err
@@ -332,9 +337,15 @@ func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated i
 
 func (f *Frontend) cancelExternal(tx context.Context, in transferIn, initiated int64, a *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
 	target := a.GetWorkflowExecution()
-	runID, ok, err := f.reach(tx, in, target, a.GetChildWorkflowOnly())
-	if err != nil {
-		return nil, err
+	var runID string
+	var ok bool
+	var err error
+	// As a Temporal server's transfer task (processCancelExecution), a
+	// run's own workflow ID is not found, whatever run the command names.
+	if target.GetWorkflowId() != in.WorkflowID {
+		if runID, ok, err = f.reach(tx, in, target, a.GetChildWorkflowOnly()); err != nil {
+			return nil, err
+		}
 	}
 	if !ok {
 		return newEvent(time.Now(), &historypb.RequestCancelExternalWorkflowExecutionFailedEventAttributes{
@@ -410,10 +421,11 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 			return err
 		}
 		if len(held.events) > 0 {
-			term.Events = pj(&historypb.History{Events: held.events})
+			term.Events = pj(&historypb.History{Events: withTaskIDs(held.events)})
 		}
 		historyLength = held.next
 	}
+	term.TaskID = nextTaskID()
 	data, err := json.Marshal(term)
 	if err != nil {
 		return err

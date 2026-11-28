@@ -161,7 +161,7 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 // startedEvent is event 1 of a run.
 func startedEvent(in StartInput, attrs *historypb.WorkflowExecutionStartedEventAttributes) *historypb.HistoryEvent {
 	e := newEvent(in.StartTime, proto.Clone(attrs).(*historypb.WorkflowExecutionStartedEventAttributes))
-	e.EventId = 1
+	e.EventId, e.TaskId = 1, in.TaskID
 	if len(in.UserMetadata) > 0 {
 		md := &sdkpb.UserMetadata{}
 		if err := protojson.Unmarshal(in.UserMetadata, md); err == nil {

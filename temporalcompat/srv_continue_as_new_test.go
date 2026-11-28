@@ -357,7 +357,6 @@ func TestSrvContinueAsNewContinueAsNewRunExecutionTimeout(t *testing.T) {
 }
 
 func TestSrvContinueAsNewWorkflowContinueAsNewTaskID(t *testing.T) {
-	t.Skip("temporalcompat: history event task IDs are zero or not monotonically increasing")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq")
 
