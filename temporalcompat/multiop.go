@@ -59,7 +59,7 @@ func (s *service) ExecuteMultiOperation(ctx context.Context, req *workflowservic
 	}
 	start := proto.Clone(ops[0].GetStartWorkflow()).(*workflowservice.StartWorkflowExecutionRequest)
 	upd := proto.Clone(ops[1].GetUpdateWorkflow()).(*workflowservice.UpdateWorkflowExecutionRequest)
-	if err := checkUpdateWithStart(f, start, upd); err != nil {
+	if err := checkUpdateWithStart(ctx, f, start, upd); err != nil {
 		return nil, err
 	}
 	resp, started, err := f.updateWithStart(ctx, start, upd)
@@ -83,8 +83,8 @@ func (s *service) ExecuteMultiOperation(ctx context.Context, req *workflowservic
 // checkUpdateWithStart checks the operations as a Temporal server's
 // frontend does, and fills in what it fills in: the start's request ID, the
 // update's ID and wait stage.
-func checkUpdateWithStart(f *Frontend, start *workflowservice.StartWorkflowExecutionRequest, upd *workflowservice.UpdateWorkflowExecutionRequest) error {
-	errs := []error{checkStartOp(f, start), checkUpdateOp(upd)}
+func checkUpdateWithStart(ctx context.Context, f *Frontend, start *workflowservice.StartWorkflowExecutionRequest, upd *workflowservice.UpdateWorkflowExecutionRequest) error {
+	errs := []error{checkStartOp(ctx, f, start), checkUpdateOp(upd)}
 	if errs[0] == nil && errs[1] == nil {
 		if start.GetWorkflowId() == upd.GetWorkflowExecution().GetWorkflowId() {
 			return nil
@@ -99,10 +99,17 @@ func checkUpdateWithStart(f *Frontend, start *workflowservice.StartWorkflowExecu
 	return serviceerror.NewMultiOperationExecution(multiOpMessage, errs)
 }
 
-func checkStartOp(f *Frontend, req *workflowservice.StartWorkflowExecutionRequest) error {
+func checkStartOp(ctx context.Context, f *Frontend, req *workflowservice.StartWorkflowExecutionRequest) error {
 	if err := validateStart(req); err != nil {
 		return err
 	}
+	// The start operation uses prepareStartWorkflowRequest, whose search
+	// attribute validation is inside it, before the multi-operation checks.
+	sa, err := f.validateSearchAttributes(ctx, req.GetNamespace(), req.GetSearchAttributes())
+	if err != nil {
+		return err
+	}
+	req.SearchAttributes = sa
 	switch {
 	case req.GetCronSchedule() != "":
 		return serviceerror.NewInvalidArgument("CronSchedule is not allowed.")

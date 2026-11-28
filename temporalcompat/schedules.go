@@ -18,6 +18,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -504,6 +505,55 @@ func (f *Frontend) wakeSchedule(instanceID string) {
 	}
 }
 
+// schedulerNamespaceDivision is the server's scheduler.NamespaceDivision.
+const schedulerNamespaceDivision = "TemporalScheduler"
+
+// scheduleSearchAttributesForValidation is the search attribute map the
+// server's CreateSchedule validates: it adds TemporalNamespaceDivision with
+// payload.EncodeString(scheduler.NamespaceDivision) before unaliasing. The
+// server mutates the request because the scheduler workflow carries the
+// attributes; this frontend keeps the schedule's user-facing attributes in
+// its record instead, so the division is added to a copy only for validation.
+func scheduleSearchAttributesForValidation(attributes *commonpb.SearchAttributes) *commonpb.SearchAttributes {
+	fields := make(map[string]*commonpb.Payload, len(attributes.GetIndexedFields())+1)
+	for name, payload := range attributes.GetIndexedFields() {
+		fields[name] = payload
+	}
+	data, _ := json.Marshal(schedulerNamespaceDivision)
+	fields["TemporalNamespaceDivision"] = &commonpb.Payload{
+		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+		Data:     data,
+	}
+	return &commonpb.SearchAttributes{IndexedFields: fields}
+}
+
+// validateScheduleStartSearchAttributes is the search attribute validation of
+// the server's validateStartWorkflowArgsForSchedule: it unaliases and
+// validates the start action's attributes without writing the unaliased names
+// back, because the eventual start request is validated again then.
+func (f *Frontend) validateScheduleStartSearchAttributes(ctx context.Context, startWorkflow *workflowpb.NewWorkflowExecutionInfo) error {
+	if startWorkflow == nil {
+		return nil
+	}
+	_, err := f.validateSearchAttributes(ctx, f.opts.Namespace, startWorkflow.GetSearchAttributes())
+	return err
+}
+
+// validateScheduleSpecBeforeSearchAttributes compiles a present spec without
+// validating the start action. The server canonicalizes the spec before it
+// validates the schedule's own search attributes, while the action is checked
+// only after them. schedule.New and schedule.Validate compile the spec again
+// at their usual points; a spec that passes here passes there unchanged.
+func validateScheduleSpecBeforeSearchAttributes(sched *schedulepb.Schedule) error {
+	if sched == nil || sched.Spec == nil {
+		return nil
+	}
+	if _, err := schedule.Compile(sched.Spec); err != nil {
+		return fmt.Errorf("invalid schedule: %v", err)
+	}
+	return nil
+}
+
 // --- RPCs -------------------------------------------------------------------------
 
 func (s *service) CreateSchedule(ctx context.Context, req *workflowservice.CreateScheduleRequest) (*workflowservice.CreateScheduleResponse, error) {
@@ -519,9 +569,21 @@ func (s *service) CreateSchedule(ctx context.Context, req *workflowservice.Creat
 		return nil, errInvalid("RequestId is not set on request.")
 	}
 	now := f.scheduleNow()
+	if err := validateScheduleSpecBeforeSearchAttributes(req.GetSchedule()); err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	// CreateSchedule canonicalizes the spec, validates the schedule's own
+	// search attributes (with its namespace division), validates the start
+	// action, and only then measures the scheduler workflow input.
+	if _, err := f.validateSearchAttributes(ctx, f.opts.Namespace, scheduleSearchAttributesForValidation(req.GetSearchAttributes())); err != nil {
+		return nil, err
+	}
 	state, err := schedule.New(f.opts.Namespace, namespaceID(f.opts.Namespace), id, req.GetSchedule(), req.GetInitialPatch(), now)
 	if err != nil {
 		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if err := f.validateScheduleStartSearchAttributes(ctx, req.GetSchedule().GetAction().GetStartWorkflow()); err != nil {
+		return nil, err
 	}
 	// This approximates the size check the server's history ValidateStart
 	// makes on the scheduler workflow input: one payload of the internal
@@ -658,10 +720,21 @@ func (s *service) UpdateSchedule(ctx context.Context, req *workflowservice.Updat
 	if err := f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	// The server's UpdateSchedule validates the replacement before it
-	// measures the update input.
+	// The server's UpdateSchedule canonicalizes the replacement, validates
+	// its own search attributes, validates the start action, and then measures
+	// the update input. Unlike CreateSchedule it adds no namespace division:
+	// the update's attributes are upserted later.
+	if err := validateScheduleSpecBeforeSearchAttributes(req.GetSchedule()); err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if _, err := f.validateSearchAttributes(ctx, f.opts.Namespace, req.GetSearchAttributes()); err != nil {
+		return nil, err
+	}
 	if err := schedule.Validate(req.GetSchedule()); err != nil {
 		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if err := f.validateScheduleStartSearchAttributes(ctx, req.GetSchedule().GetAction().GetStartWorkflow()); err != nil {
+		return nil, err
 	}
 	// This approximates the server's measurement of its internal
 	// FullUpdateRequest proto, as the server's UpdateSchedule does before

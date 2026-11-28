@@ -197,8 +197,9 @@ func approximateSchedulePayloadsSize(sched *schedulepb.Schedule) (int, error) {
 // (frontend.searchAttributesSizeOfValueLimit and
 // frontend.searchAttributesTotalSizeLimit).
 const (
-	searchAttributeValueLimit  = 2 * 1024
-	searchAttributesTotalLimit = 40 * 1024
+	searchAttributesNumberOfKeysLimit = 100
+	searchAttributeValueLimit         = 2 * 1024
+	searchAttributesTotalLimit        = 40 * 1024
 )
 
 // validateSearchAttributeSizes is the server's searchattribute

@@ -265,7 +265,6 @@ func validateStart(req *workflowservice.StartWorkflowExecutionRequest) error {
 			return validateReusePolicy(req.GetWorkflowIdReusePolicy(), req.GetWorkflowIdConflictPolicy())
 		},
 		func() error { return validateOnConflictOptions(req.GetOnConflictOptions()) },
-		func() error { return validateSearchAttributeSizes(req.GetSearchAttributes()) },
 	}
 	return firstError(checks)
 }
@@ -294,7 +293,6 @@ func validateSignalWithStart(req *workflowservice.SignalWithStartWorkflowExecuti
 			return nil
 		},
 		func() error { return validateCron(req.GetCronSchedule()) },
-		func() error { return validateSearchAttributeSizes(req.GetSearchAttributes()) },
 	}
 	return firstError(checks)
 }

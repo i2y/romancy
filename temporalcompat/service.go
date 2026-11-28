@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -272,6 +273,16 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	if err := validateStart(req); err != nil {
 		return nil, err
 	}
+	// prepareStartWorkflowRequest unaliases and validates the search
+	// attributes after the checks above, before the callback and link checks.
+	sa, err := s.f.validateSearchAttributes(ctx, req.GetNamespace(), req.GetSearchAttributes())
+	if err != nil {
+		return nil, err
+	}
+	if sa != req.SearchAttributes {
+		req = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
+		req.SearchAttributes = sa
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -281,7 +292,7 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		return nil, err
 	}
 	var res startResult
-	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
+	err = s.f.inTx(ctx, func(tx context.Context) (err error) {
 		res, err = s.f.startIn(tx, req, nil, nil, "")
 		return err
 	})
@@ -298,6 +309,16 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {
 	if err := validateSignalWithStart(req); err != nil {
 		return nil, err
+	}
+	// SignalWithStartWorkflowExecution unaliases and validates the search
+	// attributes after the checks above, before it validates the links.
+	sa, err := s.f.validateSearchAttributes(ctx, req.GetNamespace(), req.GetSearchAttributes())
+	if err != nil {
+		return nil, err
+	}
+	if sa != req.GetSearchAttributes() {
+		req = proto.Clone(req).(*workflowservice.SignalWithStartWorkflowExecutionRequest)
+		req.SearchAttributes = sa
 	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
@@ -324,7 +345,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	}
 	var res startResult
 	var sent *sentMessage
-	err := s.f.inTx(ctx, func(tx context.Context) error {
+	err = s.f.inTx(ctx, func(tx context.Context) error {
 		res, sent = startResult{}, nil
 		st := s.store()
 		rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
