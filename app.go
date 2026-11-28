@@ -1711,7 +1711,12 @@ func (a *App) resumeWaitOnTypeAlone(ctx context.Context, instanceID, eventType s
 	if err != nil || !acquired {
 		return // a delivery or a run has the instance; its next WaitEvent reads the event
 	}
-	defer func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }()
+	released := false
+	defer func() {
+		if !released {
+			_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID)
+		}
+	}()
 	instance, err := a.storage.GetInstance(ctx, instanceID)
 	if err != nil || instance == nil || instance.Status != storage.StatusWaitingForMessage {
 		return
@@ -1733,7 +1738,12 @@ func (a *App) resumeWaitOnTypeAlone(ctx context.Context, instanceID, eventType s
 	}
 	if err := a.storage.CommitTransaction(txCtx); err != nil {
 		slog.Debug("could not resume the target of a targeted event", "instance_id", instanceID, "error", err)
+		return
 	}
+	// Released before the wake, so that the resumption loop can claim it.
+	released = true
+	_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID)
+	a.WakeResumption()
 }
 
 // cloudEventTokenExtension is the CloudEvents extension attribute that
