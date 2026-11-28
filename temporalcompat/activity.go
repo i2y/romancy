@@ -176,7 +176,7 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 		next := res.EndedAt.Add(wait)
 		r.log.Info("activity attempt failed: retrying", "activity", a.attrs.GetActivityType().GetName(), "attempt", n,
 			"kind", res.Kind, "lost", res.Lost, "failure", fail.GetMessage(), "retry_in", time.Until(next).Round(time.Millisecond).String())
-		prevFailure = res.retriedFailure()
+		prevFailure = r.f.retriedFailure(res.retriedFailure(), r.log)
 		notBefore = next
 	}
 }

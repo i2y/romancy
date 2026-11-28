@@ -53,6 +53,9 @@ type wfRecord struct {
 	// Schedule is the instance of the schedule that started the chain: the
 	// chain's end wakes it (schedules.go).
 	Schedule string `json:"schedule,omitempty"`
+	// Signals is the number of signals the current run took: a Temporal
+	// server's SignalCount, which MaximumSignalsPerExecution limits.
+	Signals int64 `json:"signals,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read

@@ -234,24 +234,41 @@ func (f *Frontend) startChild(tx context.Context, in transferIn, initiated int64
 // workflow, its run closed, or, for a request only to a child, it is not a
 // child of the run that sent it).
 func (f *Frontend) reach(tx context.Context, in transferIn, target *commonpb.WorkflowExecution, childOnly bool) (runID string, ok bool, err error) {
-	rec, _, err := f.openRun(tx, target)
-	var notFound *serviceerror.NotFound
-	if errors.As(err, &notFound) {
-		return "", false, nil
-	}
-	if err != nil {
+	rec, _, ok, err := f.openTarget(tx, target)
+	if err != nil || !ok {
 		return "", false, err
 	}
-	if childOnly {
-		rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(f.opts.Namespace, rec.RunID))
-		if err != nil {
-			return "", false, err
-		}
-		if rr == nil || rr.ParentWorkflowID != in.WorkflowID || rr.ParentRunID != in.RunID {
-			return "", false, nil
-		}
+	if ok, err = f.childOf(tx, in, rec, childOnly); err != nil || !ok {
+		return "", false, err
 	}
 	return rec.RunID, true, nil
+}
+
+// openTarget takes the record lock of the workflow ID an external command
+// names and returns it with its open run; ok is false when there is none.
+func (f *Frontend) openTarget(tx context.Context, target *commonpb.WorkflowExecution) (rec *wfRecord, version int64, ok bool, err error) {
+	rec, version, err = f.openRun(tx, target)
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		return nil, 0, false, nil
+	}
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return rec, version, true, nil
+}
+
+// childOf reports whether a command that reaches only a child of the run
+// (childOnly) reaches rec's run.
+func (f *Frontend) childOf(tx context.Context, in transferIn, rec *wfRecord, childOnly bool) (bool, error) {
+	if !childOnly {
+		return true, nil
+	}
+	rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(f.opts.Namespace, rec.RunID))
+	if err != nil {
+		return false, err
+	}
+	return rr != nil && rr.ParentWorkflowID == in.WorkflowID && rr.ParentRunID == in.RunID, nil
 }
 
 // sendIn puts a message into the inbox of a run whose record tx holds, and
@@ -268,24 +285,42 @@ func (f *Frontend) sendIn(tx context.Context, runID string, m InboxMessage) erro
 
 func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated int64, a *historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
 	target := a.GetWorkflowExecution()
-	runID, ok, err := f.reach(tx, in, target, a.GetChildWorkflowOnly())
+	failed := func(cause enumspb.SignalExternalWorkflowExecutionFailedCause) *historypb.HistoryEvent {
+		return newEvent(time.Now(), &historypb.SignalExternalWorkflowExecutionFailedEventAttributes{
+			Cause:                        cause,
+			WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
+			WorkflowExecution: target, InitiatedEventId: initiated, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
+		})
+	}
+	rec, version, ok, err := f.openTarget(tx, target)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return newEvent(time.Now(), &historypb.SignalExternalWorkflowExecutionFailedEventAttributes{
-			Cause:                        enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND,
-			WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
-			WorkflowExecution: target, InitiatedEventId: initiated, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
-		}), nil
+		return failed(enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND), nil
+	}
+	// As the server's history SignalWorkflowExecution, whose
+	// InvalidArgument the signal's transfer task reports as this cause: the
+	// signal count before the parent check.
+	if f.signalsLimitReached(rec) {
+		return failed(enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_SIGNAL_COUNT_LIMIT_EXCEEDED), nil
+	}
+	if ok, err := f.childOf(tx, in, rec, a.GetChildWorkflowOnly()); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return failed(enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND), nil
 	}
 	m := InboxMessage{
 		Kind: "signal", Name: a.GetSignalName(), Input: pj(a.GetInput()), Header: pj(a.GetHeader()),
 		Identity: historyServiceIdentity, External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID},
 	}
-	if err := f.sendIn(tx, runID, m); err != nil {
+	sent, err := f.takeSignal(tx, rec, version, m, "")
+	if err != nil {
 		return nil, err
 	}
+	st := f.app.Storage()
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, sent.runID, sent.id, sent.data) })
 	return newEvent(time.Now(), &historypb.ExternalWorkflowExecutionSignaledEventAttributes{
 		InitiatedEventId: initiated, Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
 		WorkflowExecution: target, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command

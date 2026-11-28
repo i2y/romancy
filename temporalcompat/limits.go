@@ -3,6 +3,7 @@ package temporalcompat
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"slices"
@@ -52,6 +53,37 @@ func (f *Frontend) checkBlobSize(size, warn, limit int, op, wfID, runID string) 
 		}
 	}
 	return nil
+}
+
+// retriedFailure is the server's truncateRetryableActivityFailure: the
+// failure a retried activity attempt leaves as the activity's last failure
+// (the next attempt's started event, the cause of a later timeout, and
+// DescribeWorkflowExecution's pending activity). One over the error limit
+// becomes a server failure whose cause is the failure truncated to that
+// limit. The server logs when it retries the attempt; log is nil where we
+// only read what it kept.
+func (f *Frontend) retriedFailure(fail *failurepb.Failure, log *slog.Logger) *failurepb.Failure {
+	size := protoSize(fail)
+	if size <= f.opts.MutableStateActivityFailureSizeLimitWarn {
+		return fail
+	}
+	limit := f.opts.MutableStateActivityFailureSizeLimitError
+	if size <= limit {
+		if log != nil {
+			log.Warn("Activity failure size exceeds warning limit for mutable state.",
+				"namespace", f.opts.Namespace, "size", size, "operation", "RetryActivity")
+		}
+		return fail
+	}
+	if log != nil {
+		log.Warn("Activity failure size exceeds error limit for mutable state, truncated.",
+			"namespace", f.opts.Namespace, "size", size, "operation", "RetryActivity")
+	}
+	// Only retried failures are kept, so the server failure is retryable
+	// (the server says the flag is there for debugging only).
+	kept := serverFailure(failureReasonFailureExceedsLimit, false)
+	kept.Cause = truncateFailure(fail, limit)
+	return kept
 }
 
 // checkStartSizes is the size part of the server's history

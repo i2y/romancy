@@ -97,6 +97,15 @@ type Options struct {
 	// limit.memoSize.error and limit.memoSize.warn.
 	MemoSizeLimitError int
 	MemoSizeLimitWarn  int
+	// MutableStateActivityFailureSizeLimitError and
+	// MutableStateActivityFailureSizeLimitWarn are the size limits in bytes
+	// (4 KiB and 2 KiB) of the failure a retried activity attempt leaves as
+	// the activity's last failure: a Temporal server's
+	// limit.mutableStateActivityFailureSize.error and .warn. A larger one
+	// becomes a server failure whose cause is the failure truncated to the
+	// error limit.
+	MutableStateActivityFailureSizeLimitError int
+	MutableStateActivityFailureSizeLimitWarn  int
 	// The per-workflow limits of pending work (2000 each, none when
 	// negative): a Temporal server's limit.numPendingActivities.error,
 	// limit.numPendingChildExecutions.error, limit.numPendingSignals.error
@@ -107,6 +116,12 @@ type Options struct {
 	NumPendingChildExecutionsLimit int
 	NumPendingSignalsLimit         int
 	NumPendingCancelRequestsLimit  int
+	// MaximumSignalsPerExecution is the number of signals a run takes
+	// (10000, none when negative): a Temporal server's
+	// history.maximumSignalsPerExecution. A signal past it is
+	// InvalidArgument, and a workflow's signal command fails with
+	// SIGNAL_COUNT_LIMIT_EXCEEDED.
+	MaximumSignalsPerExecution int
 }
 
 // Frontend is the in-process WorkflowService.
@@ -235,6 +250,15 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.MemoSizeLimitWarn == 0 {
 		opts.MemoSizeLimitWarn = 2 * 1024
+	}
+	if opts.MutableStateActivityFailureSizeLimitError == 0 {
+		opts.MutableStateActivityFailureSizeLimitError = 4 * 1024
+	}
+	if opts.MutableStateActivityFailureSizeLimitWarn == 0 {
+		opts.MutableStateActivityFailureSizeLimitWarn = 2 * 1024
+	}
+	if opts.MaximumSignalsPerExecution == 0 {
+		opts.MaximumSignalsPerExecution = 10000
 	}
 	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
 		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {

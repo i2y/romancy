@@ -306,8 +306,8 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	if err := s.f.checkStartSizes(req.GetInput(), req.GetMemo(), req.GetWorkflowId(), "SignalWithStartWorkflowExecution"); err != nil {
 		return nil, err
 	}
-	// As the server's history ValidateSignal: only its payload-size check
-	// is in scope here, not its signal-count or closing checks.
+	// As the server's history ValidateSignal; its signal-count check needs
+	// the run, below.
 	if err := s.f.checkBlobSize(protoSize(req.GetSignalInput()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
 		"SignalWithStartWorkflowExecution", req.GetWorkflowId(), ""); err != nil {
 		return nil, err
@@ -327,17 +327,22 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	err := s.f.inTx(ctx, func(tx context.Context) error {
 		res, sent = startResult{}, nil
 		st := s.store()
-		rec, _, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
+		rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
 		if err != nil {
 			return err
 		}
 		if rec != nil && rec.Open && start.GetWorkflowIdConflictPolicy() != enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
-			id, data, err := publishInbox(tx, st, rec.RunID, *sig)
-			if err != nil {
+			// As the server's signalWorkflow: the signal count first, then
+			// a request whose ID the run took is a no-op.
+			if s.f.signalsLimitReached(rec) {
+				return errSignalsLimitExceeded()
+			}
+			res = startResult{runID: rec.RunID}
+			if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
 				return err
 			}
-			res, sent = startResult{runID: rec.RunID}, &sentMessage{runID: rec.RunID, id: id, data: data}
-			return nil
+			sent, err = s.f.takeSignal(tx, rec, version, *sig, req.GetRequestId())
+			return err
 		}
 		res, err = s.f.startIn(tx, start, sig, nil, "")
 		return err
@@ -446,6 +451,14 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 		return startResult{}, err
 	}
 	next := &wfRecord{Namespace: ns, WorkflowID: wfID, RunID: runID, FirstRunID: runID, Open: true, Status: statusRunning, RequestID: req.GetRequestId(), Schedule: sched}
+	if sig != nil {
+		// As the server's NewWorkflowWithSignal: the run took the signal
+		// and its request.
+		next.Signals = 1
+		if err := addSignalRequested(tx, st, ns, runID, req.GetRequestId()); err != nil {
+			return startResult{}, err
+		}
+	}
 	if err := writeRecord(tx, st, path, next, version); err != nil {
 		return startResult{}, err
 	}
@@ -511,22 +524,41 @@ func errNotInChain() error {
 	return serviceerror.NewNotFound("workflow execution not found")
 }
 
-// send puts a message into the inbox of the open run a request names.
-func (f *Frontend) send(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage) error {
-	var sent sentMessage
+// signal puts a signal into the inbox of the run a request names, as the
+// server's history SignalWorkflowExecution: a request whose ID the run
+// already took is a no-op, even once the run closed; then a closed run is
+// NotFound, and a run that took MaximumSignalsPerExecution signals takes no
+// more.
+func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage, requestID string) error {
+	var sent *sentMessage
 	err := f.inTx(ctx, func(tx context.Context) error {
-		rec, _, err := f.openRun(tx, exec)
+		sent = nil
+		rec, version, open, err := f.findRun(tx, exec)
 		if err != nil {
 			return err
 		}
-		id, data, err := publishInbox(tx, f.app.Storage(), rec.RunID, m)
-		sent = sentMessage{runID: rec.RunID, id: id, data: data}
+		runID := exec.GetRunId()
+		if runID == "" {
+			runID = rec.RunID
+		}
+		if dup, err := signalRequested(tx, f.app.Storage(), f.opts.Namespace, runID, requestID); err != nil || dup {
+			return err
+		}
+		if !open {
+			return errWorkflowCompleted()
+		}
+		if f.signalsLimitReached(rec) {
+			return errSignalsLimitExceeded()
+		}
+		sent, err = f.takeSignal(tx, rec, version, m, requestID)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+	if sent != nil {
+		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+	}
 	return nil
 }
 
@@ -550,7 +582,7 @@ func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowserv
 		return nil, err
 	}
 	m := InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
-	if err := s.f.send(ctx, req.GetWorkflowExecution(), m); err != nil {
+	if err := s.f.signal(ctx, req.GetWorkflowExecution(), m, req.GetRequestId()); err != nil {
 		return nil, err
 	}
 	return &workflowservice.SignalWorkflowExecutionResponse{}, nil

@@ -181,7 +181,7 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 			if err := createRun(ctx, st, newRun{in: *c.Next, attrs: attrs}); err != nil {
 				return Round{}, abort(err)
 			}
-			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox, rec.Children = c.Next.RunID, true, statusRunning, "", 0, false
+			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox, rec.Children, rec.Signals = c.Next.RunID, true, statusRunning, "", 0, false, 0
 		} else {
 			rec.Open, rec.Status = false, c.Status
 			if err := f.notifySchedule(ctx, rec); err != nil {

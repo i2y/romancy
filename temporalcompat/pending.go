@@ -201,7 +201,7 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 		if state != enumspb.RETRY_STATE_IN_PROGRESS && !retried {
 			return nil, nil
 		}
-		lastFailure = res.retriedFailure()
+		lastFailure = f.retriedFailure(res.retriedFailure(), nil)
 		if res.Kind == "failed" {
 			lastCompleted = res.EndedAt
 		}
