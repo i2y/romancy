@@ -1170,7 +1170,6 @@ func TestUpdates(t *testing.T) {
 
 func TestChildWorkflow(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "child workflows: StartChildWorkflowExecution command is not supported")
 	const parentName = "parent-workflow"
 	const childName = "child-workflow"
 
@@ -1227,7 +1226,6 @@ func TestContinueAsNew(t *testing.T) {
 
 func TestSignalAndCancelExternalWorkflow(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "external signaling: SignalExternalWorkflowExecution command is not supported")
 	const sourceName = "external-source-workflow"
 	const targetName = "external-target-workflow"
 

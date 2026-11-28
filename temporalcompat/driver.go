@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
@@ -24,7 +26,6 @@ import (
 	"github.com/i2y/romancy"
 	"github.com/i2y/romancy/internal/replay"
 	"github.com/i2y/romancy/internal/storage"
-	"github.com/i2y/romancy/retry"
 )
 
 // StartInput is the romancy input of a Temporal run. The romancy instance
@@ -63,12 +64,22 @@ type Round struct {
 
 // InboxMessage is what the per-execution inbox (a direct channel) carries.
 type InboxMessage struct {
-	Kind     string          `json:"kind"` // signal | cancel
+	Kind     string          `json:"kind"` // signal | cancel | child | terminated
 	Name     string          `json:"name,omitempty"`
 	Input    json.RawMessage `json:"input,omitempty"`
 	Header   json.RawMessage `json:"header,omitempty"`
 	Identity string          `json:"identity,omitempty"`
 	Reason   string          `json:"reason,omitempty"`
+	// External is the execution a signal or a cancel request came from
+	// (another workflow's command, or its parent close policy), and
+	// ExternalInitiated the RequestCancelExternal event that sent a cancel.
+	External          *execRef `json:"external,omitempty"`
+	ExternalInitiated int64    `json:"external_initiated,omitempty"`
+	// A child's close (Kind child): the parent's initiated event, the
+	// child's run that closed, and its close event.
+	Initiated int64           `json:"initiated,omitempty"`
+	Child     *execRef        `json:"child,omitempty"`
+	Event     json.RawMessage `json:"event,omitempty"`
 }
 
 // roundInput is what recording a round needs besides the round itself.
@@ -92,31 +103,20 @@ type closeSpec struct {
 	At            time.Time   `json:"at"`
 	HistoryLength int64       `json:"history_length"`
 	Next          *StartInput `json:"next,omitempty"` // continue-as-new, a retry, the next cron run
+	// Parent is told of the close (a close with no successor of a child).
+	Parent *parentNote `json:"parent,omitempty"`
 }
 
-// roundActivity records a round. Its body takes the workflow ID's record
-// lock in the transaction that records the round (registry.go): a terminate
-// or a newer run stops it, and a closing round sees every signal accepted
-// before it. A write conflict runs the body again (romancy restarts SQLite
-// write conflicts; the retry policy below covers the rest); every other
-// error aborts the run, so a failure is never recorded in place of a round.
-var roundActivity = romancy.DefineActivity("temporal_round", recordRound,
-	romancy.WithRetryPolicy[roundInput, Round](&retry.Policy{
-		MaxAttempts: 1000, InitialInterval: 5 * time.Millisecond, Multiplier: 1.5, MaxInterval: 200 * time.Millisecond,
-	}))
-
-func recordRound(ctx context.Context, in roundInput) (Round, error) {
-	abort := func(err error) error {
-		if storage.IsWriteConflict(err) || errors.Is(err, storage.ErrFSConflict) || errors.Is(err, errRetryTx) {
-			return err
-		}
-		return fmt.Errorf("record round %d: %v: %w", in.Round.K, err, romancy.ErrRunAborted)
-	}
-	wctx := romancy.GetWorkflowContext(ctx)
-	if wctx == nil {
-		return Round{}, abort(errors.New("no workflow context"))
-	}
-	st := wctx.Storage()
+// recordRound is the body of the round activity (Frontend.roundAct). It
+// takes the workflow ID's record lock in the transaction that records the
+// round (registry.go): a terminate or a newer run stops it, and a closing
+// round sees every signal accepted before it. A write conflict runs the body
+// again (romancy restarts SQLite write conflicts; the retry policy covers
+// the rest); every other error aborts the run, so a failure is never
+// recorded in place of a round.
+func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error) {
+	abort := func(err error) error { return abortOn(fmt.Sprintf("record round %d", in.Round.K), err) }
+	st := f.app.Storage()
 	path := wfPath(in.Namespace, in.WorkflowID)
 	rec, version, err := lockRecord[wfRecord](ctx, st, path)
 	if err != nil {
@@ -141,9 +141,24 @@ func recordRound(ctx context.Context, in roundInput) (Round, error) {
 	if err := upsertRunAttributes(ctx, st, in.Namespace, in.RunID, events); err != nil {
 		return Round{}, abort(err)
 	}
+	for _, e := range events {
+		if e.GetEventType() == enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED && !rec.Children {
+			// A terminate leaves the parent close policy to the run's instance.
+			rec.Children = true
+			if err := writeRecord(ctx, st, path, rec, version); err != nil {
+				return Round{}, abort(err)
+			}
+			version++
+		}
+	}
 	if c := in.Close; c != nil {
 		if err := closeRun(ctx, st, in.Namespace, in.RunID, c.Status, c.At, c.HistoryLength); err != nil {
 			return Round{}, abort(err)
+		}
+		if c.Next == nil && len(events) > 0 {
+			if err := f.notifyParent(ctx, in.Namespace, c.Parent, execRef{WorkflowID: in.WorkflowID, RunID: in.RunID}, events[len(events)-1]); err != nil {
+				return Round{}, abort(err)
+			}
 		}
 		if c.Next != nil {
 			attrs := &historypb.WorkflowExecutionStartedEventAttributes{}
@@ -153,7 +168,7 @@ func recordRound(ctx context.Context, in roundInput) (Round, error) {
 			if err := createRun(ctx, st, newRun{in: *c.Next, attrs: attrs}); err != nil {
 				return Round{}, abort(err)
 			}
-			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox = c.Next.RunID, true, statusRunning, "", 0
+			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox, rec.Children = c.Next.RunID, true, statusRunning, "", 0, false
 		} else {
 			rec.Open, rec.Status = false, c.Status
 		}
@@ -270,6 +285,8 @@ type run struct {
 	acts            map[int64]*actState
 	live            map[*actState]struct{} // goroutines whose outcome the run has not taken
 	timers          map[string]*timerState
+	children        map[int64]*childState    // by initiated event ID
+	externals       map[int64]*externalState // signals and cancel requests sent, by initiated event ID
 	closeEvent      *historypb.HistoryEvent
 
 	done     chan actDone
@@ -291,6 +308,8 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 		acts:      map[int64]*actState{},
 		live:      map[*actState]struct{}{},
 		timers:    map[string]*timerState{},
+		children:  map[int64]*childState{},
+		externals: map[int64]*externalState{},
 		done:      make(chan actDone, 64),
 		closedCh:  make(chan struct{}),
 	}
@@ -382,6 +401,9 @@ func (r *run) execute() (Output, error) {
 	if r.closeEvent != nil {
 		return r.finish()
 	}
+	if _, ok := r.ctx.GetCachedResultRaw("terminate"); ok {
+		return r.terminated()
+	}
 	if r.k == 0 && r.wtAttempt == 1 {
 		// SignalWithStart's signal is event 2.
 		if r.in.Signal != nil {
@@ -430,11 +452,31 @@ func (r *run) execute() (Output, error) {
 // errRunTimedOut is how waits report that the run's deadline passed.
 var errRunTimedOut = errors.New("temporalcompat: the run timed out")
 
+// errTerminated is how waits report that the run was terminated.
+var errTerminated = errors.New("temporalcompat: the run was terminated")
+
+// terminated ends the romancy instance of a run that a terminate closed:
+// the run applies its parent close policy first (closeSteps).
+func (r *run) terminated() (Output, error) {
+	r.closeEvent = newEvent(time.Now(), &historypb.WorkflowExecutionTerminatedEventAttributes{})
+	if err := r.closeSteps(); err != nil {
+		return Output{}, err
+	}
+	if err := r.s.CancelInstance(r.ctx.Context(), r.runID, "temporal: terminated"); err != nil && !errors.Is(err, storage.ErrWorkflowNotCancellable) {
+		return Output{}, fmt.Errorf("mark cancelled: %v: %w", err, romancy.ErrRunAborted)
+	}
+	r.log.Info("run terminated: instance marked cancelled")
+	return Output{Status: statusTerminated}, nil
+}
+
 // endOn ends the run on a wait's error: a deadline that passed closes the
 // run with WorkflowExecutionTimedOut (round holds the events of a workflow
 // task in flight, if any; carry is recorded with it); other errors end the
 // run without an outcome.
 func (r *run) endOn(err error, round []*historypb.HistoryEvent) (Output, error) {
+	if errors.Is(err, errTerminated) {
+		return r.terminated()
+	}
 	if !errors.Is(err, errRunTimedOut) {
 		return Output{}, err
 	}
@@ -471,6 +513,7 @@ func (r *run) numbered(events []*historypb.HistoryEvent, id int64) []*historypb.
 		out = append(out, c)
 	}
 	linkStarted(out)
+	linkChildren(out)
 	return out
 }
 
@@ -532,6 +575,7 @@ func (r *run) apply(events []*historypb.HistoryEvent) {
 		case *historypb.HistoryEvent_TimerCanceledEventAttributes:
 			delete(r.timers, a.TimerCanceledEventAttributes.GetTimerId())
 		}
+		r.applyChildEvent(e)
 		if isClose(e.EventType) {
 			r.closeEvent = e
 		}
@@ -628,8 +672,13 @@ func (r *run) workflowTask() (err error) {
 		done.EventId = id
 		cmdEvents, closing, err := r.commandEvents(c, done.EventId, done.EventTime.AsTime(), id+1)
 		if err != nil {
-			r.log.Warn("workflow task completed with a command that is not supported", "error", err)
-			return failTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, &failurepb.Failure{Message: err.Error()}, c.GetIdentity())
+			r.log.Warn("workflow task completed with a command that is refused", "error", err)
+			cause := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED
+			var bad *badCommand
+			if errors.As(err, &bad) {
+				cause = bad.cause
+			}
+			return failTask(cause, &failurepb.Failure{Message: err.Error()}, c.GetIdentity())
 		}
 		unhandled := func() []*historypb.HistoryEvent {
 			ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
@@ -823,9 +872,11 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 // nextID on. closing is set when a command closes the run.
 func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedRequest, completedID int64, now time.Time, nextID int64) (_ []*historypb.HistoryEvent, closing *closeSpec, _ error) {
 	var out []*historypb.HistoryEvent
+	var meta *sdkpb.UserMetadata
 	add := func(attrs proto.Message) *historypb.HistoryEvent {
 		e := newEvent(now, attrs)
 		e.EventId = nextID
+		e.UserMetadata = meta
 		nextID++
 		out = append(out, e)
 		return e
@@ -839,6 +890,7 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		if closing != nil {
 			break // nothing follows a close event
 		}
+		meta = cmd.GetUserMetadata()
 		switch cmd.GetCommandType() {
 		case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
@@ -897,6 +949,37 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				WorkflowTaskCompletedEventId: completedID,
 				UpsertedMemo:                 cmd.GetModifyWorkflowPropertiesCommandAttributes().GetUpsertedMemo(),
 			})
+		case enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION:
+			attrs, err := r.childInitiated(cmd.GetStartChildWorkflowExecutionCommandAttributes(), completedID)
+			if err != nil {
+				return nil, nil, err
+			}
+			add(attrs)
+		case enumspb.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION:
+			a := cmd.GetSignalExternalWorkflowExecutionCommandAttributes()
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES
+			if err := r.checkTarget(a.GetNamespace(), a.GetExecution().GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+				return nil, nil, err
+			}
+			if a.GetSignalName() == "" {
+				return nil, nil, badCommandf(bad, "SignalName is not set on SignalExternalWorkflowExecutionCommand.")
+			}
+			add(&historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes{
+				WorkflowTaskCompletedEventId: completedID, Namespace: r.ns, NamespaceId: namespaceID(r.ns),
+				WorkflowExecution: a.GetExecution(), SignalName: a.GetSignalName(), Input: a.GetInput(),
+				Control: a.GetControl(), ChildWorkflowOnly: a.GetChildWorkflowOnly(), Header: a.GetHeader(), //nolint:staticcheck // Control correlates the SDK's command
+			})
+		case enumspb.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION:
+			a := cmd.GetRequestCancelExternalWorkflowExecutionCommandAttributes()
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES
+			if err := r.checkTarget(a.GetNamespace(), a.GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+				return nil, nil, err
+			}
+			add(&historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes{
+				WorkflowTaskCompletedEventId: completedID, Namespace: r.ns, NamespaceId: namespaceID(r.ns),
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId(), RunId: a.GetRunId()},
+				Control:           a.GetControl(), ChildWorkflowOnly: a.GetChildWorkflowOnly(), Reason: a.GetReason(), //nolint:staticcheck // Control correlates the SDK's command
+			})
 		case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 			result := cmd.GetCompleteWorkflowExecutionCommandAttributes().GetResult()
 			next, _ := r.successor(closeCompleted, nil, result, now)
@@ -952,6 +1035,75 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 // record writes round k+1 and applies it. A round that closes the run
 // passes how (cl) and the round recorded instead if a message waits in the
 // inbox (unhandled); closed reports which one was recorded.
+// checkTarget refuses a command to another execution without a workflow
+// ID, or in another namespace.
+func (r *run) checkTarget(ns, wfID string, cause enumspb.WorkflowTaskFailedCause) error {
+	if wfID == "" {
+		return badCommandf(cause, "WorkflowId is not set on the command.")
+	}
+	if ns != "" && ns != r.ns {
+		return badCommandf(cause, "namespace %q is not served here (only %q)", ns, r.ns)
+	}
+	return nil
+}
+
+// childInitiated validates a StartChildWorkflowExecution command and fills
+// in the server's defaults: the parent's task queue, the run timeout from
+// the execution timeout, the default task timeout, the TERMINATE parent
+// close policy and the ALLOW_DUPLICATE reuse policy.
+func (r *run) childInitiated(a *commandpb.StartChildWorkflowExecutionCommandAttributes, completedID int64) (*historypb.StartChildWorkflowExecutionInitiatedEventAttributes, error) {
+	const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES
+	if err := r.checkTarget(a.GetNamespace(), a.GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+		return nil, err
+	}
+	if a.GetWorkflowType().GetName() == "" {
+		return nil, badCommandf(bad, "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand.")
+	}
+	execT, runT, taskT := a.GetWorkflowExecutionTimeout().AsDuration(), a.GetWorkflowRunTimeout().AsDuration(), a.GetWorkflowTaskTimeout().AsDuration()
+	if execT < 0 || runT < 0 || taskT < 0 {
+		return nil, badCommandf(bad, "A valid timeout may not be negative.")
+	}
+	if cs := a.GetCronSchedule(); cs != "" {
+		if _, err := cronBackoff(cs, time.Now(), time.Now()); err != nil {
+			return nil, badCommandf(bad, "Invalid CronSchedule: %v", err)
+		}
+	}
+	tq := a.GetTaskQueue()
+	if tq.GetName() == "" {
+		tq = &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	}
+	if execT > 0 && (runT == 0 || runT > execT) {
+		runT = execT
+	}
+	if taskT == 0 {
+		taskT = defaultWorkflowTaskTimeout
+	}
+	taskT = min(taskT, maxWorkflowTaskTimeout)
+	if runT > 0 {
+		taskT = min(taskT, runT)
+	}
+	policy := a.GetParentClosePolicy()
+	if policy == enumspb.PARENT_CLOSE_POLICY_UNSPECIFIED {
+		policy = enumspb.PARENT_CLOSE_POLICY_TERMINATE
+	}
+	reuse := a.GetWorkflowIdReusePolicy()
+	if reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED {
+		reuse = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+	}
+	var retryPolicy *commonpb.RetryPolicy
+	if p := a.GetRetryPolicy(); p != nil {
+		retryPolicy = withRetryDefaults(p)
+	}
+	return &historypb.StartChildWorkflowExecutionInitiatedEventAttributes{
+		Namespace: r.ns, NamespaceId: namespaceID(r.ns), WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
+		TaskQueue: tq, Input: a.GetInput(), WorkflowExecutionTimeout: durationpb.New(execT),
+		WorkflowRunTimeout: durationpb.New(runT), WorkflowTaskTimeout: durationpb.New(taskT),
+		ParentClosePolicy: policy, Control: a.GetControl(), WorkflowTaskCompletedEventId: completedID, //nolint:staticcheck // Control correlates the SDK's command
+		WorkflowIdReusePolicy: reuse, RetryPolicy: retryPolicy, CronSchedule: a.GetCronSchedule(),
+		Header: a.GetHeader(), Memo: a.GetMemo(), SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(),
+	}, nil
+}
+
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent) (closed bool, err error) {
 	k := r.k + 1
 	in := roundInput{
@@ -961,6 +1113,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	if cl != nil {
 		last := events[len(events)-1]
 		cl.At, cl.HistoryLength = last.GetEventTime().AsTime(), last.GetEventId()
+		cl.Parent = parentOf(r.attrs)
 		in.Close = cl
 		if unhandled != nil {
 			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Inbox: r.inboxSeq}
@@ -969,7 +1122,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	if in.Unhandled != nil && r.f.beforeCloseRound != nil {
 		r.f.beforeCloseRound(r.wfID)
 	}
-	got, err := roundActivity.Execute(r.ctx, in, romancy.WithActivityID(roundID(k)))
+	got, err := r.f.roundAct.Execute(r.ctx, in, romancy.WithActivityID(roundID(k)))
 	if err != nil {
 		return false, err
 	}
@@ -1004,6 +1157,13 @@ func (r *run) effects() {
 }
 
 func (r *run) checkRunning() error {
+	rr, err := readRecord[runRecord](r.ctx.Context(), r.s, runPath(r.ns, r.runID))
+	if err != nil {
+		return fmt.Errorf("read run record: %v: %w", err, romancy.ErrRunAborted)
+	}
+	if rr != nil && rr.Status == statusTerminated {
+		return errTerminated
+	}
 	inst, err := r.s.GetInstance(r.ctx.Context(), r.runID)
 	if err != nil {
 		return fmt.Errorf("read status: %v: %w", err, romancy.ErrRunAborted)
@@ -1022,6 +1182,9 @@ func isTerminal(s storage.WorkflowStatus) bool {
 // finish ends the romancy instance of a closed run. The Temporal status is
 // the close event's; romancy's is completed, failed or cancelled.
 func (r *run) finish() (Output, error) {
+	if err := r.closeSteps(); err != nil {
+		return Output{}, err
+	}
 	e := r.closeEvent
 	switch a := e.Attributes.(type) {
 	case *historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes:
@@ -1102,7 +1265,12 @@ func (r *run) receive(opts ...romancy.ReceiveOption) (*InboxMessage, bool, error
 // until a message or the timeout.
 func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEvent, error) {
 	r.effects()
-	var inputs []*historypb.HistoryEvent
+	// The commands of the last round that reach other executions come
+	// first: they were carried out right after it.
+	inputs, err := r.transfers()
+	if err != nil {
+		return nil, err
+	}
 	for {
 		// A Receive that completed while the run was suspended, or before
 		// the process stopped, comes first: it arrived before anything
@@ -1113,7 +1281,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 				return nil, err
 			}
 			if !timedOut {
-				inputs = append(inputs, r.inboxEvent(*msg)...)
+				in, err := r.take(*msg)
+				if err != nil {
+					return inputs, err
+				}
+				inputs = append(inputs, in...)
 			}
 			continue
 		}
@@ -1132,10 +1304,10 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		}
 		inputs = append(inputs, r.dueTimers()...)
 		in, err := r.drainInbox()
-		if err != nil {
-			return nil, err
-		}
 		inputs = append(inputs, in...)
+		if err != nil {
+			return inputs, err
+		}
 		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 			return inputs, errRunTimedOut
 		}
@@ -1184,7 +1356,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			return nil, err
 		}
 		if !timedOut {
-			inputs = append(inputs, r.inboxEvent(*msg)...)
+			in, err := r.take(*msg)
+			if err != nil {
+				return inputs, err
+			}
+			inputs = append(inputs, in...)
 		}
 	}
 }
@@ -1228,24 +1404,42 @@ func (r *run) drainInbox() ([]*historypb.HistoryEvent, error) {
 	for range pending {
 		msg, timedOut, err := r.receive()
 		if err != nil {
-			return nil, err
+			return inputs, err
 		}
 		if !timedOut {
-			inputs = append(inputs, r.inboxEvent(*msg)...)
+			in, err := r.take(*msg)
+			if err != nil {
+				return inputs, err
+			}
+			inputs = append(inputs, in...)
 		}
 	}
 	return inputs, nil
 }
 
+// take turns an inbox message into the run's inputs. A "terminated"
+// message ends the wait with errTerminated.
+func (r *run) take(m InboxMessage) ([]*historypb.HistoryEvent, error) {
+	if m.Kind == "terminated" {
+		return nil, errTerminated
+	}
+	return r.inboxEvent(m), nil
+}
+
 // inboxEvent is the event of an inbox message; a second cancel request has
-// none.
+// none, nor has the close of a child the run does not wait for.
 func (r *run) inboxEvent(m InboxMessage) []*historypb.HistoryEvent {
-	if m.Kind == "cancel" {
+	switch m.Kind {
+	case "cancel":
 		if r.cancelRequested {
 			return nil
 		}
 		r.cancelRequested = true
-		return []*historypb.HistoryEvent{newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{Cause: m.Reason, Identity: m.Identity})}
+		return []*historypb.HistoryEvent{newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{
+			Cause: m.Reason, Identity: m.Identity, ExternalInitiatedEventId: m.ExternalInitiated, ExternalWorkflowExecution: m.External.proto(),
+		})}
+	case "child":
+		return r.childEvent(m)
 	}
 	header := &commonpb.Header{}
 	if len(m.Header) == 0 || decodeInto(m.Header, header) != nil {
@@ -1253,6 +1447,7 @@ func (r *run) inboxEvent(m InboxMessage) []*historypb.HistoryEvent {
 	}
 	return []*historypb.HistoryEvent{newEvent(time.Now(), &historypb.WorkflowExecutionSignaledEventAttributes{
 		SignalName: m.Name, Input: payloads(m.Input), Identity: m.Identity, Header: header,
+		ExternalWorkflowExecution: m.External.proto(),
 	})}
 }
 

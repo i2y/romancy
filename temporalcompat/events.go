@@ -102,6 +102,48 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	case *historypb.WorkflowPropertiesModifiedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED
 		e.Attributes = &historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{WorkflowPropertiesModifiedEventAttributes: a}
+	case *historypb.StartChildWorkflowExecutionInitiatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED
+		e.Attributes = &historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes{StartChildWorkflowExecutionInitiatedEventAttributes: a}
+	case *historypb.StartChildWorkflowExecutionFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED
+		e.Attributes = &historypb.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes{StartChildWorkflowExecutionFailedEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionStartedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionCompletedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{ChildWorkflowExecutionCompletedEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionFailedEventAttributes{ChildWorkflowExecutionFailedEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionCanceledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionCanceledEventAttributes{ChildWorkflowExecutionCanceledEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionTimedOutEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionTimedOutEventAttributes{ChildWorkflowExecutionTimedOutEventAttributes: a}
+	case *historypb.ChildWorkflowExecutionTerminatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED
+		e.Attributes = &historypb.HistoryEvent_ChildWorkflowExecutionTerminatedEventAttributes{ChildWorkflowExecutionTerminatedEventAttributes: a}
+	case *historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED
+		e.Attributes = &historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes{SignalExternalWorkflowExecutionInitiatedEventAttributes: a}
+	case *historypb.SignalExternalWorkflowExecutionFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED
+		e.Attributes = &historypb.HistoryEvent_SignalExternalWorkflowExecutionFailedEventAttributes{SignalExternalWorkflowExecutionFailedEventAttributes: a}
+	case *historypb.ExternalWorkflowExecutionSignaledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED
+		e.Attributes = &historypb.HistoryEvent_ExternalWorkflowExecutionSignaledEventAttributes{ExternalWorkflowExecutionSignaledEventAttributes: a}
+	case *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED
+		e.Attributes = &historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes{RequestCancelExternalWorkflowExecutionInitiatedEventAttributes: a}
+	case *historypb.RequestCancelExternalWorkflowExecutionFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED
+		e.Attributes = &historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionFailedEventAttributes{RequestCancelExternalWorkflowExecutionFailedEventAttributes: a}
+	case *historypb.ExternalWorkflowExecutionCancelRequestedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED
+		e.Attributes = &historypb.HistoryEvent_ExternalWorkflowExecutionCancelRequestedEventAttributes{ExternalWorkflowExecutionCancelRequestedEventAttributes: a}
 	default:
 		panic(fmt.Sprintf("newEvent: unsupported attributes %T", attrs))
 	}
@@ -295,6 +337,14 @@ func describe(e *historypb.HistoryEvent) string {
 			at.GetFailure().GetTimeoutFailureInfo().GetTimeoutType(), at.GetRetryState())
 	case *historypb.HistoryEvent_ActivityTaskFailedEventAttributes:
 		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.ActivityTaskFailedEventAttributes.GetRetryState())
+	case *historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes:
+		at := a.StartChildWorkflowExecutionInitiatedEventAttributes
+		return fmt.Sprintf("%d %s(%s %s)", e.EventId, name, at.GetWorkflowType().GetName(), at.GetWorkflowId())
+	case *historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes:
+		at := a.SignalExternalWorkflowExecutionInitiatedEventAttributes
+		return fmt.Sprintf("%d %s(%s to %s)", e.EventId, name, at.GetSignalName(), at.GetWorkflowExecution().GetWorkflowId())
+	case *historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes.GetWorkflowExecution().GetWorkflowId())
 	}
 	return fmt.Sprintf("%d %s", e.EventId, name)
 }

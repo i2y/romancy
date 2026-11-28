@@ -95,6 +95,11 @@ type Frontend struct {
 	inflight map[string]*wtItem    // the workflow task in flight, by run ID
 	runs     map[string]*localRun  // runs this process is running, by run ID
 
+	// The romancy activities of a run's kernel steps (driver.go, children.go).
+	roundAct       *romancy.Activity[roundInput, Round]
+	transferAct    *romancy.Activity[transferIn, transferOut]
+	parentCloseAct *romancy.Activity[parentCloseIn, struct{}]
+
 	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
 }
 
@@ -127,6 +132,10 @@ func New(app *romancy.App, opts Options) *Frontend {
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
 		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
 	}
+	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))
+	f.transferAct = romancy.DefineActivity("temporal_transfer", f.transfer, romancy.WithRetryPolicy[transferIn, transferOut](kernelRetry))
+	f.parentCloseAct = romancy.DefineActivity("temporal_parent_close", f.parentClose,
+		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry))
 	for _, q := range opts.TaskQueues {
 		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
 	}

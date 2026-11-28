@@ -47,6 +47,9 @@ type wfRecord struct {
 	// Inbox is the ID of the last inbox message of the current run that a
 	// recorded round took: a later one is not in the history yet.
 	Inbox int64 `json:"inbox,omitempty"`
+	// Children is set once the current run initiated a child workflow: a
+	// terminate then leaves the parent close policy to the run's instance.
+	Children bool `json:"children,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read
@@ -338,28 +341,6 @@ type terminateRecord struct {
 	Identity string          `json:"identity"`
 	Details  json.RawMessage `json:"details,omitempty"`
 	At       time.Time       `json:"at"`
-}
-
-// terminateRun ends a run without running workflow code, in tx: a history
-// row for the Terminated event, romancy's storage-level cancel and the
-// visibility record. The caller holds the workflow ID's record and updates
-// it. The run that holds the romancy lock, if any, finds the record changed
-// when it records its next round and stops.
-func terminateRun(tx context.Context, st storage.Storage, ns, runID, reason, identity string, details *commonpb.Payloads) error {
-	at := time.Now().UTC()
-	data, err := json.Marshal(terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at})
-	if err != nil {
-		return err
-	}
-	if err := st.AppendHistory(tx, &storage.HistoryEvent{
-		InstanceID: runID, ActivityID: "terminate", EventType: storage.HistoryActivityCompleted, EventData: data, DataType: "json",
-	}); err != nil {
-		return err
-	}
-	if err := st.CancelInstance(tx, runID, "temporal: terminated: "+reason); err != nil && !errors.Is(err, storage.ErrWorkflowNotCancellable) {
-		return err
-	}
-	return closeRun(tx, st, ns, runID, statusTerminated, at, 0)
 }
 
 // publishInbox puts a message into a run's inbox, in tx. Waking the run is

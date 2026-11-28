@@ -51,7 +51,7 @@ func (s *service) DescribeNamespace(_ context.Context, req *workflowservice.Desc
 	}
 	return &workflowservice.DescribeNamespaceResponse{
 		NamespaceInfo: &namespacepb.NamespaceInfo{
-			Name: Namespace, State: enumspb.NAMESPACE_STATE_REGISTERED, Id: "romancy",
+			Name: Namespace, State: enumspb.NAMESPACE_STATE_REGISTERED, Id: namespaceID(Namespace),
 			Capabilities: &namespacepb.NamespaceInfo_Capabilities{},
 		},
 		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(72 * time.Hour)},
@@ -203,7 +203,7 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	}
 	var res startResult
 	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
-		res, err = s.f.startIn(tx, req, nil)
+		res, err = s.f.startIn(tx, req, nil, nil)
 		return err
 	})
 	if err != nil {
@@ -247,7 +247,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 			res, sent = startResult{runID: rec.RunID}, &sentMessage{runID: rec.RunID, id: id, data: data}
 			return nil
 		}
-		res, err = s.f.startIn(tx, start, sig)
+		res, err = s.f.startIn(tx, start, sig, nil)
 		return err
 	})
 	if err != nil {
@@ -286,7 +286,8 @@ func (f *Frontend) started(res startResult) {
 // startIn starts a run in tx under the workflow ID's policies: the
 // conflict policy when a run is open, the reuse policy when the last one
 // closed. A repeated request (the same request ID) gets the run it started.
-func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage) (startResult, error) {
+// A child's start (link) records its parent and root in event 1.
+func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, link *childLink) (startResult, error) {
 	ns, wfID := f.opts.Namespace, req.GetWorkflowId()
 	if wfID == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
 		return startResult{}, errInvalid("workflow ID, type and task queue are required")
@@ -317,7 +318,7 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 					fmt.Sprintf("Workflow execution is already running. WorkflowId: %s, RunId: %s.", wfID, rec.RunID),
 					req.GetRequestId(), rec.RunID)
 			}
-			if err := terminateRun(tx, st, ns, rec.RunID, "terminated by a new start of the workflow ID", req.GetIdentity(), nil); err != nil {
+			if err := f.terminateIn(tx, rec, "terminated by a new start of the workflow ID", req.GetIdentity(), nil); err != nil {
 				return startResult{}, err
 			}
 			res.terminated = rec.RunID
@@ -341,6 +342,11 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	attrs, err := startAttrs(req, runID, now)
 	if err != nil {
 		return startResult{}, err
+	}
+	if link != nil {
+		attrs.ParentWorkflowNamespace, attrs.ParentWorkflowNamespaceId = ns, namespaceID(ns)
+		attrs.ParentWorkflowExecution, attrs.ParentInitiatedEventId = link.parent, link.initiated
+		attrs.RootWorkflowExecution = link.root
 	}
 	in := StartInput{Namespace: ns, WorkflowID: wfID, RunID: runID, Attrs: pj(attrs), StartTime: now, Signal: sig}
 	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
@@ -425,7 +431,7 @@ func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workf
 }
 
 // TerminateWorkflowExecution ends the execution without running workflow
-// code (terminateRun). The run that holds the romancy lock, if any, is not
+// code (terminateIn). The run that holds the romancy lock, if any, is not
 // fenced off by it: it stops when it reads the status (while it waits in
 // the process) or when it records its next round and finds the workflow
 // ID's record changed.
@@ -439,18 +445,16 @@ func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflows
 		if err != nil {
 			return err
 		}
-		st := s.store()
-		if err := terminateRun(tx, st, s.f.opts.Namespace, rec.RunID, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
+		if err := s.f.terminateIn(tx, rec, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
 			return err
 		}
 		rec.Open, rec.Status = false, statusTerminated
 		runID = rec.RunID
-		return writeRecord(tx, st, wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
+		return writeRecord(tx, s.store(), wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.f.poke(runID)
 	s.f.log.Info("execution terminated", "wf", req.GetWorkflowExecution().GetWorkflowId(), "run", runID, "reason", req.GetReason())
 	return &workflowservice.TerminateWorkflowExecutionResponse{}, nil
 }
@@ -552,6 +556,7 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 		WorkflowExecutionInfo: info,
 		WorkflowExtendedInfo:  ext,
 		PendingActivities:     pendingActivities(v.events),
+		PendingChildren:       pendingChildren(v.events),
 	}, nil
 }
 

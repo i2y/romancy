@@ -1,0 +1,726 @@
+package temporalcompat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
+
+	"github.com/i2y/romancy"
+	"github.com/i2y/romancy/internal/storage"
+	"github.com/i2y/romancy/retry"
+)
+
+// Child workflows, and the commands that reach other executions.
+//
+// A StartChildWorkflowExecution, SignalExternalWorkflowExecution or
+// RequestCancelExternalWorkflowExecution command leaves its initiated event
+// in the round that records the task. The run then carries the command out
+// in a transaction of its own, as a Temporal server's transfer task does,
+// and the outcome (ChildWorkflowExecutionStarted,
+// ExternalWorkflowExecutionSignaled, ...) is an input of its next task. A
+// transfer is a romancy activity: it runs once, and a run that replays gets
+// its recorded outcome.
+//
+// A child that closes tells its parent in the transaction that closes it: a
+// "child" message to the inbox of the parent's run. When a parent closes,
+// its run applies the parent close policy to its open children, one child
+// per transaction (closeSteps), before its romancy instance ends.
+//
+// Locks: a transaction takes the record of one workflow ID, and after it at
+// most the record of that run's parent. Nothing takes a child's record
+// while it holds its parent's, so two transactions never wait for each
+// other's records: PostgreSQL and MySQL would abort one of them, and the
+// abort is not a write conflict that romancy retries.
+
+// historyServiceIdentity is the identity a Temporal server gives the events
+// it writes on a workflow's behalf: a signal from another workflow, a
+// terminate by a parent close policy.
+const historyServiceIdentity = "history-service"
+
+// namespaceID is the ID of the namespace this frontend serves: stable for a
+// name, as a server's namespace ID is for the life of the namespace.
+func namespaceID(ns string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("romancy-temporalcompat:"+ns)).String()
+}
+
+// execRef is a workflow execution in an inbox message.
+type execRef struct {
+	WorkflowID string `json:"workflow_id"`
+	RunID      string `json:"run_id,omitempty"`
+}
+
+func (e *execRef) proto() *commonpb.WorkflowExecution {
+	if e == nil {
+		return nil
+	}
+	return &commonpb.WorkflowExecution{WorkflowId: e.WorkflowID, RunId: e.RunID}
+}
+
+// parentNote is the parent of a run, for the message its close sends.
+type parentNote struct {
+	WorkflowID string `json:"workflow_id"`
+	RunID      string `json:"run_id"`
+	Initiated  int64  `json:"initiated"` // the parent's StartChildWorkflowExecutionInitiated event
+}
+
+// parentOf is the parent of a run that a parent started (nil otherwise).
+func parentOf(attrs *historypb.WorkflowExecutionStartedEventAttributes) *parentNote {
+	p := attrs.GetParentWorkflowExecution()
+	if p.GetWorkflowId() == "" {
+		return nil
+	}
+	return &parentNote{WorkflowID: p.GetWorkflowId(), RunID: p.GetRunId(), Initiated: attrs.GetParentInitiatedEventId()}
+}
+
+// childLink is what a child's start records about its parent (startIn).
+type childLink struct {
+	parent    *commonpb.WorkflowExecution
+	initiated int64
+	root      *commonpb.WorkflowExecution
+}
+
+// childState is a child workflow the run initiated whose close it has not
+// recorded.
+type childState struct {
+	event *historypb.HistoryEvent // StartChildWorkflowExecutionInitiated
+	attrs *historypb.StartChildWorkflowExecutionInitiatedEventAttributes
+	// transferred: the start was carried out; its outcome is recorded or
+	// waits in r.carry.
+	transferred bool
+	runID       string // the run the start created ("" until then, or when it failed)
+	started     int64  // the ChildWorkflowExecutionStarted event (0 until recorded)
+	closing     bool   // its close waits in r.carry
+}
+
+// externalState is a signal or a cancel request to another execution whose
+// outcome the run has not recorded.
+type externalState struct {
+	event       *historypb.HistoryEvent // the initiated event
+	transferred bool
+}
+
+// transferIn is a transfer: the initiated event to carry out, and the run
+// that initiated it.
+type transferIn struct {
+	Namespace  string          `json:"namespace"`
+	WorkflowID string          `json:"workflow_id"`
+	RunID      string          `json:"run_id"`
+	Root       *execRef        `json:"root,omitempty"` // the run's root execution (nil: the run is its own)
+	Initiated  json.RawMessage `json:"initiated"`      // protojson HistoryEvent
+	// AfterClose starts a child whose parent close policy is ABANDON after
+	// the run closed: the task that closed the run initiated it, and a
+	// Temporal server starts such a child still (it drops the others).
+	AfterClose bool `json:"after_close,omitempty"`
+}
+
+// transferOut is a transfer's outcome: the event the run records next. It
+// is empty when the transfer was dropped because the run had closed.
+type transferOut struct {
+	Event json.RawMessage `json:"event,omitempty"` // protojson HistoryEvent without an ID
+}
+
+func transferID(initiated int64) string    { return fmt.Sprintf("transfer:%d", initiated) }
+func parentCloseID(initiated int64) string { return fmt.Sprintf("parent_close:%d", initiated) }
+
+// abortOn makes an error that is not a write conflict abort the run: a
+// transfer or a round is never recorded as failed.
+func abortOn(what string, err error) error {
+	if err == nil || storage.IsWriteConflict(err) || errors.Is(err, storage.ErrFSConflict) || errors.Is(err, errRetryTx) {
+		return err
+	}
+	return fmt.Errorf("%s: %v: %w", what, err, romancy.ErrRunAborted)
+}
+
+// kernelRetry runs the body of a transfer or a round again after a write
+// conflict (romancy restarts SQLite's at once; this covers the rest).
+var kernelRetry = &retry.Policy{
+	MaxAttempts: 1000, InitialInterval: 5 * time.Millisecond, Multiplier: 1.5, MaxInterval: 200 * time.Millisecond,
+}
+
+// afterCommit runs fn once tx commits, outside the transaction; a rollback
+// drops it.
+func afterCommit(tx context.Context, st storage.Storage, fn func(ctx context.Context)) {
+	ctx := context.WithoutCancel(storage.WithoutTransaction(tx))
+	_ = st.RegisterPostCommitCallback(tx, func() error {
+		fn(ctx)
+		return nil
+	})
+}
+
+// transfer carries out an initiated event, in the activity's transaction.
+func (f *Frontend) transfer(tx context.Context, in transferIn) (transferOut, error) {
+	ev := &historypb.HistoryEvent{}
+	if err := decodeInto(in.Initiated, ev); err != nil {
+		return transferOut{}, abortOn("transfer", err)
+	}
+	what := fmt.Sprintf("transfer %d %s", ev.GetEventId(), ev.GetEventType())
+	if !in.AfterClose {
+		// A Temporal server drops the transfers of a closed execution.
+		rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(in.Namespace, in.RunID))
+		if err != nil {
+			return transferOut{}, abortOn(what, err)
+		}
+		if rr == nil || rr.Status != statusRunning {
+			return transferOut{}, nil
+		}
+	}
+	var out *historypb.HistoryEvent
+	var err error
+	switch a := ev.Attributes.(type) {
+	case *historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes:
+		out, err = f.startChild(tx, in, ev.GetEventId(), a.StartChildWorkflowExecutionInitiatedEventAttributes)
+	case *historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes:
+		out, err = f.signalExternal(tx, in, ev.GetEventId(), a.SignalExternalWorkflowExecutionInitiatedEventAttributes)
+	case *historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
+		out, err = f.cancelExternal(tx, in, ev.GetEventId(), a.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes)
+	default:
+		err = fmt.Errorf("not a transfer")
+	}
+	if err != nil {
+		return transferOut{}, abortOn(what, err)
+	}
+	return transferOut{Event: pj(out)}, nil
+}
+
+func (f *Frontend) startChild(tx context.Context, in transferIn, initiated int64, a *historypb.StartChildWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
+	req := &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: f.opts.Namespace, WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
+		TaskQueue: a.GetTaskQueue(), Input: a.GetInput(), Header: a.GetHeader(),
+		WorkflowExecutionTimeout: a.GetWorkflowExecutionTimeout(), WorkflowRunTimeout: a.GetWorkflowRunTimeout(),
+		WorkflowTaskTimeout: a.GetWorkflowTaskTimeout(), WorkflowIdReusePolicy: a.GetWorkflowIdReusePolicy(),
+		RetryPolicy: a.GetRetryPolicy(), CronSchedule: a.GetCronSchedule(), Memo: a.GetMemo(),
+		SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(),
+	}
+	link := &childLink{
+		parent:    &commonpb.WorkflowExecution{WorkflowId: in.WorkflowID, RunId: in.RunID},
+		initiated: initiated, root: in.Root.proto(),
+	}
+	if link.root == nil {
+		link.root = link.parent
+	}
+	res, err := f.startIn(tx, req, nil, link)
+	var exists *serviceerror.WorkflowExecutionAlreadyStarted
+	if errors.As(err, &exists) {
+		return newEvent(time.Now(), &historypb.StartChildWorkflowExecutionFailedEventAttributes{
+			Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(), WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
+			Cause:   enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS,
+			Control: a.GetControl(), InitiatedEventId: initiated, WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), //nolint:staticcheck // Control correlates the SDK's command
+		}), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	afterCommit(tx, f.app.Storage(), func(context.Context) { f.started(res) })
+	return newEvent(time.Now(), &historypb.ChildWorkflowExecutionStartedEventAttributes{
+		Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(), InitiatedEventId: initiated,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId(), RunId: res.runID},
+		WorkflowType:      a.GetWorkflowType(), Header: a.GetHeader(),
+	}), nil
+}
+
+// reach takes the record lock of the execution a signal or a cancel request
+// names and returns its open run; ok is false when there is none (no such
+// workflow, its run closed, or, for a request only to a child, it is not a
+// child of the run that sent it).
+func (f *Frontend) reach(tx context.Context, in transferIn, target *commonpb.WorkflowExecution, childOnly bool) (runID string, ok bool, err error) {
+	rec, _, err := f.openRun(tx, target)
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if childOnly {
+		rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(f.opts.Namespace, rec.RunID))
+		if err != nil {
+			return "", false, err
+		}
+		if rr == nil || rr.ParentWorkflowID != in.WorkflowID || rr.ParentRunID != in.RunID {
+			return "", false, nil
+		}
+	}
+	return rec.RunID, true, nil
+}
+
+// sendIn puts a message into the inbox of a run whose record tx holds, and
+// wakes the run after the commit.
+func (f *Frontend) sendIn(tx context.Context, runID string, m InboxMessage) error {
+	st := f.app.Storage()
+	id, data, err := publishInbox(tx, st, runID, m)
+	if err != nil {
+		return err
+	}
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, runID, id, data) })
+	return nil
+}
+
+func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated int64, a *historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
+	target := a.GetWorkflowExecution()
+	runID, ok, err := f.reach(tx, in, target, a.GetChildWorkflowOnly())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return newEvent(time.Now(), &historypb.SignalExternalWorkflowExecutionFailedEventAttributes{
+			Cause:                        enumspb.SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND,
+			WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
+			WorkflowExecution: target, InitiatedEventId: initiated, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
+		}), nil
+	}
+	m := InboxMessage{
+		Kind: "signal", Name: a.GetSignalName(), Input: pj(a.GetInput()), Header: pj(a.GetHeader()),
+		Identity: historyServiceIdentity, External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID},
+	}
+	if err := f.sendIn(tx, runID, m); err != nil {
+		return nil, err
+	}
+	return newEvent(time.Now(), &historypb.ExternalWorkflowExecutionSignaledEventAttributes{
+		InitiatedEventId: initiated, Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
+		WorkflowExecution: target, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
+	}), nil
+}
+
+func (f *Frontend) cancelExternal(tx context.Context, in transferIn, initiated int64, a *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
+	target := a.GetWorkflowExecution()
+	runID, ok, err := f.reach(tx, in, target, a.GetChildWorkflowOnly())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return newEvent(time.Now(), &historypb.RequestCancelExternalWorkflowExecutionFailedEventAttributes{
+			Cause:                        enumspb.CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND,
+			WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
+			WorkflowExecution: target, InitiatedEventId: initiated, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command
+		}), nil
+	}
+	m := InboxMessage{
+		Kind: "cancel", Reason: a.GetReason(), Identity: historyServiceIdentity,
+		External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID}, ExternalInitiated: initiated,
+	}
+	if err := f.sendIn(tx, runID, m); err != nil {
+		return nil, err
+	}
+	return newEvent(time.Now(), &historypb.ExternalWorkflowExecutionCancelRequestedEventAttributes{
+		InitiatedEventId: initiated, Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(), WorkflowExecution: target,
+	}), nil
+}
+
+// parentCloseIn applies a parent close policy to one child.
+type parentCloseIn struct {
+	Namespace  string `json:"namespace"`
+	Parent     execRef
+	WorkflowID string `json:"workflow_id"`  // the child's
+	FirstRunID string `json:"first_run_id"` // the run the parent's start created: the first of the child's chain
+	Policy     int32  `json:"policy"`
+}
+
+// parentClose terminates a child, or asks it to cancel, when the run the
+// parent started is still the first run of the child's open chain.
+func (f *Frontend) parentClose(tx context.Context, in parentCloseIn) (struct{}, error) {
+	st := f.app.Storage()
+	path := wfPath(in.Namespace, in.WorkflowID)
+	rec, version, err := lockRecord[wfRecord](tx, st, path)
+	if err != nil {
+		return struct{}{}, abortOn("parent close policy", err)
+	}
+	if rec == nil || !rec.Open || rec.FirstRunID != in.FirstRunID {
+		return struct{}{}, nil
+	}
+	switch enumspb.ParentClosePolicy(in.Policy) {
+	case enumspb.PARENT_CLOSE_POLICY_TERMINATE:
+		if err := f.terminateIn(tx, rec, "by parent close policy", historyServiceIdentity, nil); err != nil {
+			return struct{}{}, abortOn("parent close policy", err)
+		}
+		rec.Open, rec.Status = false, statusTerminated
+		err = writeRecord(tx, st, path, rec, version)
+	case enumspb.PARENT_CLOSE_POLICY_REQUEST_CANCEL:
+		parent := in.Parent
+		err = f.sendIn(tx, rec.RunID, InboxMessage{Kind: "cancel", Identity: historyServiceIdentity, External: &parent})
+	}
+	return struct{}{}, abortOn("parent close policy", err)
+}
+
+// terminateIn terminates the current run of a workflow ID whose record tx
+// holds; the caller then updates the record. The run's parent hears of it
+// in the same transaction. A run that started children applies its parent
+// close policy before its romancy instance ends: it is woken with a
+// "terminated" message. Any other run's instance is cancelled here.
+func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identity string, details *commonpb.Payloads) error {
+	st := f.app.Storage()
+	ns, runID := rec.Namespace, rec.RunID
+	at := time.Now().UTC()
+	data, err := json.Marshal(terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at})
+	if err != nil {
+		return err
+	}
+	if err := st.AppendHistory(tx, &storage.HistoryEvent{
+		InstanceID: runID, ActivityID: "terminate", EventType: storage.HistoryActivityCompleted, EventData: data, DataType: "json",
+	}); err != nil {
+		return err
+	}
+	inst, err := st.GetInstance(tx, runID)
+	if err != nil {
+		return err
+	}
+	if inst != nil {
+		var in StartInput
+		attrs := &historypb.WorkflowExecutionStartedEventAttributes{}
+		if err := json.Unmarshal(inst.InputData, &in); err == nil && decodeInto(in.Attrs, attrs) == nil {
+			closeEv := newEvent(at, &historypb.WorkflowExecutionTerminatedEventAttributes{Reason: reason, Identity: identity, Details: details})
+			if err := f.notifyParent(tx, ns, parentOf(attrs), execRef{WorkflowID: rec.WorkflowID, RunID: runID}, closeEv); err != nil {
+				return err
+			}
+		}
+	}
+	if rec.Children {
+		if err := f.sendIn(tx, runID, InboxMessage{Kind: "terminated"}); err != nil {
+			return err
+		}
+	} else {
+		if err := st.CancelInstance(tx, runID, "temporal: terminated: "+reason); err != nil && !errors.Is(err, storage.ErrWorkflowNotCancellable) {
+			return err
+		}
+		afterCommit(tx, st, func(context.Context) { f.poke(runID) })
+	}
+	return closeRun(tx, st, ns, runID, statusTerminated, at, 0)
+}
+
+// notifyParent tells a run's parent that the run closed, in the transaction
+// that closes it: a "child" message to the inbox of the parent's run when
+// that run is still the open run of its workflow ID. (A parent that closed
+// has applied its close policy to the child, or applies it.) It takes the
+// parent's record lock after the caller's lock on the child's record.
+func (f *Frontend) notifyParent(tx context.Context, ns string, p *parentNote, child execRef, closeEv *historypb.HistoryEvent) error {
+	if p == nil || closeEv.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW {
+		return nil
+	}
+	st := f.app.Storage()
+	prec, _, err := lockRecord[wfRecord](tx, st, wfPath(ns, p.WorkflowID))
+	if err != nil {
+		return err
+	}
+	if prec == nil || prec.RunID != p.RunID || !prec.Open {
+		return nil
+	}
+	c := child
+	return f.sendIn(tx, p.RunID, InboxMessage{Kind: "child", Initiated: p.Initiated, Child: &c, Event: pj(closeEv)})
+}
+
+// --- the run's side ---------------------------------------------------------
+
+// transfers carries out the initiated events whose outcome the run has not
+// taken, in event order, and returns the outcomes.
+func (r *run) transfers() ([]*historypb.HistoryEvent, error) {
+	var ids []int64
+	for id, c := range r.children {
+		if !c.transferred {
+			ids = append(ids, id)
+		}
+	}
+	for id, x := range r.externals {
+		if !x.transferred {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var out []*historypb.HistoryEvent
+	for _, id := range ids {
+		ev, err := r.transfer(id, false)
+		if err != nil {
+			return nil, err
+		}
+		if ev != nil {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+// transfer runs the transfer activity of an initiated event and takes its
+// outcome (nil when it was dropped).
+func (r *run) transfer(id int64, afterClose bool) (*historypb.HistoryEvent, error) {
+	c, x := r.children[id], r.externals[id]
+	var initiated *historypb.HistoryEvent
+	switch {
+	case c != nil:
+		initiated = c.event
+	case x != nil:
+		initiated = x.event
+	default:
+		return nil, nil
+	}
+	in := transferIn{Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID, Initiated: pj(initiated), AfterClose: afterClose}
+	if root := r.attrs.GetRootWorkflowExecution(); root.GetWorkflowId() != "" {
+		in.Root = &execRef{WorkflowID: root.GetWorkflowId(), RunID: root.GetRunId()}
+	}
+	res, err := r.f.transferAct.Execute(r.ctx, in, romancy.WithActivityID(transferID(id)))
+	if err != nil {
+		return nil, err
+	}
+	if c != nil {
+		c.transferred = true
+	} else {
+		x.transferred = true
+	}
+	if len(res.Event) == 0 {
+		return nil, nil
+	}
+	ev := &historypb.HistoryEvent{}
+	if err := decodeInto(res.Event, ev); err != nil {
+		return nil, errHistory("%s: %v", transferID(id), err)
+	}
+	if a := ev.GetChildWorkflowExecutionStartedEventAttributes(); a != nil && c != nil {
+		c.runID = a.GetWorkflowExecution().GetRunId()
+	}
+	r.log.Info("transfer", "event", describe(initiated), "outcome", ev.GetEventType().String())
+	return ev, nil
+}
+
+// closeSteps applies the parent close policy of a run that closed to its
+// children: an ABANDON child the closing task initiated is started still, a
+// TERMINATE child is terminated, a REQUEST_CANCEL child is asked to cancel.
+// Signals and cancel requests the closing task sent are dropped, as on a
+// Temporal server.
+func (r *run) closeSteps() error {
+	ids := make([]int64, 0, len(r.children))
+	for id := range r.children {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		c := r.children[id]
+		if c.closing {
+			continue
+		}
+		policy := c.attrs.GetParentClosePolicy()
+		if !c.transferred {
+			// A start the run carried out before it closed is recorded as an
+			// activity even when no round recorded its outcome.
+			if _, ran := r.ctx.GetCachedResultRaw(transferID(id)); !ran && policy != enumspb.PARENT_CLOSE_POLICY_ABANDON {
+				continue
+			}
+			if _, err := r.transfer(id, true); err != nil {
+				return err
+			}
+		}
+		if c.runID == "" || policy == enumspb.PARENT_CLOSE_POLICY_ABANDON {
+			continue
+		}
+		in := parentCloseIn{
+			Namespace: r.ns, Parent: execRef{WorkflowID: r.wfID, RunID: r.runID},
+			WorkflowID: c.attrs.GetWorkflowId(), FirstRunID: c.runID, Policy: int32(policy),
+		}
+		if _, err := r.f.parentCloseAct.Execute(r.ctx, in, romancy.WithActivityID(parentCloseID(id))); err != nil {
+			return err
+		}
+		r.log.Info("parent close policy applied", "child", c.attrs.GetWorkflowId(), "policy", policy.String())
+	}
+	return nil
+}
+
+// childEvent is the event of a child's close message, or nil when the run
+// has no such open child.
+func (r *run) childEvent(m InboxMessage) []*historypb.HistoryEvent {
+	c := r.children[m.Initiated]
+	if c == nil || c.closing || m.Child == nil || m.Child.WorkflowID != c.attrs.GetWorkflowId() {
+		return nil
+	}
+	closed := &historypb.HistoryEvent{}
+	if err := decodeInto(m.Event, closed); err != nil {
+		r.log.Warn("child close message", "error", err)
+		return nil
+	}
+	ns, nsID, typ, exec := c.attrs.GetNamespace(), c.attrs.GetNamespaceId(), c.attrs.GetWorkflowType(), m.Child.proto()
+	now := time.Now()
+	var ev *historypb.HistoryEvent
+	switch a := closed.Attributes.(type) {
+	case *historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes:
+		ev = newEvent(now, &historypb.ChildWorkflowExecutionCompletedEventAttributes{
+			Result: a.WorkflowExecutionCompletedEventAttributes.GetResult(), Namespace: ns, NamespaceId: nsID,
+			WorkflowExecution: exec, WorkflowType: typ, InitiatedEventId: m.Initiated, StartedEventId: c.started,
+		})
+	case *historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes:
+		ev = newEvent(now, &historypb.ChildWorkflowExecutionFailedEventAttributes{
+			Failure: a.WorkflowExecutionFailedEventAttributes.GetFailure(), Namespace: ns, NamespaceId: nsID,
+			WorkflowExecution: exec, WorkflowType: typ, InitiatedEventId: m.Initiated, StartedEventId: c.started,
+			RetryState: a.WorkflowExecutionFailedEventAttributes.GetRetryState(),
+		})
+	case *historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes:
+		ev = newEvent(now, &historypb.ChildWorkflowExecutionCanceledEventAttributes{
+			Details: a.WorkflowExecutionCanceledEventAttributes.GetDetails(), Namespace: ns, NamespaceId: nsID,
+			WorkflowExecution: exec, WorkflowType: typ, InitiatedEventId: m.Initiated, StartedEventId: c.started,
+		})
+	case *historypb.HistoryEvent_WorkflowExecutionTimedOutEventAttributes:
+		ev = newEvent(now, &historypb.ChildWorkflowExecutionTimedOutEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: exec, WorkflowType: typ,
+			InitiatedEventId: m.Initiated, StartedEventId: c.started, RetryState: a.WorkflowExecutionTimedOutEventAttributes.GetRetryState(),
+		})
+	case *historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes:
+		ev = newEvent(now, &historypb.ChildWorkflowExecutionTerminatedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: exec, WorkflowType: typ,
+			InitiatedEventId: m.Initiated, StartedEventId: c.started,
+		})
+	default:
+		return nil
+	}
+	c.closing = true
+	return []*historypb.HistoryEvent{ev}
+}
+
+// applyChildEvent keeps the state of children and external requests up to
+// date with a recorded event.
+func (r *run) applyChildEvent(e *historypb.HistoryEvent) {
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes:
+		r.children[e.EventId] = &childState{event: e, attrs: a.StartChildWorkflowExecutionInitiatedEventAttributes}
+	case *historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes:
+		at := a.ChildWorkflowExecutionStartedEventAttributes
+		if c := r.children[at.GetInitiatedEventId()]; c != nil {
+			c.transferred, c.started, c.runID = true, e.EventId, at.GetWorkflowExecution().GetRunId()
+		}
+	case *historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes,
+		*historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
+		r.externals[e.EventId] = &externalState{event: e}
+	default:
+		if id, ok := childClosedID(e); ok {
+			delete(r.children, id)
+		}
+		if id, ok := externalDoneID(e); ok {
+			delete(r.externals, id)
+		}
+	}
+}
+
+// childClosedID is the initiated event of a child's start failure or close.
+func childClosedID(e *historypb.HistoryEvent) (int64, bool) {
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes:
+		return a.StartChildWorkflowExecutionFailedEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes:
+		return a.ChildWorkflowExecutionCompletedEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ChildWorkflowExecutionFailedEventAttributes:
+		return a.ChildWorkflowExecutionFailedEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ChildWorkflowExecutionCanceledEventAttributes:
+		return a.ChildWorkflowExecutionCanceledEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ChildWorkflowExecutionTimedOutEventAttributes:
+		return a.ChildWorkflowExecutionTimedOutEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ChildWorkflowExecutionTerminatedEventAttributes:
+		return a.ChildWorkflowExecutionTerminatedEventAttributes.GetInitiatedEventId(), true
+	}
+	return 0, false
+}
+
+// externalDoneID is the initiated event of a signal's or a cancel request's
+// outcome.
+func externalDoneID(e *historypb.HistoryEvent) (int64, bool) {
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_ExternalWorkflowExecutionSignaledEventAttributes:
+		return a.ExternalWorkflowExecutionSignaledEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_SignalExternalWorkflowExecutionFailedEventAttributes:
+		return a.SignalExternalWorkflowExecutionFailedEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_ExternalWorkflowExecutionCancelRequestedEventAttributes:
+		return a.ExternalWorkflowExecutionCancelRequestedEventAttributes.GetInitiatedEventId(), true
+	case *historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionFailedEventAttributes:
+		return a.RequestCancelExternalWorkflowExecutionFailedEventAttributes.GetInitiatedEventId(), true
+	}
+	return 0, false
+}
+
+// linkChildren points the close events of children started in the same
+// batch at their ChildWorkflowExecutionStarted events, whose IDs are given
+// when the batch is.
+func linkChildren(events []*historypb.HistoryEvent) {
+	started := map[int64]int64{}
+	for _, e := range events {
+		if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+			started[a.GetInitiatedEventId()] = e.EventId
+		}
+	}
+	if len(started) == 0 {
+		return
+	}
+	for _, e := range events {
+		switch a := e.Attributes.(type) {
+		case *historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes:
+			if at := a.ChildWorkflowExecutionCompletedEventAttributes; at.StartedEventId == 0 {
+				at.StartedEventId = started[at.GetInitiatedEventId()]
+			}
+		case *historypb.HistoryEvent_ChildWorkflowExecutionFailedEventAttributes:
+			if at := a.ChildWorkflowExecutionFailedEventAttributes; at.StartedEventId == 0 {
+				at.StartedEventId = started[at.GetInitiatedEventId()]
+			}
+		case *historypb.HistoryEvent_ChildWorkflowExecutionCanceledEventAttributes:
+			if at := a.ChildWorkflowExecutionCanceledEventAttributes; at.StartedEventId == 0 {
+				at.StartedEventId = started[at.GetInitiatedEventId()]
+			}
+		case *historypb.HistoryEvent_ChildWorkflowExecutionTimedOutEventAttributes:
+			if at := a.ChildWorkflowExecutionTimedOutEventAttributes; at.StartedEventId == 0 {
+				at.StartedEventId = started[at.GetInitiatedEventId()]
+			}
+		case *historypb.HistoryEvent_ChildWorkflowExecutionTerminatedEventAttributes:
+			if at := a.ChildWorkflowExecutionTerminatedEventAttributes; at.StartedEventId == 0 {
+				at.StartedEventId = started[at.GetInitiatedEventId()]
+			}
+		}
+	}
+}
+
+// pendingChildren are the children a history started that it has not seen
+// close, as DescribeWorkflowExecution lists them.
+func pendingChildren(events []*historypb.HistoryEvent) []*workflowpb.PendingChildExecutionInfo {
+	pending := map[int64]*workflowpb.PendingChildExecutionInfo{}
+	var order []int64
+	for _, e := range events {
+		if a := e.GetStartChildWorkflowExecutionInitiatedEventAttributes(); a != nil {
+			pending[e.EventId] = &workflowpb.PendingChildExecutionInfo{
+				WorkflowId: a.GetWorkflowId(), WorkflowTypeName: a.GetWorkflowType().GetName(),
+				InitiatedId: e.EventId, ParentClosePolicy: a.GetParentClosePolicy(),
+			}
+			order = append(order, e.EventId)
+			continue
+		}
+		if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+			if p := pending[a.GetInitiatedEventId()]; p != nil {
+				p.RunId = a.GetWorkflowExecution().GetRunId()
+			}
+			continue
+		}
+		if id, ok := childClosedID(e); ok {
+			delete(pending, id)
+		}
+	}
+	out := make([]*workflowpb.PendingChildExecutionInfo, 0, len(pending))
+	for _, id := range order {
+		if p := pending[id]; p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// badCommand is a command the server refuses: the task fails with cause.
+type badCommand struct {
+	cause enumspb.WorkflowTaskFailedCause
+	msg   string
+}
+
+func (e *badCommand) Error() string { return e.msg }
+
+func badCommandf(cause enumspb.WorkflowTaskFailedCause, format string, a ...any) error {
+	return &badCommand{cause: cause, msg: fmt.Sprintf(format, a...)}
+}
