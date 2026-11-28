@@ -17,7 +17,6 @@ import (
 )
 
 func TestSrvCancelWorkflowExternalRequestCancelWorkflowExecution(t *testing.T) {
-	t.Skip("temporalcompat: NotFound for RequestCancelWorkflowExecution uses a different message")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

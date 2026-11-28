@@ -216,10 +216,10 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 
 	p.State = enumspb.PENDING_ACTIVITY_STATE_SCHEDULED
 	if it := f.lookupATByID(v.in.WorkflowID, v.in.RunID, a.GetActivityId()); it != nil && it.resp.GetAttempt() == n {
-		if who, startedAt, _ := it.snapshot(); !startedAt.IsZero() {
+		if _, startedAt, _ := it.snapshot(); !startedAt.IsZero() {
 			p.State = enumspb.PENDING_ACTIVITY_STATE_STARTED
 			p.LastStartedTime = timestamppb.New(startedAt)
-			identity = who
+			identity = it.lastWorker()
 		}
 		if at, details := it.heartbeat(); !at.IsZero() {
 			heartbeat, heartbeatAt = details, at

@@ -214,7 +214,7 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 		}
 		return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: true}, nil
 	}
-	return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: it.beat(req.GetDetails())}, nil
+	return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: it.beat(req.GetDetails(), req.GetIdentity())}, nil
 }
 
 // ListTaskQueuePartitions answers one partition of each type, which this

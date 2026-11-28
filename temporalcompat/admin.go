@@ -275,7 +275,7 @@ func (s *service) DeleteWorkflowExecution(ctx context.Context, req *workflowserv
 		runID := exec.GetRunId()
 		if runID == "" {
 			if rec == nil {
-				return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", wfID)
+				return errWorkflowNotFound(wfID, "")
 			}
 			runID = rec.RunID
 		}

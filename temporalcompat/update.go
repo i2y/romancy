@@ -206,7 +206,7 @@ func (s *service) PollWorkflowExecutionUpdate(ctx context.Context, req *workflow
 			return nil, err
 		}
 		if rec == nil {
-			return nil, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
+			return nil, errWorkflowNotFound(exec.GetWorkflowId(), "")
 		}
 		runID = rec.RunID
 	}
@@ -249,7 +249,7 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 			return err
 		}
 		if rec == nil {
-			return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
+			return errWorkflowNotFound(exec.GetWorkflowId(), exec.GetRunId())
 		}
 		if first := req.GetFirstExecutionRunId(); first != "" && first != rec.FirstRunID {
 			return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and first execution run ID %q", exec.GetWorkflowId(), first)

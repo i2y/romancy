@@ -20,6 +20,7 @@
 package temporalcompat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -602,12 +603,15 @@ type atItem struct {
 	gone     chan struct{} // closed when the attempt stops waiting (end)
 	goneOnce sync.Once
 
-	mu         sync.Mutex
-	identity   string
-	startedAt  time.Time
-	lastBeat   time.Time // the start, then the last heartbeat
-	beatAt     time.Time // the last heartbeat; zero before the first
-	details    *commonpb.Payloads
+	mu        sync.Mutex
+	identity  string
+	startedAt time.Time
+	lastBeat  time.Time // the start, then the last heartbeat
+	beatAt    time.Time // the last heartbeat; zero before the first
+	details   *commonpb.Payloads
+	// beatBy is the identity of the last heartbeat that named one: a
+	// Temporal server's RetryLastWorkerIdentity, which Describe shows.
+	beatBy     string
 	cancelReq  bool
 	fabricated bool // taken for a completion by ID (takeOnBehalf)
 }
@@ -642,13 +646,24 @@ func (it *atItem) take(identity string) {
 
 // beat records a heartbeat and answers whether cancellation was requested.
 // As on a Temporal server, its details replace the earlier ones, even when
-// there are none.
-func (it *atItem) beat(details *commonpb.Payloads) bool {
+// there are none, and an identity it names is the attempt's last worker.
+func (it *atItem) beat(details *commonpb.Payloads, identity string) bool {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	it.lastBeat = time.Now().UTC()
 	it.beatAt, it.details = it.lastBeat, details
+	if identity != "" {
+		it.beatBy = identity
+	}
 	return it.cancelReq
+}
+
+// lastWorker is the identity Describe shows for the attempt: that of the
+// last heartbeat that named one, else the worker's that took it.
+func (it *atItem) lastWorker() string {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return cmp.Or(it.beatBy, it.identity)
 }
 
 // heartbeat is the attempt's last heartbeat: its time (zero if there was

@@ -1258,7 +1258,6 @@ func TestSrvActivityClientActivityHeartbeatDetailsDuringRetry(t *testing.T) {
 }
 
 func TestSrvActivityActivityHeartBeat_RecordIdentity(t *testing.T) {
-	t.Skip("temporalcompat: RecordActivityTaskHeartbeat identity is not reflected in pending activity info")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-activity-complete-tq", "srv-activity-reject-tq")
 

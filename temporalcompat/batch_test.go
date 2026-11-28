@@ -427,7 +427,7 @@ func TestBatchRPCValidation(t *testing.T) {
 	cancel()
 	requireInvalidArgumentMessage(t, "stop without reason", err, "Reason is not set on request.")
 
-	missingMessage := "workflow execution not found for workflow ID \"batch-no-such-job\""
+	missingMessage := "workflow not found for ID: batch-no-such-job"
 	ctx, cancel = rpcCtx(5 * time.Second)
 	_, err = ws.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{
 		Namespace: temporalcompat.Namespace, JobId: "batch-no-such-job",

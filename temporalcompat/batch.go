@@ -672,7 +672,7 @@ func (f *Frontend) readBatchRecord(ctx context.Context, ns, jobID string) (*batc
 		return nil, err
 	}
 	if rec == nil {
-		return nil, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", jobID)
+		return nil, errWorkflowNotFound(jobID, "")
 	}
 	return rec, nil
 }
@@ -785,7 +785,7 @@ func (s *service) StopBatchOperation(ctx context.Context, req *workflowservice.S
 			return err
 		}
 		if rec == nil {
-			return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", req.GetJobId())
+			return errWorkflowNotFound(req.GetJobId(), "")
 		}
 		if rec.State != "running" {
 			return errWorkflowCompleted()

@@ -126,7 +126,7 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 		// the activity's context, as with a Temporal server.
 		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
-	return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: it.beat(req.GetDetails())}, nil
+	return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: it.beat(req.GetDetails(), req.GetIdentity())}, nil
 }
 
 func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflowservice.RespondActivityTaskCompletedRequest) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
@@ -598,7 +598,7 @@ func (f *Frontend) findRun(tx context.Context, exec *commonpb.WorkflowExecution)
 		return nil, 0, false, err
 	}
 	if rec == nil {
-		return nil, 0, false, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
+		return nil, 0, false, errWorkflowNotFound(exec.GetWorkflowId(), exec.GetRunId())
 	}
 	if run := exec.GetRunId(); run != "" && run != rec.RunID {
 		rr, err := readRecord[runRecord](tx, st, runPath(f.opts.Namespace, run))
@@ -961,9 +961,19 @@ func (f *Frontend) currentRun(ctx context.Context, wfID string) (string, error) 
 		return "", err
 	}
 	if rec == nil {
-		return "", serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", wfID)
+		return "", errWorkflowNotFound(wfID, "")
 	}
 	return rec.RunID, nil
+}
+
+// errWorkflowNotFound is a Temporal server's NotFound for a workflow ID with
+// no execution (the persistence's GetCurrentExecution), and for a run ID
+// that names none (GetWorkflowExecution).
+func errWorkflowNotFound(wfID, runID string) error {
+	if runID == "" {
+		return serviceerror.NewNotFoundf("workflow not found for ID: %v", wfID)
+	}
+	return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", wfID, runID)
 }
 
 // view reads a run (the current one when runID is empty): event 1 from its
