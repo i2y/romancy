@@ -35,9 +35,10 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 	state = enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET
 	if p := r.attrs.GetRetryPolicy(); p != nil && kind != closeCompleted {
 		retried := failure
-		if kind == closeTimedOut {
+		if kind == closeTimedOut { // as the server's NewTimeoutFailure
 			retried = &failurepb.Failure{
 				Message: "workflow timeout",
+				Source:  "Server",
 				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
 					TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
 				}},

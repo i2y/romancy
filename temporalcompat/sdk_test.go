@@ -1327,6 +1327,42 @@ func TestWorkflowRetryPolicy(t *testing.T) {
 	}
 }
 
+// TestWorkflowRetryAfterRunTimeout checks the retry of a run that timed
+// out: the next run's continued failure is a Temporal server's workflow
+// timeout failure, with the server as its source.
+func TestWorkflowRetryAfterRunTimeout(t *testing.T) {
+	t.Parallel()
+	const wfName = "workflow-retry-timeout-workflow"
+
+	wf := func(ctx workflow.Context) (int32, error) {
+		attempt := workflow.GetInfo(ctx).Attempt
+		if attempt == 1 {
+			if err := workflow.Sleep(ctx, 5*time.Second); err != nil {
+				return 0, err
+			}
+		}
+		return attempt, nil
+	}
+	e := newEnv(t, func(reg worker.Registry) { registerWorkflow(reg, wfName, wf) })
+
+	run := startWorkflow(t, e, client.StartWorkflowOptions{
+		ID: "workflow-retry-timeout", WorkflowRunTimeout: 500 * time.Millisecond,
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: 100 * time.Millisecond, BackoffCoefficient: 1},
+	}, wfName)
+	var attempt int32
+	if err := getWorkflowResult(t, run, &attempt); err != nil {
+		t.Fatalf("retried workflow result: %v", err)
+	}
+	if attempt != 2 {
+		t.Fatalf("attempt = %d, want 2", attempt)
+	}
+	events := collectHistory(t, e.client, run.GetID(), "")
+	f := events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedFailure()
+	if f.GetMessage() != "workflow timeout" || f.GetSource() != "Server" || f.GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
+		t.Fatalf("continued failure = %v, want the server's workflow timeout", f)
+	}
+}
+
 func TestCronSchedule(t *testing.T) {
 	t.Parallel()
 	const wfName = "cron-workflow"
