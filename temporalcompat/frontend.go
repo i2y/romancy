@@ -499,6 +499,20 @@ func (f *Frontend) lookupAT(token []byte) *atItem {
 	return f.ats[string(token)]
 }
 
+// lookupATByID is the by-ID form of lookupAT: the in-flight attempt of one
+// run and activity ID, whether a worker has taken it or not.
+func (f *Frontend) lookupATByID(wfID, runID, activityID string) *atItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.ats {
+		exec := it.resp.GetWorkflowExecution()
+		if exec.GetWorkflowId() == wfID && exec.GetRunId() == runID && it.resp.GetActivityId() == activityID {
+			return it
+		}
+	}
+	return nil
+}
+
 // inflightHistory is the history of a run with a workflow task in flight:
 // the recorded events and the task's scheduled event, and its started event
 // once a worker took the task, as a Temporal server's history has them. It

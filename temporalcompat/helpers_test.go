@@ -180,11 +180,3 @@ func receiveWithTimeout[T any](t *testing.T, ch <-chan T, what string) T {
 		return zero
 	}
 }
-
-func skipUnsupported(t *testing.T, reason string) {
-	t.Helper()
-	if os.Getenv("TEMPORALCOMPAT_RUN_UNSUPPORTED") != "1" {
-		t.Skip("unsupported temporalcompat feature: " + reason)
-	}
-	t.Logf("running test of unsupported temporalcompat feature: %s", reason)
-}

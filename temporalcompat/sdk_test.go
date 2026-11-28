@@ -839,7 +839,6 @@ func TestStartMemoAndTypedSearchAttributes(t *testing.T) {
 
 func TestAsyncActivityCompletion(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "async completion by ID: RespondActivityTaskCompletedById is not implemented")
 	const wfName = "async-activity-workflow"
 	const actName = "async-activity"
 
