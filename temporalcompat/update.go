@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -123,6 +125,10 @@ func errWorkflowCompleted() error {
 	return serviceerror.NewNotFound("workflow execution already completed")
 }
 
+// abortedByCloseMessage is the NotFound of an update its run closed before
+// accepting, as a Temporal server words it.
+const abortedByCloseMessage = "workflow update was aborted by closing workflow"
+
 func errUpdateNotFound(id string) error {
 	return serviceerror.NewNotFoundf("update %q not found", id)
 }
@@ -160,24 +166,16 @@ func (s *service) UpdateWorkflowExecution(ctx context.Context, req *workflowserv
 	if err := f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	req = proto.Clone(req).(*workflowservice.UpdateWorkflowExecutionRequest)
+	if err := validateUpdate(req); err != nil {
+		return nil, err
+	}
 	exec, id := req.GetWorkflowExecution(), req.GetRequest().GetMeta().GetUpdateId()
-	switch {
-	case exec.GetWorkflowId() == "":
-		return nil, serviceerror.NewInvalidArgument("WorkflowId is not set on request.")
-	case id == "":
-		return nil, serviceerror.NewInvalidArgument("Update ID is not set on request.")
-	case req.GetRequest().GetInput().GetName() == "":
-		return nil, serviceerror.NewInvalidArgument("Update name is not set on request.")
-	}
-	want := req.GetWaitPolicy().GetLifecycleStage()
-	if want == enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED {
-		want = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
-	}
 	runID, err := f.admitUpdate(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	stage, outcome, err := f.waitUpdate(ctx, runID, id, want)
+	stage, outcome, err := f.waitUpdate(ctx, runID, id, req.GetWaitPolicy().GetLifecycleStage())
 	if err != nil {
 		return nil, err
 	}
@@ -256,21 +254,12 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 			return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and first execution run ID %q", exec.GetWorkflowId(), first)
 		}
 		runID = cmp.Or(exec.GetRunId(), rec.RunID)
-		path := updPath(ns, runID, id)
-		obj, err := st.FSGet(tx, path)
+		ur, version, err := readUpdate(tx, st, updPath(ns, runID, id))
 		if err != nil {
 			return err
 		}
-		var version int64
-		if obj != nil {
-			var ur updRecord
-			if err := json.Unmarshal(obj.Data, &ur); err != nil {
-				return err
-			}
-			if ur.Stage != updRejected {
-				return nil // admitted before: wait for it
-			}
-			version = obj.Version
+		if ur != nil && ur.Stage != updRejected {
+			return nil // admitted before: wait for it
 		}
 		if runID != rec.RunID || !rec.Open {
 			rr, err := readRecord[runRecord](tx, st, runPath(ns, runID))
@@ -282,11 +271,7 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 			}
 			return errWorkflowCompleted()
 		}
-		if err := writeRecord(tx, st, path, updRecord{UpdateID: id, Stage: updAdmitted}, version); err != nil {
-			return err
-		}
-		msgID, data, err := publishInbox(tx, st, runID, InboxMessage{Kind: "update", Update: pj(upd)})
-		sent = &sentMessage{runID: runID, id: msgID, data: data}
+		sent, err = admitIn(tx, st, ns, runID, upd, version)
 		return err
 	})
 	if err != nil {
@@ -296,6 +281,69 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
 	}
 	return runID, nil
+}
+
+// readUpdate reads an update's record and its version (0 when there is
+// none).
+func readUpdate(ctx context.Context, st storage.Storage, path string) (*updRecord, int64, error) {
+	obj, err := st.FSGet(ctx, path)
+	if err != nil || obj == nil {
+		return nil, 0, err
+	}
+	ur := &updRecord{}
+	if err := json.Unmarshal(obj.Data, ur); err != nil {
+		return nil, 0, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return ur, obj.Version, nil
+}
+
+// admitIn admits an update into a run in tx: it writes the update's record
+// (stage admitted; version is the record's, 0 for a new one) and puts the
+// request into the run's inbox. Waking the run is the caller's, after the
+// commit.
+func admitIn(tx context.Context, st storage.Storage, ns, runID string, upd *updatepb.Request, version int64) (*sentMessage, error) {
+	id := upd.GetMeta().GetUpdateId()
+	if err := writeRecord(tx, st, updPath(ns, runID, id), updRecord{UpdateID: id, Stage: updAdmitted}, version); err != nil {
+		return nil, err
+	}
+	msgID, data, err := publishInbox(tx, st, runID, InboxMessage{Kind: "update", Update: pj(upd)})
+	if err != nil {
+		return nil, err
+	}
+	return &sentMessage{runID: runID, id: msgID, data: data}, nil
+}
+
+// validateUpdate checks an update request as a Temporal server's frontend
+// does, and fills in what it fills in: an update ID, the wait stage
+// ACCEPTED.
+func validateUpdate(req *workflowservice.UpdateWorkflowExecutionRequest) error {
+	switch exec := req.GetWorkflowExecution(); {
+	case exec == nil:
+		return serviceerror.NewInvalidArgument("Execution is not set on request.")
+	case exec.GetWorkflowId() == "":
+		return serviceerror.NewInvalidArgument("WorkflowId is not set on request.")
+	case req.GetRequest().GetMeta() == nil:
+		return serviceerror.NewInvalidArgument("Update meta is not set on request.")
+	}
+	if meta := req.GetRequest().GetMeta(); meta.GetUpdateId() == "" {
+		meta.UpdateId = uuid.NewString()
+	}
+	switch {
+	case req.GetRequest().GetInput() == nil:
+		return serviceerror.NewInvalidArgument("Update input is not set on request.")
+	case req.GetRequest().GetInput().GetName() == "":
+		return serviceerror.NewInvalidArgument("Update name is not set on request.")
+	}
+	if req.WaitPolicy == nil {
+		req.WaitPolicy = &updatepb.WaitPolicy{}
+	}
+	switch req.WaitPolicy.GetLifecycleStage() {
+	case enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED:
+		req.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
+	case enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED:
+		return serviceerror.NewPermissionDenied("UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.", "")
+	}
+	return nil
 }
 
 // waitUpdate waits until the update reaches stage want, or for the long
@@ -363,7 +411,7 @@ func (f *Frontend) updateStage(ctx context.Context, runID, id string) (enumspb.U
 		return enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, nil, nil
 	}
 	if rr.Status != statusRunning {
-		return 0, nil, errWorkflowCompleted()
+		return 0, nil, serviceerror.NewNotFound(abortedByCloseMessage)
 	}
 	return enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED, nil, nil
 }

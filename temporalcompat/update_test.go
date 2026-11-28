@@ -433,10 +433,9 @@ func TestUpdateAtClose(t *testing.T) {
 		once.Do(func() {
 			ctx, cancel := rpcCtx(5 * time.Second)
 			defer cancel()
-			_, admitErr = e.client.WorkflowService().UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
+			admitErr = temporalcompat.AdmitUpdate(ctx, e.frontend, &workflowservice.UpdateWorkflowExecutionRequest{
 				Namespace:         temporalcompat.Namespace,
 				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID},
-				WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
 				Request: &updatepb.Request{
 					Meta:  &updatepb.Meta{UpdateId: "late"},
 					Input: &updatepb.Input{Name: "add", Args: mustPayloads(t, 7)},
@@ -508,6 +507,25 @@ func TestUpdateErrors(t *testing.T) {
 	})
 	if !errors.As(err, &bad) {
 		t.Fatalf("update without a name: %v", err)
+	}
+	// A Temporal server refuses to wait for ADMITTED, and gives an update
+	// without an ID one.
+	_, err = svc.UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
+		Namespace: temporalcompat.Namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id},
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+		Request:    &updatepb.Request{Meta: &updatepb.Meta{UpdateId: "u"}, Input: &updatepb.Input{Name: "add", Args: mustPayloads(t, 1)}},
+	})
+	var denied *serviceerror.PermissionDenied
+	if !errors.As(err, &denied) {
+		t.Fatalf("update waiting for ADMITTED: %v", err)
+	}
+	resp, err := svc.UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
+		Namespace: temporalcompat.Namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id},
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+		Request:    &updatepb.Request{Meta: &updatepb.Meta{}, Input: &updatepb.Input{Name: "add", Args: mustPayloads(t, 2)}},
+	})
+	if err != nil || resp.GetUpdateRef().GetUpdateId() == "" || resp.GetOutcome().GetSuccess() == nil {
+		t.Fatalf("update without an ID: %v, %v", resp, err)
 	}
 	_, err = svc.PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
 		Namespace: temporalcompat.Namespace,

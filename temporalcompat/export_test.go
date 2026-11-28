@@ -3,6 +3,8 @@ package temporalcompat
 import (
 	"context"
 	"time"
+
+	"go.temporal.io/api/workflowservice/v1"
 )
 
 // SetBeforeCloseRound makes the frontend call fn just before it records a
@@ -38,4 +40,14 @@ func WakeSchedule(ctx context.Context, f *Frontend, scheduleID string) error {
 	}
 	f.wakeSchedule(id)
 	return nil
+}
+
+// AdmitUpdate admits an update as UpdateWorkflowExecution does, without
+// waiting for it (a Temporal server refuses the wait stage ADMITTED).
+func AdmitUpdate(ctx context.Context, f *Frontend, req *workflowservice.UpdateWorkflowExecutionRequest) error {
+	if err := validateUpdate(req); err != nil {
+		return err
+	}
+	_, err := f.admitUpdate(ctx, req)
+	return err
 }

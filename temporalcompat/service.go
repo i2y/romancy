@@ -177,6 +177,9 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	if err := validateStart(req); err != nil {
+		return nil, err
+	}
 	var res startResult
 	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
 		res, err = s.f.startIn(tx, req, nil, nil, "")
@@ -186,7 +189,33 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		return nil, err
 	}
 	s.f.started(res)
-	return &workflowservice.StartWorkflowExecutionResponse{RunId: res.runID, Started: res.started}, nil
+	return &workflowservice.StartWorkflowExecutionResponse{
+		RunId: res.runID, Started: res.started, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		Link: startedEventLink(s.f.opts.Namespace, req.GetWorkflowId(), res.runID),
+	}, nil
+}
+
+// validateStart checks a start request as a Temporal server's frontend
+// does (not its retry policy, cron schedule or timeouts).
+func validateStart(req *workflowservice.StartWorkflowExecutionRequest) error {
+	reuse, conflict := req.GetWorkflowIdReusePolicy(), req.GetWorkflowIdConflictPolicy()
+	switch {
+	case req.GetWorkflowId() == "":
+		return serviceerror.NewInvalidArgument("WorkflowId is not set on request.")
+	case req.GetCronSchedule() != "" && req.GetWorkflowStartDelay() != nil:
+		return serviceerror.NewInvalidArgument("CronSchedule and WorkflowStartDelay may not be used together.")
+	case req.GetWorkflowType().GetName() == "":
+		return serviceerror.NewInvalidArgument("WorkflowType is not set on request.")
+	case req.GetTaskQueue() == nil:
+		return serviceerror.NewInvalidArgument("taskQueue is not set")
+	case req.GetTaskQueue().GetName() == "":
+		return serviceerror.NewInvalidArgument("missing task queue name")
+	case conflict != enumspb.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED && reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING: //nolint:staticcheck // deprecated, still sent by older clients
+		return serviceerror.NewInvalidArgument("Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy")
+	case conflict == enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING && reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE:
+		return serviceerror.NewInvalidArgument("Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING")
+	}
+	return nil
 }
 
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {
