@@ -579,6 +579,10 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	if err != nil {
 		return nil, err
 	}
+	pending, err := s.f.pendingActivities(v, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	a := v.attrs
 	searchAttrs, memo := attributesOf(v.events)
 	info := &workflowpb.WorkflowExecutionInfo{
@@ -622,7 +626,7 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 		},
 		WorkflowExecutionInfo: info,
 		WorkflowExtendedInfo:  ext,
-		PendingActivities:     pendingActivities(v.events),
+		PendingActivities:     pending,
 		PendingChildren:       pendingChildren(v.events),
 	}, nil
 }
@@ -651,35 +655,6 @@ func closeStatus(t enumspb.EventType) enumspb.WorkflowExecutionStatus {
 	return statusEnums[closeStatusName(t)]
 }
 
-func pendingActivities(events []*historypb.HistoryEvent) []*workflowpb.PendingActivityInfo {
-	var out []*workflowpb.PendingActivityInfo
-	open := map[int64]*workflowpb.PendingActivityInfo{}
-	for _, e := range events {
-		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
-			p := &workflowpb.PendingActivityInfo{ActivityId: a.GetActivityId(), ActivityType: a.GetActivityType(),
-				State: enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, Attempt: 1}
-			open[e.EventId] = p
-			out = append(out, p)
-			continue
-		}
-		if s := activityScheduledID(e); s != 0 && e.EventType != enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED &&
-			e.EventType != enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED {
-			delete(open, s)
-		} else if s != 0 && e.EventType == enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED && open[s] != nil {
-			open[s].State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
-		}
-	}
-	res := out[:0]
-	for _, p := range out {
-		for _, q := range open {
-			if p == q {
-				res = append(res, p)
-			}
-		}
-	}
-	return res
-}
-
 // --- reading executions ----------------------------------------------------------
 
 // execView is a run as the database has it.
@@ -689,6 +664,8 @@ type execView struct {
 	attrs  *historypb.WorkflowExecutionStartedEventAttributes
 	events []*historypb.HistoryEvent
 	closed *historypb.HistoryEvent
+	// attempts are the recorded activity attempts, by scheduled event ID.
+	attempts map[int64]*activityAttempts
 }
 
 // currentRun is the run ID of a workflow ID's current run.
@@ -763,6 +740,8 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 			case row.ActivityID == "terminate" && term == nil:
 				term = &terminateRecord{}
 				_ = json.Unmarshal(row.EventData, term)
+			default:
+				v.addAttempt(row)
 			}
 		}
 		if !more || len(rows) == 0 {

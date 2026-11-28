@@ -34,27 +34,27 @@ const (
 func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *commonpb.Payloads, now time.Time) (next *StartInput, state enumspb.RetryState) {
 	state = enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET
 	if p := r.attrs.GetRetryPolicy(); p != nil && kind != closeCompleted {
-		var retry bool
-		state, retry = retryDecision(p, failure, r.attrs.GetAttempt())
-		if retry {
-			wait := backoff(p, r.attrs.GetAttempt())
-			if exp := r.attrs.GetWorkflowExecutionExpirationTime(); exp != nil && !exp.AsTime().IsZero() && now.Add(wait).After(exp.AsTime()) {
-				state = enumspb.RETRY_STATE_TIMEOUT
-			} else {
-				attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, wait)
-				attrs.Attempt = r.attrs.GetAttempt() + 1
-				attrs.ContinuedFailure = failure
-				if kind == closeTimedOut {
-					attrs.ContinuedFailure = &failurepb.Failure{
-						Message: "workflow timeout",
-						FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
-							TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
-						}},
-					}
-				}
-				attrs.LastCompletionResult = r.attrs.GetLastCompletionResult()
-				return r.nextInput(attrs, now), state
+		retried := failure
+		if kind == closeTimedOut {
+			retried = &failurepb.Failure{
+				Message: "workflow timeout",
+				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
+					TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+				}},
 			}
+		}
+		var expiration time.Time // none: a nil timestamp is 1970, not zero
+		if e := r.attrs.GetWorkflowExecutionExpirationTime(); e != nil {
+			expiration = e.AsTime()
+		}
+		var wait time.Duration
+		wait, state = workflowRetry(p, retried, r.attrs.GetAttempt(), now, expiration)
+		if state == enumspb.RETRY_STATE_IN_PROGRESS {
+			attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, wait)
+			attrs.Attempt = r.attrs.GetAttempt() + 1
+			attrs.ContinuedFailure = retried
+			attrs.LastCompletionResult = r.attrs.GetLastCompletionResult()
+			return r.nextInput(attrs, now), state
 		}
 	}
 	if cs := r.attrs.GetCronSchedule(); cs != "" {

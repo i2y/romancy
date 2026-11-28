@@ -45,7 +45,11 @@ type attemptResult struct {
 	Lost        bool                `json:"lost,omitempty"`
 	Identity    string              `json:"identity,omitempty"`
 	Heartbeat   json.RawMessage     `json:"heartbeat,omitempty"`
-	EndedAt     time.Time           `json:"ended_at"`
+	// HeartbeatAt is when the attempt last heartbeated: Heartbeat is that
+	// heartbeat's details. Zero when the attempt did not heartbeat, and
+	// Heartbeat is the details it was given.
+	HeartbeatAt time.Time `json:"heartbeat_at,omitzero"`
+	EndedAt     time.Time `json:"ended_at"`
 
 	ack chan error // the worker's response, answered once this is recorded
 }
@@ -130,8 +134,6 @@ func (a *actState) setCurrent(it *atItem, q *queue[*atItem]) bool {
 
 // attempts runs the attempts of one activity until it closes.
 func (r *run) attempts(a *actState) (finalOutcome, error) {
-	policy := a.attrs.GetRetryPolicy()
-	scheduleToClose := a.attrs.GetScheduleToCloseTimeout().AsDuration()
 	var prevFailure *failurepb.Failure
 	var heartbeat *commonpb.Payloads
 	notBefore := time.Time{}
@@ -146,9 +148,7 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 		if err != nil {
 			return finalOutcome{}, err
 		}
-		if p := payloads(res.Heartbeat); p != nil {
-			heartbeat = p
-		}
+		heartbeat = res.heartbeat(heartbeat)
 		switch res.Kind {
 		case "completed", "canceled":
 			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure}, nil
@@ -161,26 +161,22 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 			return finalOutcome{}, nil
 		}
 		fail := res.failure(heartbeat)
-		state, again := retryDecision(policy, fail, n)
-		next := res.EndedAt.Add(backoff(policy, n))
-		switch {
-		case res.Kind == "timed_out" && (res.TimeoutType == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START ||
-			res.TimeoutType == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE):
-			state, again = enumspb.RETRY_STATE_TIMEOUT, false
-		case again && scheduleToClose > 0 && next.After(a.scheduledAt.Add(scheduleToClose)):
-			state, again = enumspb.RETRY_STATE_TIMEOUT, false
-		case again && a.cancelSeen():
-			state, again = enumspb.RETRY_STATE_CANCEL_REQUESTED, false
-		}
-		if !again {
+		wait, state := activityRetry(a.attrs, a.scheduledAt, res.EndedAt, fail, n, a.cancelSeen())
+		if state != enumspb.RETRY_STATE_IN_PROGRESS {
 			if res.Kind == "timed_out" {
+				if state == enumspb.RETRY_STATE_TIMEOUT {
+					// The retry would come after the ScheduleToClose
+					// timeout: a Temporal server reports that timeout.
+					fail = timeoutFailure(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, heartbeat)
+				}
 				fail.Cause = prevFailure
 			}
 			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure, failure: fail, retryState: state}, nil
 		}
+		next := res.EndedAt.Add(wait)
 		r.log.Info("activity attempt failed: retrying", "activity", a.attrs.GetActivityType().GetName(), "attempt", n,
 			"kind", res.Kind, "lost", res.Lost, "failure", fail.GetMessage(), "retry_in", time.Until(next).Round(time.Millisecond).String())
-		prevFailure = fail
+		prevFailure = res.retriedFailure()
 		notBefore = next
 	}
 }
@@ -325,10 +321,21 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 	defer q.remove(it)
 	r.log.Info("activity: attempt handed to the worker", "activity", attrs.GetActivityType().GetName(), "id", attrs.GetActivityId(), "attempt", n)
 
+	// ended completes how the attempt ended: the worker that took it, and
+	// its heartbeat, as a Temporal server keeps it: the last one of the
+	// attempt, else the one the attempt was given.
+	ended := func(out attemptResult) attemptResult {
+		out.Identity, _, _ = it.snapshot()
+		out.EndedAt = time.Now().UTC()
+		if at, details := it.heartbeat(); !at.IsZero() {
+			out.Heartbeat, out.HeartbeatAt = pj(details), at
+		} else {
+			out.Heartbeat = pj(heartbeat)
+		}
+		return out
+	}
 	timedOut := func(tt enumspb.TimeoutType) (attemptResult, error) {
-		identity, _, details := it.snapshot()
-		return attemptResult{Kind: "timed_out", TimeoutType: tt, Identity: identity, Heartbeat: pj(firstNonNil(details, heartbeat)),
-			EndedAt: time.Now().UTC()}, nil
+		return ended(attemptResult{Kind: "timed_out", TimeoutType: tt}), nil
 	}
 	var startToClose, scheduleToStart, scheduleToClose <-chan time.Time
 	if d := attrs.GetScheduleToStartTimeout().AsDuration(); d > 0 {
@@ -358,15 +365,15 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			startToCloseTimer = time.NewTimer(attrs.GetStartToCloseTimeout().AsDuration())
 			startToClose = startToCloseTimer.C
 		case res := <-it.result:
-			identity, _, details := it.snapshot()
-			out := attemptResult{Identity: identity, Heartbeat: pj(firstNonNil(details, heartbeat)), EndedAt: time.Now().UTC(), ack: res.ack}
+			out := ended(attemptResult{ack: res.ack})
 			switch {
 			case res.completed != nil:
 				out.Kind, out.Result = "completed", pj(res.completed.GetResult())
 			case res.failed != nil:
 				out.Kind, out.Failure = "failed", pj(res.failed.GetFailure())
 				if d := res.failed.GetLastHeartbeatDetails(); d != nil {
-					out.Heartbeat = pj(d)
+					// As a heartbeat, on a Temporal server.
+					out.Heartbeat, out.HeartbeatAt = pj(d), out.EndedAt
 				}
 			case res.canceled != nil:
 				out.Kind, out.Details = "canceled", pj(res.canceled.GetDetails())
@@ -382,7 +389,7 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			return timedOut(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE)
 		case <-tick.C:
 			if hbTimeout > 0 && taken == nil {
-				if _, last, _ := it.snapshot(); time.Since(last) > hbTimeout {
+				if _, _, last := it.snapshot(); time.Since(last) > hbTimeout {
 					return timedOut(enumspb.TIMEOUT_TYPE_HEARTBEAT)
 				}
 			}
@@ -409,13 +416,25 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 	}
 }
 
-func firstNonNil(ps ...*commonpb.Payloads) *commonpb.Payloads {
-	for _, p := range ps {
-		if p != nil {
-			return p
-		}
+// heartbeat is the activity's last heartbeat details after the attempt,
+// given the ones before it.
+func (res attemptResult) heartbeat(before *commonpb.Payloads) *commonpb.Payloads {
+	if !res.HeartbeatAt.IsZero() || res.Heartbeat != nil {
+		return payloads(res.Heartbeat)
 	}
-	return nil
+	return before
+}
+
+// timeoutFailure is a Temporal server's failure for an activity timeout,
+// with the activity's last heartbeat details.
+func timeoutFailure(tt enumspb.TimeoutType, heartbeat *commonpb.Payloads) *failurepb.Failure {
+	return &failurepb.Failure{
+		Message: fmt.Sprintf("activity %s timeout", timeoutName(tt)),
+		Source:  "Server",
+		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
+			TimeoutType: tt, LastHeartbeatDetails: heartbeat,
+		}},
+	}
 }
 
 // failure is the attempt's failure as the server reports it.
@@ -425,21 +444,22 @@ func (res attemptResult) failure(heartbeat *commonpb.Payloads) *failurepb.Failur
 		if tt == enumspb.TIMEOUT_TYPE_UNSPECIFIED {
 			tt = enumspb.TIMEOUT_TYPE_START_TO_CLOSE
 		}
-		info := &failurepb.TimeoutFailureInfo{TimeoutType: tt}
-		if tt != enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START {
-			info.LastHeartbeatDetails = heartbeat
-		}
-		return &failurepb.Failure{
-			Message:     fmt.Sprintf("activity %s timeout", timeoutName(tt)),
-			Source:      "Server",
-			FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: info},
-		}
+		return timeoutFailure(tt, heartbeat)
 	}
 	f := &failurepb.Failure{}
 	if err := decodeInto(res.Failure, f); err != nil || res.Failure == nil {
 		f = &failurepb.Failure{Message: "activity failed"}
 	}
 	return f
+}
+
+// retriedFailure is the failure a Temporal server keeps as the activity's
+// last failure when it retries the attempt (RetryLastFailure), which the
+// next attempt's started event and DescribeWorkflowExecution report: a
+// timeout's has no heartbeat details, which the server adds only to a
+// timed-out event.
+func (res attemptResult) retriedFailure() *failurepb.Failure {
+	return res.failure(nil)
 }
 
 func timeoutName(t enumspb.TimeoutType) string {
@@ -456,41 +476,103 @@ func timeoutName(t enumspb.TimeoutType) string {
 	return t.String()
 }
 
-// retryDecision applies the activity's retry policy to a failed attempt.
-func retryDecision(p *commonpb.RetryPolicy, f *failurepb.Failure, attempt int32) (enumspb.RetryState, bool) {
-	if info := f.GetApplicationFailureInfo(); info != nil {
-		if info.GetNonRetryable() || slices.Contains(p.GetNonRetryableErrorTypes(), info.GetType()) {
-			return enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, false
+// timeoutFailureTypePrefix names a timeout among a retry policy's
+// non-retryable error types ("TemporalTimeout:StartToClose").
+const timeoutFailureTypePrefix = "TemporalTimeout:"
+
+// retryable is a Temporal server's isRetryable: whether a retry policy
+// with these non-retryable error types retries a failure.
+func retryable(f *failurepb.Failure, nonRetryable []string) bool {
+	switch {
+	case f == nil:
+		return true
+	case f.GetTerminatedFailureInfo() != nil || f.GetCanceledFailureInfo() != nil:
+		return false
+	case f.GetTimeoutFailureInfo() != nil:
+		tt := f.GetTimeoutFailureInfo().GetTimeoutType()
+		if tt == enumspb.TIMEOUT_TYPE_START_TO_CLOSE || tt == enumspb.TIMEOUT_TYPE_HEARTBEAT {
+			return !slices.Contains(nonRetryable, timeoutFailureTypePrefix+tt.String())
 		}
+		return false
+	case f.GetServerFailureInfo() != nil:
+		return !f.GetServerFailureInfo().GetNonRetryable()
+	case f.GetApplicationFailureInfo() != nil:
+		info := f.GetApplicationFailureInfo()
+		return !info.GetNonRetryable() && !slices.Contains(nonRetryable, info.GetType())
 	}
-	if f.GetCanceledFailureInfo() != nil {
-		return enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, false
-	}
-	if m := p.GetMaximumAttempts(); m > 0 && attempt >= m {
-		return enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, false
-	}
-	return enumspb.RETRY_STATE_IN_PROGRESS, true
+	return true
 }
 
-// backoff is the wait before the attempt after `attempt`.
-func backoff(p *commonpb.RetryPolicy, attempt int32) time.Duration {
-	initial := p.GetInitialInterval().AsDuration()
-	if initial <= 0 {
-		initial = time.Second
+// exponentialBackoff is a Temporal server's ExponentialBackoffAlgorithm:
+// the wait after an attempt, before the maximum interval applies.
+func exponentialBackoff(p *commonpb.RetryPolicy) func(attempt int32) time.Duration {
+	return func(attempt int32) time.Duration {
+		return time.Duration(int64(float64(p.GetInitialInterval().AsDuration().Nanoseconds()) *
+			math.Pow(p.GetBackoffCoefficient(), float64(attempt-1))))
 	}
-	coef := p.GetBackoffCoefficient()
-	if coef < 1 {
-		coef = 2
+}
+
+// nextBackoff is a Temporal server's nextBackoffInterval: the wait after
+// attempt, and the retry state; a state other than IN_PROGRESS ends the
+// retries. A zero expiration never ends them.
+func nextBackoff(now time.Time, attempt, maxAttempts int32, maxInterval time.Duration, expiration time.Time,
+	interval func(int32) time.Duration) (time.Duration, enumspb.RetryState) {
+	attempt = max(attempt, 1)
+	if maxAttempts > 0 && attempt >= maxAttempts {
+		return 0, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
 	}
-	maxI := p.GetMaximumInterval().AsDuration()
-	if maxI <= 0 {
-		maxI = 100 * initial
+	d := interval(attempt)
+	if maxInterval == 0 && d <= 0 {
+		return 0, enumspb.RETRY_STATE_TIMEOUT
 	}
-	d := time.Duration(float64(initial) * math.Pow(coef, float64(attempt-1)))
-	if d > maxI || d <= 0 {
-		d = maxI
+	if maxInterval != 0 && (d <= 0 || d > maxInterval) {
+		d = maxInterval
 	}
-	return d
+	if !expiration.IsZero() && now.Add(d).After(expiration) {
+		return 0, enumspb.RETRY_STATE_TIMEOUT
+	}
+	return d, enumspb.RETRY_STATE_IN_PROGRESS
+}
+
+// activityRetry is a Temporal server's RetryActivity: the wait before the
+// attempt after attempt n of an activity, which failed with f at endedAt,
+// and the retry state. The ScheduleToClose timeout bounds the retries.
+func activityRetry(attrs *historypb.ActivityTaskScheduledEventAttributes, scheduledAt, endedAt time.Time,
+	f *failurepb.Failure, n int32, cancelRequested bool) (time.Duration, enumspb.RetryState) {
+	p := attrs.GetRetryPolicy()
+	if cancelRequested {
+		return 0, enumspb.RETRY_STATE_CANCEL_REQUESTED
+	}
+	if !retryable(f, p.GetNonRetryableErrorTypes()) {
+		return 0, enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE
+	}
+	var expiration time.Time
+	if d := attrs.GetScheduleToCloseTimeout().AsDuration(); d > 0 {
+		expiration = scheduledAt.Add(d)
+	}
+	maxInterval, interval := p.GetMaximumInterval().AsDuration(), exponentialBackoff(p)
+	if d := f.GetApplicationFailureInfo().GetNextRetryDelay(); d != nil {
+		// The delay the worker asks for replaces the interval and its
+		// maximum.
+		maxInterval, interval = d.AsDuration(), func(int32) time.Duration { return d.AsDuration() }
+	}
+	return nextBackoff(endedAt, n, p.GetMaximumAttempts(), maxInterval, expiration, interval)
+}
+
+// workflowRetry is a Temporal server's getBackoffInterval for a workflow:
+// the wait before the run after attempt, which failed with f, and the
+// retry state. The execution timeout's expiration bounds the retries.
+func workflowRetry(p *commonpb.RetryPolicy, f *failurepb.Failure, attempt int32, now, expiration time.Time) (time.Duration, enumspb.RetryState) {
+	if !retryable(f, p.GetNonRetryableErrorTypes()) {
+		return 0, enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE
+	}
+	interval := exponentialBackoff(p)
+	if d := f.GetApplicationFailureInfo().GetNextRetryDelay(); d != nil {
+		// The delay the workflow asks for replaces the interval, up to
+		// the maximum.
+		interval = func(int32) time.Duration { return d.AsDuration() }
+	}
+	return nextBackoff(now, attempt, p.GetMaximumAttempts(), p.GetMaximumInterval().AsDuration(), expiration, interval)
 }
 
 // activityEvents are the inputs that close an activity: its started event

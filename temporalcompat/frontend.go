@@ -416,7 +416,8 @@ type atItem struct {
 	mu        sync.Mutex
 	identity  string
 	startedAt time.Time
-	lastBeat  time.Time
+	lastBeat  time.Time // the start, then the last heartbeat
+	beatAt    time.Time // the last heartbeat; zero before the first
 	details   *commonpb.Payloads
 	cancelReq bool
 }
@@ -440,14 +441,22 @@ func (it *atItem) take(identity string) {
 }
 
 // beat records a heartbeat and answers whether cancellation was requested.
+// As on a Temporal server, its details replace the earlier ones, even when
+// there are none.
 func (it *atItem) beat(details *commonpb.Payloads) bool {
 	it.mu.Lock()
 	defer it.mu.Unlock()
-	it.lastBeat = time.Now()
-	if details != nil {
-		it.details = details
-	}
+	it.lastBeat = time.Now().UTC()
+	it.beatAt, it.details = it.lastBeat, details
 	return it.cancelReq
+}
+
+// heartbeat is the attempt's last heartbeat: its time (zero if there was
+// none) and its details.
+func (it *atItem) heartbeat() (at time.Time, details *commonpb.Payloads) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.beatAt, it.details
 }
 
 func (it *atItem) requestCancel() {
@@ -456,10 +465,10 @@ func (it *atItem) requestCancel() {
 	it.mu.Unlock()
 }
 
-func (it *atItem) snapshot() (identity string, lastBeat time.Time, details *commonpb.Payloads) {
+func (it *atItem) snapshot() (identity string, startedAt, lastBeat time.Time) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
-	return it.identity, it.lastBeat, it.details
+	return it.identity, it.startedAt, it.lastBeat
 }
 
 func (f *Frontend) addWT(it *wtItem) {

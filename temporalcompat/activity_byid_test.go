@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -232,13 +233,17 @@ func TestHeartbeatActivityByID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record activity heartbeat by ID: %v", err)
 	}
-	// temporalcompat's DescribeWorkflowExecution builds pending activities only
-	// from history, so it has no in-memory heartbeat details to show. The
-	// heartbeat still has to be accepted, and the attempt must remain
-	// completable by ID.
+	// DescribeWorkflowExecution shows the heartbeat, as on a Temporal
+	// server, and the attempt stays completable by ID.
 	desc := describeWorkflow(t, e.client, run.GetID(), run.GetRunID())
-	if got := len(desc.RawResponse.GetPendingActivities()); got != 1 {
-		t.Fatalf("pending activities = %d, want 1", got)
+	pending := desc.RawResponse.GetPendingActivities()
+	if len(pending) != 1 {
+		t.Fatalf("pending activities = %d, want 1", len(pending))
+	}
+	var details string
+	if p := pending[0]; p.GetState() != enumspb.PENDING_ACTIVITY_STATE_STARTED || p.GetLastHeartbeatTime() == nil ||
+		converter.GetDefaultDataConverter().FromPayloads(p.GetHeartbeatDetails(), &details) != nil || details != "progress-1" {
+		t.Fatalf("pending activity = %v, want started with the heartbeat details progress-1", p)
 	}
 
 	ctx, cancel = rpcCtx(5 * time.Second)
