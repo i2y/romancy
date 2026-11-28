@@ -822,10 +822,14 @@ func (r *run) workflowTask() (err error) {
 	defer r.f.endWT(it)
 	if err != nil {
 		if errors.Is(err, errRunTimedOut) {
-			// The run timed out while the worker had the task: the task's
-			// events stay, the timeout closes the run, and the worker's
-			// response finds nothing.
-			_, err = r.endOn(err, round)
+			// The run timed out with the task in flight: the timeout
+			// closes the run after the task's events (forceClosed), and
+			// the worker's response finds nothing.
+			closing, ferr := r.forceClosed(b, taken != "", speculative)
+			if ferr != nil {
+				return ferr
+			}
+			_, err = r.endOn(err, closing)
 		}
 		return err
 	}
@@ -982,6 +986,43 @@ func (r *run) workflowTask() (err error) {
 		}
 		return nil
 	}
+}
+
+// forceClosed is the round of a workflow task in flight when the run closes
+// under it, as a Temporal server writes it (failWorkflowTask with
+// FORCE_CLOSE_COMMAND, then FlushBufferedEvents): the task's events the
+// server persisted, which leaves out the started event of a task no worker
+// took and the scheduled and started events of a transient attempt or of a
+// speculative task no worker took; a WorkflowTaskFailed for a task a
+// worker took, unless it is transient (the server writes a speculative
+// task's scheduled and started events first); then the inputs that came
+// meanwhile.
+func (r *run) forceClosed(b *wtBuild, taken, speculative bool) ([]*historypb.HistoryEvent, error) {
+	evs := []*historypb.HistoryEvent{}
+	switch {
+	case r.wtAttempt > 1:
+		evs = append(evs, b.late...)
+	case !taken && speculative:
+	case !taken:
+		evs = append(evs, b.events[:len(b.events)-1]...)
+	default:
+		evs = append(evs, b.events...)
+		failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
+			ScheduledEventId: b.sched.EventId, StartedEventId: b.started.EventId,
+			Cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND, Identity: identityHistoryService,
+		})
+		failed.EventId = b.started.EventId + 1
+		evs = append(evs, failed)
+	}
+	in, err := r.inputsNow()
+	if err != nil {
+		return nil, err
+	}
+	next := r.nextID
+	if len(evs) > 0 {
+		next = evs[len(evs)-1].EventId + 1
+	}
+	return append(evs, r.numbered(in, next)...), nil
 }
 
 // scheduleToStartTimedOut records a workflow task that no worker started in

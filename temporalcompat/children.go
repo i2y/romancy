@@ -45,11 +45,6 @@ import (
 // other's records: PostgreSQL and MySQL would abort one of them, and the
 // abort is not a write conflict that romancy retries.
 
-// historyServiceIdentity is the identity a Temporal server gives the events
-// it writes on a workflow's behalf: a signal from another workflow, a
-// terminate by a parent close policy.
-const historyServiceIdentity = "history-service"
-
 // namespaceID is the ID of the namespace this frontend serves: stable for a
 // name, as a server's namespace ID is for the life of the namespace.
 func namespaceID(ns string) string {
@@ -321,7 +316,7 @@ func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated i
 	}
 	m := InboxMessage{
 		Kind: "signal", Name: a.GetSignalName(), Input: pj(a.GetInput()), Header: pj(a.GetHeader()),
-		Identity: historyServiceIdentity, External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID},
+		Identity: identityHistoryService, External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID},
 	}
 	sent, err := f.takeSignal(tx, rec, version, m, "")
 	if err != nil {
@@ -349,7 +344,7 @@ func (f *Frontend) cancelExternal(tx context.Context, in transferIn, initiated i
 		}), nil
 	}
 	m := InboxMessage{
-		Kind: "cancel", Reason: a.GetReason(), Identity: historyServiceIdentity,
+		Kind: "cancel", Reason: a.GetReason(), Identity: identityHistoryService,
 		External: &execRef{WorkflowID: in.WorkflowID, RunID: in.RunID}, ExternalInitiated: initiated,
 	}
 	if err := f.sendIn(tx, runID, m); err != nil {
@@ -383,14 +378,14 @@ func (f *Frontend) parentClose(tx context.Context, in parentCloseIn) (struct{}, 
 	}
 	switch enumspb.ParentClosePolicy(in.Policy) {
 	case enumspb.PARENT_CLOSE_POLICY_TERMINATE:
-		if err := f.terminateIn(tx, rec, "by parent close policy", historyServiceIdentity, nil); err != nil {
+		if err := f.terminateIn(tx, rec, "by parent close policy", identityHistoryService, nil); err != nil {
 			return struct{}{}, abortOn("parent close policy", err)
 		}
 		rec.Open, rec.Status = false, statusTerminated
 		err = writeRecord(tx, st, path, rec, version)
 	case enumspb.PARENT_CLOSE_POLICY_REQUEST_CANCEL:
 		parent := in.Parent
-		err = f.sendIn(tx, rec.RunID, InboxMessage{Kind: "cancel", Identity: historyServiceIdentity, External: &parent})
+		err = f.sendIn(tx, rec.RunID, InboxMessage{Kind: "cancel", Identity: identityHistoryService, External: &parent})
 	}
 	return struct{}{}, abortOn("parent close policy", err)
 }

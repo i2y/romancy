@@ -15,7 +15,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-const historyServiceIdentity = "history-service"
+const identityHistoryService = "history-service"
 
 // blockUntilStop waits for a "stop" signal, or returns the cancellation.
 func blockUntilStop(ctx workflow.Context) (string, error) {
@@ -234,7 +234,7 @@ func TestParentClosePolicies(t *testing.T) {
 
 	waitForStatus(t, e, "pc-terminate", enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
 	a := lastEvent(t, e, "pc-terminate", "").GetWorkflowExecutionTerminatedEventAttributes()
-	if a.GetReason() != "by parent close policy" || a.GetIdentity() != historyServiceIdentity {
+	if a.GetReason() != "by parent close policy" || a.GetIdentity() != identityHistoryService {
 		t.Fatalf("terminated event: %v", a)
 	}
 
@@ -242,7 +242,7 @@ func TestParentClosePolicies(t *testing.T) {
 	found := false
 	for _, ev := range collectHistory(t, e.client, "pc-cancel", "") {
 		if a := ev.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
-			if a.GetExternalWorkflowExecution().GetRunId() != run.GetRunID() || a.GetIdentity() != historyServiceIdentity {
+			if a.GetExternalWorkflowExecution().GetRunId() != run.GetRunID() || a.GetIdentity() != identityHistoryService {
 				t.Fatalf("cancel requested event: %v", a)
 			}
 			found = true
@@ -294,7 +294,7 @@ func TestSignalChildWorkflow(t *testing.T) {
 	}
 	for _, ev := range collectHistory(t, e.client, "signaled-child", "") {
 		if a := ev.GetWorkflowExecutionSignaledEventAttributes(); a != nil {
-			if a.GetExternalWorkflowExecution().GetRunId() != run.GetRunID() || a.GetIdentity() != historyServiceIdentity {
+			if a.GetExternalWorkflowExecution().GetRunId() != run.GetRunID() || a.GetIdentity() != identityHistoryService {
 				t.Fatalf("signaled event: %v", a)
 			}
 			return
@@ -521,7 +521,7 @@ func TestExternalSignalAndCancelEvents(t *testing.T) {
 	signaled, cancelRequested = false, false
 	for _, ev := range collectHistory(t, e.client, "ext-target", targetRun.GetRunID()) {
 		if a := ev.GetWorkflowExecutionSignaledEventAttributes(); a != nil {
-			signaled = a.GetExternalWorkflowExecution().GetRunId() == sourceRun.GetRunID() && a.GetIdentity() == historyServiceIdentity
+			signaled = a.GetExternalWorkflowExecution().GetRunId() == sourceRun.GetRunID() && a.GetIdentity() == identityHistoryService
 		}
 		if a := ev.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
 			cancelRequested = a.GetExternalWorkflowExecution().GetRunId() == sourceRun.GetRunID() && a.GetExternalInitiatedEventId() == cancelInit

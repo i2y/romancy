@@ -21,7 +21,6 @@ import (
 )
 
 func TestSrvWorkflowFailuresWorkflowTimeout(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskStarted is written although no worker took the task")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
