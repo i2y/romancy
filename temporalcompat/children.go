@@ -209,7 +209,7 @@ func (f *Frontend) startChild(tx context.Context, in transferIn, initiated int64
 	if link.root == nil {
 		link.root = link.parent
 	}
-	res, err := f.startIn(tx, req, nil, link)
+	res, err := f.startIn(tx, req, nil, link, "")
 	var exists *serviceerror.WorkflowExecutionAlreadyStarted
 	if errors.As(err, &exists) {
 		return newEvent(time.Now(), &historypb.StartChildWorkflowExecutionFailedEventAttributes{
@@ -383,6 +383,9 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 				return err
 			}
 		}
+	}
+	if err := f.notifySchedule(tx, rec); err != nil {
+		return err
 	}
 	if rec.Children {
 		if err := f.sendIn(tx, runID, InboxMessage{Kind: "terminated"}); err != nil {

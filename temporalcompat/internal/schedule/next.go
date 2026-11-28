@@ -1,9 +1,10 @@
 package schedule
 
 import (
-	"encoding/binary"
-	"hash/fnv"
+	"math"
 	"time"
+
+	"github.com/dgryski/go-farm"
 )
 
 type compiledInterval struct {
@@ -199,10 +200,13 @@ func (s *Spec) nextNominal(after time.Time) (time.Time, bool) {
 	}
 
 	lower := after
-	if s.hasStart && after.Before(s.start) {
-		// One nanosecond before start_time implements the inclusive lower bound
-		// at full precision while preserving strictly-after evaluation.
-		lower = s.start.Add(-time.Nanosecond)
+	if s.hasStart {
+		// As on a server: from one second before start_time, so that a time
+		// in start_time's second matches, even one before a fractional
+		// start_time.
+		if bound := s.start.Add(-time.Second); lower.Before(bound) {
+			lower = bound
+		}
 	}
 
 	for {
@@ -245,17 +249,22 @@ func (s *Spec) Next(after time.Time, jitterSeed string) (nominal, actual time.Ti
 	return nominal, actual, true
 }
 
+// deterministicJitter is the server's addJitter: the farmhash Fingerprint32
+// of the nominal time's binary form followed by the seed, scaled to
+// [0, maxJitter) in whole milliseconds.
 func deterministicJitter(seed string, nominal time.Time, maxJitter time.Duration) time.Duration {
 	if maxJitter <= 0 {
 		return 0
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(seed))
-	var unixBytes [8]byte
-	binary.BigEndian.PutUint64(unixBytes[:], uint64(nominal.Unix()))
-	_, _ = h.Write(unixBytes[:])
-
-	maxMilliseconds := int64(maxJitter / time.Millisecond)
-	modulus := uint64(maxMilliseconds) + 1
-	return time.Duration(h.Sum64()%modulus) * time.Millisecond
+	bin, err := nominal.MarshalBinary()
+	if err != nil {
+		return 0
+	}
+	bin = append(bin, seed...)
+	fp := uint64(farm.Fingerprint32(bin))
+	ms := uint64(maxJitter.Milliseconds())
+	if ms > math.MaxUint32 {
+		ms = math.MaxUint32
+	}
+	return time.Duration((fp*ms)>>32) * time.Millisecond
 }

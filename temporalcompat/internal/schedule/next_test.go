@@ -224,13 +224,16 @@ func TestNextStartAndEndTime(t *testing.T) {
 }
 
 func TestNextFractionalStartTime(t *testing.T) {
-	// Midnight on January 2 is before a start time halfway through that same
-	// second, so it is outside the inclusive start bound.
+	// As on a server, matching starts one second before start_time, so
+	// midnight on January 2 matches although it is half a second before a
+	// start time halfway through that second.
 	start := time.Date(2026, 1, 2, 0, 0, 0, 500_000_000, time.UTC)
 	spec := cronOnly("0 0 * * *")
 	spec.StartTime = timestamppb.New(start)
 	compiled := mustCompile(t, spec)
-	requireNext(t, compiled, mustTime(t, "2026-01-01T12:00:00Z"), "2026-01-03T00:00:00Z")
+	requireNext(t, compiled, mustTime(t, "2026-01-01T12:00:00Z"), "2026-01-02T00:00:00Z")
+	// From inside the second, the next match is the following one.
+	requireNext(t, compiled, mustTime(t, "2026-01-02T00:00:00.25Z"), "2026-01-03T00:00:00Z")
 }
 
 func TestNextStrictlyAfter(t *testing.T) {

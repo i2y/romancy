@@ -99,11 +99,21 @@ type Frontend struct {
 	runs     map[string]*localRun  // runs this process is running, by run ID
 	upd      updNotifier           // update RPCs waiting for a stage
 	pollers  pollerTracker         // pollers this process has seen
+	// schedTimers wake the schedule instances whose last step ran here, by
+	// instance ID (schedules.go).
+	schedTimers map[string]*time.Timer
+	stopped     bool
+	// When a schedule's instance recurs (schedules.go); tests lower them.
+	schedRecurAfter, schedRecurMax atomic.Int32
+	// schedSkew shifts the clock of schedule steps and changes (tests).
+	schedSkew atomic.Int64
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]
 	transferAct    *romancy.Activity[transferIn, transferOut]
 	parentCloseAct *romancy.Activity[parentCloseIn, struct{}]
+	// The step of a schedule's instance (schedules.go).
+	schedStepAct *romancy.Activity[schedStepIn, schedStepOut]
 
 	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
 }
@@ -181,14 +191,21 @@ func New(app *romancy.App, opts Options) *Frontend {
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
 		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
+		schedTimers: map[string]*time.Timer{},
 	}
+	f.schedRecurAfter.Store(scheduleRecurAfter)
+	f.schedRecurMax.Store(scheduleRecurMax)
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))
 	f.transferAct = romancy.DefineActivity("temporal_transfer", f.transfer, romancy.WithRetryPolicy[transferIn, transferOut](kernelRetry))
 	f.parentCloseAct = romancy.DefineActivity("temporal_parent_close", f.parentClose,
 		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry))
+	f.schedStepAct = romancy.DefineActivity("temporal_schedule_step", f.scheduleStep,
+		romancy.WithRetryPolicy[schedStepIn, schedStepOut](kernelRetry))
 	for _, q := range opts.TaskQueues {
 		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
 	}
+	// Every process runs schedules, whatever its task queues.
+	romancy.RegisterWorkflow(app, romancy.DefineWorkflow(scheduleWorkflowName, f.runSchedule))
 	return f
 }
 
@@ -223,6 +240,13 @@ func (f *Frontend) Serve(lis net.Listener) error {
 
 // Stop stops serving; pending long polls end.
 func (f *Frontend) Stop() {
+	f.mu.Lock()
+	f.stopped = true
+	for id, t := range f.schedTimers {
+		t.Stop()
+		delete(f.schedTimers, id)
+	}
+	f.mu.Unlock()
 	if f.srv != nil {
 		f.srv.Stop()
 	}

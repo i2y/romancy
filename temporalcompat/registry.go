@@ -50,6 +50,9 @@ type wfRecord struct {
 	// Children is set once the current run initiated a child workflow: a
 	// terminate then leaves the parent close policy to the run's instance.
 	Children bool `json:"children,omitempty"`
+	// Schedule is the instance of the schedule that started the chain: the
+	// chain's end wakes it (schedules.go).
+	Schedule string `json:"schedule,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read

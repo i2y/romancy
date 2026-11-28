@@ -179,7 +179,7 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	}
 	var res startResult
 	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
-		res, err = s.f.startIn(tx, req, nil, nil)
+		res, err = s.f.startIn(tx, req, nil, nil, "")
 		return err
 	})
 	if err != nil {
@@ -223,7 +223,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 			res, sent = startResult{runID: rec.RunID}, &sentMessage{runID: rec.RunID, id: id, data: data}
 			return nil
 		}
-		res, err = s.f.startIn(tx, start, sig, nil)
+		res, err = s.f.startIn(tx, start, sig, nil, "")
 		return err
 	})
 	if err != nil {
@@ -262,8 +262,9 @@ func (f *Frontend) started(res startResult) {
 // startIn starts a run in tx under the workflow ID's policies: the
 // conflict policy when a run is open, the reuse policy when the last one
 // closed. A repeated request (the same request ID) gets the run it started.
-// A child's start (link) records its parent and root in event 1.
-func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, link *childLink) (startResult, error) {
+// A child's start (link) records its parent and root in event 1. sched is
+// the instance of the schedule that starts the chain, if one does.
+func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, link *childLink, sched string) (startResult, error) {
 	ns, wfID := f.opts.Namespace, req.GetWorkflowId()
 	if wfID == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
 		return startResult{}, errInvalid("workflow ID, type and task queue are required")
@@ -328,7 +329,7 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
 		return startResult{}, err
 	}
-	next := &wfRecord{Namespace: ns, WorkflowID: wfID, RunID: runID, FirstRunID: runID, Open: true, Status: statusRunning, RequestID: req.GetRequestId()}
+	next := &wfRecord{Namespace: ns, WorkflowID: wfID, RunID: runID, FirstRunID: runID, Open: true, Status: statusRunning, RequestID: req.GetRequestId(), Schedule: sched}
 	if err := writeRecord(tx, st, path, next, version); err != nil {
 		return startResult{}, err
 	}

@@ -1,6 +1,41 @@
 package temporalcompat
 
+import (
+	"context"
+	"time"
+)
+
 // SetBeforeCloseRound makes the frontend call fn just before it records a
 // round that closes a run: after its own check of the inbox, before the
 // check under the workflow ID's lock.
 func SetBeforeCloseRound(f *Frontend, fn func(wfID string)) { f.beforeCloseRound = fn }
+
+// SetScheduleRecur makes the frontend's schedule instances recur after
+// after steps when their next wakeup is far, and after most steps in any
+// case.
+func SetScheduleRecur(f *Frontend, after, most int32) {
+	f.schedRecurAfter.Store(after)
+	f.schedRecurMax.Store(most)
+}
+
+// ScheduleInstanceID is the romancy instance that runs a schedule.
+func ScheduleInstanceID(ctx context.Context, f *Frontend, scheduleID string) (string, error) {
+	rec, err := readRecord[schedRecord](ctx, f.app.Storage(), schedPath(f.opts.Namespace, scheduleID))
+	if err != nil || rec == nil {
+		return "", err
+	}
+	return rec.InstanceID, nil
+}
+
+// SkewScheduleClock shifts the clock that schedule steps and changes go by.
+func SkewScheduleClock(f *Frontend, d time.Duration) { f.schedSkew.Store(int64(d)) }
+
+// WakeSchedule puts a wake message in a schedule instance's inbox.
+func WakeSchedule(ctx context.Context, f *Frontend, scheduleID string) error {
+	id, err := ScheduleInstanceID(ctx, f, scheduleID)
+	if err != nil {
+		return err
+	}
+	f.wakeSchedule(id)
+	return nil
+}

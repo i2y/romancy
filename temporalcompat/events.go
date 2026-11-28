@@ -194,6 +194,9 @@ func startAttrs(req *workflowservice.StartWorkflowExecutionRequest, runID string
 		Memo:                   req.GetMemo(),
 		SearchAttributes:       req.GetSearchAttributes(),
 		Priority:               req.GetPriority(),
+		// A schedule's start carries the last completion state.
+		LastCompletionResult: req.GetLastCompletionResult(),
+		ContinuedFailure:     req.GetContinuedFailure(),
 	}
 	if exec > 0 {
 		attrs.WorkflowExecutionTimeout = durationpb.New(exec)
