@@ -401,6 +401,13 @@ func (f *Frontend) continueAsNewReasons(size, startedID int64) []enumspb.Suggest
 	return reasons
 }
 
+// encodeString is the server's payloads.EncodeString: s in a json/plain
+// payload.
+func encodeString(s string) *commonpb.Payloads {
+	data, _ := json.Marshal(s)
+	return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: data}}}
+}
+
 func pj(m proto.Message) json.RawMessage {
 	if m == nil || !m.ProtoReflect().IsValid() {
 		return nil

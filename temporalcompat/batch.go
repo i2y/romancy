@@ -451,7 +451,7 @@ func batchAlreadyStarted(jobID, runID string, running bool) error {
 	if running {
 		msg = fmt.Sprintf("Workflow execution is already running. WorkflowId: %s, RunId: %s.", jobID, runID)
 	} else {
-		msg = fmt.Sprintf("Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: reject duplicate.", jobID, runID)
+		msg = fmt.Sprintf(msgRejectDuplicate, jobID, runID)
 	}
 	return serviceerror.NewWorkflowExecutionAlreadyStarted(msg, "", runID)
 }

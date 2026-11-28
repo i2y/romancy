@@ -16,6 +16,7 @@ func TestCronCountsFromTheExecutionTime(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2026, 1, 1, 10, 0, 0, 900_000_000, time.UTC)
 	r := &run{
+		f:  &Frontend{},
 		in: StartInput{StartTime: start},
 		attrs: &historypb.WorkflowExecutionStartedEventAttributes{
 			CronSchedule: "@every 3s", FirstWorkflowTaskBackoff: durationpb.New(2 * time.Second),

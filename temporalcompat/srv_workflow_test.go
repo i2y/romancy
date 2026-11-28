@@ -678,7 +678,6 @@ func TestSrvWorkflowStartWorkflowExecution_UseExisting_OnConflictOptions_NoDedup
 }
 
 func TestSrvWorkflowStartWorkflowExecution_Terminate(t *testing.T) {
-	t.Skip("temporalcompat: no option for WorkflowIdReuseMinimalInterval")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 

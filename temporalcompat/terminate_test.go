@@ -139,7 +139,8 @@ func TestTerminateThatFailsLeavesTheRunGoing(t *testing.T) {
 // fails the workflow task a worker has in the run it terminates.
 func TestStartTerminatesTheExistingRunsTask(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t, func(worker.Registry) {})
+	// No interval: the run to terminate has just started.
+	e := newEnvWith(t, func(o *temporalcompat.Options) { o.WorkflowIDReuseMinimalInterval = -1 }, worker.Options{}, func(worker.Registry) {})
 	h := newHandWorker(t, e)
 	const wfID = "terminate-by-start"
 	first := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "terminate-workflow")

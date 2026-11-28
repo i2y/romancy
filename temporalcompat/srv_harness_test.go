@@ -371,9 +371,28 @@ func (s *srvSuite) SdkClient() client.Client { return s.env.client }
 func (s *srvSuite) Worker() worker.Worker    { return s.worker }
 func (s *srvSuite) TaskQueue() string        { return s.taskQueue }
 
-// OverrideDynamicConfig is a placeholder for tests whose override has no
-// temporalcompat option. Such tests are skipped before relying on it.
-func (s *srvSuite) OverrideDynamicConfig(srvDynamicConfigSetting, any) func() { return func() {} }
+// OverrideDynamicConfig changes the frontend's setting that stands for a
+// server's dynamic config. A setting with no such counterpart is left as it
+// is: tests that rely on one are skipped before they get here.
+func (s *srvSuite) OverrideDynamicConfig(setting srvDynamicConfigSetting, value any) func() {
+	if setting.name == dynamicconfig.WorkflowIdReuseMinimalInterval.name {
+		return temporalcompat.SetWorkflowIDReuseMinimalInterval(s.env.frontend, srvDuration(s.t, value))
+	}
+	return func() {}
+}
+
+// srvDuration is a duration setting's value as the server's dynamic config
+// reads it: an int is seconds.
+func srvDuration(t *testing.T, value any) time.Duration {
+	switch v := value.(type) {
+	case time.Duration:
+		return v
+	case int:
+		return time.Duration(v) * time.Second
+	}
+	t.Fatalf("a duration setting of %T", value)
+	return 0
+}
 
 func (s *srvSuite) GetHistoryFunc(namespace string, execution *commonpb.WorkflowExecution) func() []*historypb.HistoryEvent {
 	return func() []*historypb.HistoryEvent {

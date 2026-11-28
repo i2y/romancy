@@ -540,7 +540,7 @@ func TestBatchDuplicateJobIDs(t *testing.T) {
 	if !errors.As(asServiceError(err), &started) {
 		t.Fatalf("duplicate closed job: %v, want WorkflowExecutionAlreadyStarted", err)
 	}
-	wantMessage := fmt.Sprintf("Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: reject duplicate.", running.GetJobId(), started.RunId)
+	wantMessage := fmt.Sprintf("Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow Id reuse policy: reject duplicate workflow Id.", running.GetJobId(), started.RunId)
 	if started.Message != wantMessage {
 		t.Fatalf("duplicate closed job message = %q, want %q", started.Message, wantMessage)
 	}

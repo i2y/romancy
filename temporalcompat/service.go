@@ -423,8 +423,12 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	}
 	var res startResult
 	var sent *sentMessage
+	// As on a Temporal server (MigrateWorkflowIdReusePolicyForRunningWorkflow),
+	// TERMINATE_IF_RUNNING is TERMINATE_EXISTING for a running workflow.
+	terminating := start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING ||
+		start.GetWorkflowIdReusePolicy() == enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING //nolint:staticcheck // deprecated, still sent by older clients
 	var frozen string
-	if start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
+	if terminating {
 		frozen = s.f.terminatedByStart(ctx, start)
 	}
 	err = s.f.withFrozen(ctx, frozen, func(ctx context.Context) error {
@@ -435,7 +439,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 			if err != nil {
 				return err
 			}
-			if rec != nil && rec.Open && start.GetWorkflowIdConflictPolicy() != enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
+			if rec != nil && rec.Open && !terminating {
 				// As the server's signalWorkflow: the signal count first, then
 				// a request whose ID the run took is a no-op.
 				if s.f.signalsLimitReached(rec) {
@@ -509,9 +513,10 @@ func (f *Frontend) started(res startResult) {
 
 // startIn starts a run in tx under the workflow ID's policies: the
 // conflict policy when a run is open, the reuse policy when the last one
-// closed. A repeated request (the same request ID) gets the run it started.
-// A child's start (link) records its parent and root in event 1. sched is
-// the instance of the schedule that starts the chain, if one does.
+// closed. A repeated request (the same request ID) gets the run it started,
+// unless it is a SignalWithStart (sig) that restarts the run. A child's
+// start (link) records its parent and root in event 1. sched is the
+// instance of the schedule that starts the chain, if one does.
 func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, link *childLink, sched string) (startResult, error) {
 	ns, wfID := f.opts.Namespace, req.GetWorkflowId()
 	if wfID == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
@@ -523,10 +528,13 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	if err != nil {
 		return startResult{}, err
 	}
+	runID := uuid.NewString()
 	var res startResult
 	if rec != nil {
 		if rec.Open {
-			if req.GetRequestId() != "" && rec.RequestID == req.GetRequestId() {
+			// A repeated SignalWithStart that restarts the run starts it
+			// again, as on a Temporal server (startAndSignalWorkflow).
+			if sig == nil && req.GetRequestId() != "" && rec.RequestID == req.GetRequestId() {
 				return startResult{runID: rec.RunID, started: true}, nil
 			}
 			terminate := false
@@ -539,31 +547,29 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 				terminate = req.GetWorkflowIdReusePolicy() == enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING //nolint:staticcheck // deprecated, still sent by older clients
 			}
 			if !terminate {
-				return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("Workflow execution is already running. WorkflowId: %s, RunId: %s.", wfID, rec.RunID),
-					req.GetRequestId(), rec.RunID)
+				return startResult{}, alreadyStarted("Workflow execution is already running. WorkflowId: %s, RunId: %s.", rec)
 			}
-			if err := f.terminateIn(tx, rec, "terminated by a new start of the workflow ID", req.GetIdentity(), nil); err != nil {
+			if err := f.checkRestart(tx, rec); err != nil {
+				return startResult{}, err
+			}
+			// As the server's terminateWorkflowAction.
+			if err := f.terminateIn(tx, rec, "TerminateIfRunning WorkflowIdReusePolicy", identityHistoryService,
+				encodeString("terminated by new runID: "+runID)); err != nil {
 				return startResult{}, err
 			}
 			res.terminated = rec.RunID
 		} else {
 			switch req.GetWorkflowIdReusePolicy() {
 			case enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE:
-				return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: reject duplicate.", wfID, rec.RunID),
-					req.GetRequestId(), rec.RunID)
+				return startResult{}, alreadyStarted(msgRejectDuplicate, rec)
 			case enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY:
 				if rec.Status == statusCompleted || rec.Status == statusContinuedAsNew {
-					return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
-						fmt.Sprintf("Workflow execution already finished successfully. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: allow duplicate workflow ID if last run failed.", wfID, rec.RunID),
-						req.GetRequestId(), rec.RunID)
+					return startResult{}, alreadyStarted("Workflow execution already finished successfully. WorkflowId: %s, RunId: %s. Workflow Id reuse policy: allow duplicate workflow Id if last run failed.", rec)
 				}
 			}
 		}
 	}
 	now := time.Now().UTC()
-	runID := uuid.NewString()
 	attrs, err := startAttrs(req, runID, now)
 	if err != nil {
 		return startResult{}, err
@@ -595,6 +601,40 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	f.log.Info("execution started", "wf", wfID, "type", req.GetWorkflowType().GetName(), "run", runID)
 	res.runID, res.started = runID, true
 	return res, nil
+}
+
+// msgRejectDuplicate is the server's refusal of a start under the reject
+// duplicate reuse policy.
+const msgRejectDuplicate = "Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow Id reuse policy: reject duplicate workflow Id."
+
+// alreadyStarted is the start refusal msg (with the workflow and run IDs)
+// of the workflow ID of rec, which carries the request ID that started the
+// current run, as the server's generateWorkflowAlreadyStartedError.
+func alreadyStarted(msg string, rec *wfRecord) error {
+	return serviceerror.NewWorkflowExecutionAlreadyStarted(fmt.Sprintf(msg, rec.WorkflowID, rec.RunID), rec.RequestID, rec.RunID)
+}
+
+// checkRestart refuses, as a Temporal server does
+// (resolveDuplicateWorkflowStart), a start that would terminate the open
+// run of rec when that run started no longer than
+// Options.WorkflowIDReuseMinimalInterval ago.
+func (f *Frontend) checkRestart(tx context.Context, rec *wfRecord) error {
+	interval := f.minimalReuseInterval()
+	if interval == 0 {
+		return nil
+	}
+	rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(rec.Namespace, rec.RunID))
+	if err != nil || rr == nil {
+		return err
+	}
+	since := time.Since(rr.StartTime)
+	if interval < since {
+		return nil
+	}
+	return &serviceerror.ResourceExhausted{
+		Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW, Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: fmt.Sprintf("Too many restarts for workflow %s. Time since last start: %d ms", rec.WorkflowID, since.Milliseconds()),
+	}
 }
 
 // openRun takes the workflow ID's record lock in tx and returns the open

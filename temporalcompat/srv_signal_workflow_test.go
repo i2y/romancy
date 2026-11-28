@@ -1481,9 +1481,11 @@ func TestSrvSignalWorkflowSignalWithStartWorkflow(t *testing.T) {
 }
 
 func TestSrvSignalWorkflowSignalWithStartWorkflow_ResolveIDDeduplication(t *testing.T) {
-	t.Skip("temporalcompat: no option for WorkflowIdReuseMinimalInterval")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq")
+
+	// setting this to 0 to be sure we are terminating the current workflow
+	s.OverrideDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0)
 
 	id := "functional-signal-with-start-workflow-id-reuse-test"
 	wt := "functional-signal-with-start-workflow-id-reuse-test-type"

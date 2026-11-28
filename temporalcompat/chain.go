@@ -52,7 +52,7 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 		var wait time.Duration
 		wait, state = workflowRetry(p, retried, r.attrs.GetAttempt(), now, expiration)
 		if state == enumspb.RETRY_STATE_IN_PROGRESS {
-			attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, wait)
+			attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, r.minBackoff(wait, now))
 			attrs.Attempt = r.attrs.GetAttempt() + 1
 			attrs.ContinuedFailure = retried
 			attrs.LastCompletionResult = r.attrs.GetLastCompletionResult()
@@ -61,14 +61,13 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 	}
 	if cs := r.attrs.GetCronSchedule(); cs != "" {
 		// As on a Temporal server (GetCronBackoffDuration), from the run's
-		// execution time: its start and the wait before its first task.
-		executionTime := r.in.StartTime.Add(r.attrs.GetFirstWorkflowTaskBackoff().AsDuration())
-		wait, err := cronBackoff(cs, executionTime, now)
+		// execution time.
+		wait, err := cronBackoff(cs, r.executionTime(), now)
 		if err != nil {
 			r.log.Warn("cron schedule: no next run", "schedule", cs, "error", err)
 			return nil, state
 		}
-		attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE, wait)
+		attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE, r.minBackoff(wait, now))
 		if kind == closeCompleted {
 			attrs.LastCompletionResult = result
 		} else {
@@ -85,7 +84,7 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 // task queue, the timeouts, the retry policy, the cron schedule, and the
 // memo and search attributes as they are now.
 func (r *run) continueAsNew(a *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes, now time.Time) (*StartInput, *historypb.WorkflowExecutionStartedEventAttributes) {
-	attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, a.GetBackoffStartInterval().AsDuration())
+	attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, r.minBackoff(a.GetBackoffStartInterval().AsDuration(), now))
 	if a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED {
 		attrs.Initiator = a.GetInitiator()
 	}
@@ -158,6 +157,25 @@ func (r *run) nextInput(attrs *historypb.WorkflowExecutionStartedEventAttributes
 	attrs.OriginalExecutionRunId = id
 	// The server gives the new run a request ID of its own.
 	return &StartInput{Namespace: r.ns, WorkflowID: r.wfID, RunID: id, Attrs: pj(attrs), StartTime: now.UTC(), RequestID: uuid.NewString()}
+}
+
+// executionTime is when the run's first task was due: its start, and the
+// wait before that task.
+func (r *run) executionTime() time.Time {
+	return r.in.StartTime.Add(r.attrs.GetFirstWorkflowTaskBackoff().AsDuration())
+}
+
+// minBackoff is the wait before the first task of the run that continues
+// this one at now, which would be wait: longer when this run's execution
+// time and that task would be closer than
+// Options.WorkflowIDReuseMinimalInterval, as on a Temporal server
+// (ContinueAsNewMinBackoff).
+func (r *run) minBackoff(wait time.Duration, now time.Time) time.Duration {
+	lifetime := now.Sub(r.executionTime())
+	if interval := r.f.minimalReuseInterval(); lifetime+wait < interval {
+		return interval - lifetime
+	}
+	return wait
 }
 
 // cronBackoff is the wait until a cron schedule's first time from

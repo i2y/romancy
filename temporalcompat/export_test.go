@@ -18,6 +18,15 @@ func SetBeforeAttemptRecorded(f *Frontend, fn func(activityID string, attempt in
 	f.beforeAttemptRecorded = fn
 }
 
+// SetWorkflowIDReuseMinimalInterval changes the frontend's
+// Options.WorkflowIDReuseMinimalInterval, none when d is not positive (a
+// Temporal server's dynamic config: 0 is none), and returns a func that
+// restores it.
+func SetWorkflowIDReuseMinimalInterval(f *Frontend, d time.Duration) func() {
+	old := f.reuseInterval.Swap(int64(d))
+	return func() { f.reuseInterval.Store(old) }
+}
+
 // SetScheduleRecur makes the frontend's schedule instances recur after
 // after steps when their next wakeup is far, and after most steps in any
 // case.

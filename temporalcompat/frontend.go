@@ -143,6 +143,14 @@ type Options struct {
 	// history.workflowTaskHeartbeatTimeout. The heartbeat after it times the
 	// task out instead, and the worker hears NotFound.
 	WorkflowTaskHeartbeatTimeout time.Duration
+	// WorkflowIDReuseMinimalInterval is how soon a workflow ID may have its
+	// next run (1 second, none when negative): a Temporal server's
+	// history.workflowIdReuseMinimalInterval. A start that would terminate
+	// a run started no longer ago fails with ResourceExhausted
+	// (BUSY_WORKFLOW). The run that continues a run as new, as its retry or
+	// as its cron schedule's next waits before its first task until the
+	// interval has passed since the run's execution time.
+	WorkflowIDReuseMinimalInterval time.Duration
 	// ShowInternalErrorDetails returns Unknown and Internal errors as they
 	// are. A Temporal server's frontend.maskInternalErrorDetails is on by
 	// default: such an error of a request that names a namespace reaches
@@ -177,6 +185,9 @@ type Frontend struct {
 	schedRecurAfter, schedRecurMax atomic.Int32
 	// schedSkew shifts the clock of schedule steps and changes (tests).
 	schedSkew atomic.Int64
+	// reuseInterval is Options.WorkflowIDReuseMinimalInterval, none when
+	// not positive; tests change it, as a Temporal server's dynamic config.
+	reuseInterval atomic.Int64
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]
@@ -292,6 +303,9 @@ func New(app *romancy.App, opts Options) *Frontend {
 	if opts.WorkflowTaskHeartbeatTimeout == 0 {
 		opts.WorkflowTaskHeartbeatTimeout = 30 * time.Minute
 	}
+	if opts.WorkflowIDReuseMinimalInterval == 0 {
+		opts.WorkflowIDReuseMinimalInterval = time.Second
+	}
 	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
 		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {
 		if *limit == 0 {
@@ -305,6 +319,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
 		schedTimers: map[string]*time.Timer{},
 	}
+	f.reuseInterval.Store(int64(opts.WorkflowIDReuseMinimalInterval))
 	f.schedRecurAfter.Store(scheduleRecurAfter)
 	f.schedRecurMax.Store(scheduleRecurMax)
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))
@@ -1028,6 +1043,12 @@ func (f *Frontend) workflowClosing(runID string) bool {
 }
 
 // errWorkflowClosing is a Temporal server's ErrWorkflowClosing.
+// minimalReuseInterval is Options.WorkflowIDReuseMinimalInterval, zero
+// when there is none.
+func (f *Frontend) minimalReuseInterval() time.Duration {
+	return max(time.Duration(f.reuseInterval.Load()), 0)
+}
+
 func errWorkflowClosing() error {
 	return &serviceerror.ResourceExhausted{
 		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
