@@ -950,6 +950,10 @@ type localRun struct {
 	// what the driver had taken in when it last waited.
 	pokes, answers, outcomes atomic.Int64
 	rest                     atomic.Pointer[restState]
+	// freeze takes a terminate's request to hold the driver still
+	// (freezeRun); gone closes when the run stops running in this process.
+	freeze chan freezeReq
+	gone   chan struct{}
 }
 
 // workflowClosing is a Temporal server's IsWorkflowCloseAttempted() &&
@@ -1002,7 +1006,7 @@ func (f *Frontend) updateBlocked(runID string) error {
 
 // register marks a run as running in this process until release.
 func (f *Frontend) register(runID string) (lr *localRun, release func()) {
-	lr = &localRun{wake: make(chan struct{}, 1)}
+	lr = &localRun{wake: make(chan struct{}, 1), freeze: make(chan freezeReq), gone: make(chan struct{})}
 	f.mu.Lock()
 	f.runs[runID] = lr
 	f.mu.Unlock()
@@ -1012,6 +1016,7 @@ func (f *Frontend) register(runID string) (lr *localRun, release func()) {
 			delete(f.runs, runID)
 		}
 		f.mu.Unlock()
+		close(lr.gone)
 	}
 }
 

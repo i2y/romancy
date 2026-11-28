@@ -368,9 +368,11 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		return nil, err
 	}
 	var res startResult
-	err = s.f.inTx(ctx, func(tx context.Context) (err error) {
-		res, err = s.f.startIn(tx, req, nil, nil, "")
-		return err
+	err = s.f.withFrozen(ctx, s.f.terminatedByStart(ctx, req), func(ctx context.Context) error {
+		return s.f.inTx(ctx, func(tx context.Context) (err error) {
+			res, err = s.f.startIn(tx, req, nil, nil, "")
+			return err
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -421,34 +423,40 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	}
 	var res startResult
 	var sent *sentMessage
-	err = s.f.inTx(ctx, func(tx context.Context) error {
-		res, sent = startResult{}, nil
-		st := s.store()
-		rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
-		if err != nil {
-			return err
-		}
-		if rec != nil && rec.Open && start.GetWorkflowIdConflictPolicy() != enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
-			// As the server's signalWorkflow: the signal count first, then
-			// a request whose ID the run took is a no-op.
-			if s.f.signalsLimitReached(rec) {
-				return errSignalsLimitExceeded()
-			}
-			if s.f.workflowClosing(rec.RunID) {
-				s.f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", rec.RunID)
-				return errWorkflowClosing()
-			}
-			res = startResult{runID: rec.RunID}
-			if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
+	var frozen string
+	if start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
+		frozen = s.f.terminatedByStart(ctx, start)
+	}
+	err = s.f.withFrozen(ctx, frozen, func(ctx context.Context) error {
+		return s.f.inTx(ctx, func(tx context.Context) error {
+			res, sent = startResult{}, nil
+			st := s.store()
+			rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
+			if err != nil {
 				return err
 			}
-			toRun := *sig
-			toRun.SkipDelay = true
-			sent, err = s.f.takeSignal(tx, rec, version, toRun, req.GetRequestId())
+			if rec != nil && rec.Open && start.GetWorkflowIdConflictPolicy() != enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
+				// As the server's signalWorkflow: the signal count first, then
+				// a request whose ID the run took is a no-op.
+				if s.f.signalsLimitReached(rec) {
+					return errSignalsLimitExceeded()
+				}
+				if s.f.workflowClosing(rec.RunID) {
+					s.f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", rec.RunID)
+					return errWorkflowClosing()
+				}
+				res = startResult{runID: rec.RunID}
+				if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
+					return err
+				}
+				toRun := *sig
+				toRun.SkipDelay = true
+				sent, err = s.f.takeSignal(tx, rec, version, toRun, req.GetRequestId())
+				return err
+			}
+			res, err = s.f.startIn(tx, start, sig, nil, "")
 			return err
-		}
-		res, err = s.f.startIn(tx, start, sig, nil, "")
-		return err
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -470,6 +478,22 @@ type startResult struct {
 	runID      string
 	started    bool   // a new run was created
 	terminated string // the run TERMINATE_EXISTING ended
+}
+
+// terminatedByStart is the open run a start would terminate under its
+// policies (startIn), read outside a transaction, whose driver the start
+// holds still (withFrozen): empty when there is none.
+func (f *Frontend) terminatedByStart(ctx context.Context, req *workflowservice.StartWorkflowExecutionRequest) string {
+	switch req.GetWorkflowIdConflictPolicy() {
+	case enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING:
+		return ""
+	case enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING:
+	default:
+		if req.GetWorkflowIdReusePolicy() != enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING { //nolint:staticcheck // deprecated, still sent by older clients
+			return ""
+		}
+	}
+	return f.openRunID(ctx, &commonpb.WorkflowExecution{WorkflowId: req.GetWorkflowId()})
 }
 
 // started wakes the resumption loop for a new run, so that its first task
@@ -750,20 +774,22 @@ func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflows
 	first := req.GetFirstExecutionRunId()
 	exec := chainRun(req.GetWorkflowExecution(), first)
 	var runID string
-	err := s.f.inTx(ctx, func(tx context.Context) error {
-		rec, version, err := s.f.openRun(tx, exec)
-		if err != nil {
-			return err
-		}
-		if first != "" && rec.FirstRunID != first {
-			return errNotInChain()
-		}
-		if err := s.f.terminateIn(tx, rec, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
-			return err
-		}
-		rec.Open, rec.Status = false, statusTerminated
-		runID = rec.RunID
-		return writeRecord(tx, s.store(), wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
+	err := s.f.withFrozen(ctx, s.f.openRunID(ctx, exec), func(ctx context.Context) error {
+		return s.f.inTx(ctx, func(tx context.Context) error {
+			rec, version, err := s.f.openRun(tx, exec)
+			if err != nil {
+				return err
+			}
+			if first != "" && rec.FirstRunID != first {
+				return errNotInChain()
+			}
+			if err := s.f.terminateIn(tx, rec, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
+				return err
+			}
+			rec.Open, rec.Status = false, statusTerminated
+			runID = rec.RunID
+			return writeRecord(tx, s.store(), wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -1056,6 +1082,14 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 	if last := v.events[len(v.events)-1]; isClose(last.EventType) {
 		v.closed = last
 	} else if term != nil {
+		if len(term.Events) > 0 {
+			held, err := decodeEvents(term.Events)
+			if err != nil {
+				return nil, fmt.Errorf("decode terminate of %s: %w", runID, err)
+			}
+			v.events = append(v.events, held...)
+			last = v.events[len(v.events)-1]
+		}
 		e := newEvent(term.At, &historypb.WorkflowExecutionTerminatedEventAttributes{
 			Reason: term.Reason, Identity: term.Identity, Details: payloads(term.Details),
 		})

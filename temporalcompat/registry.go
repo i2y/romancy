@@ -346,6 +346,10 @@ func mergePayloads(dst, src map[string]*commonpb.Payload) map[string]*commonpb.P
 
 // terminateRecord is the history row a terminate leaves.
 type terminateRecord struct {
+	// Events are the events the history has before the terminated event
+	// that no round recorded: the round in flight of the run's driver,
+	// which held still for the terminate (hold.go).
+	Events   json.RawMessage `json:"events,omitempty"`
 	Reason   string          `json:"reason"`
 	Identity string          `json:"identity"`
 	Details  json.RawMessage `json:"details,omitempty"`

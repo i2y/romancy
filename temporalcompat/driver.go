@@ -310,9 +310,12 @@ type run struct {
 	// pokesSeen and outcomesSeen are the pokes and the counted activity
 	// outcomes the driver has taken in (localRun, awaitSettled).
 	pokesSeen, outcomesSeen int64
-	sinceRound              int  // of which after the last recorded round
-	skipDelay               bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
-	inBackoff               bool // waiting for the first task's backoff, which skipDelay ends
+	// held are inputs a terminate that did not happen took while it held
+	// the driver (hold): the next look at the inputs takes them first.
+	held       []*historypb.HistoryEvent
+	sinceRound int  // of which after the last recorded round
+	skipDelay  bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
+	inBackoff  bool // waiting for the first task's backoff, which skipDelay ends
 	// stickyTimeout is the sticky schedule-to-start timeout of the
 	// completion being recorded (record), lastStickyTimeout that of
 	// lastSticky.
@@ -744,6 +747,24 @@ func (r *run) full(b *wtBuild) []*historypb.HistoryEvent {
 	return append(append(full, r.history...), b.events...)
 }
 
+// nextTaskQueue is the queue the next workflow task's scheduled event names
+// (workflowTask): the sticky queue the worker that ran the previous task
+// asked for, else the normal queue. stickyQ is that sticky queue while its
+// worker polls it, where the task waits.
+func (r *run) nextTaskQueue() (tq *taskqueuepb.TaskQueue, stickyQ string) {
+	named := r.lastSticky
+	if si, ok := r.f.stickyFor(r.runID); ok && r.lastStarted > 0 && si.lastStarted == r.lastStarted {
+		named = si.queue
+		if r.f.stickyWorkerAvailable(si.queue) {
+			stickyQ = si.queue
+		}
+	}
+	if named == "" {
+		return &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, ""
+	}
+	return &taskqueuepb.TaskQueue{Name: named, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: r.queue}, stickyQ
+}
+
 // workflowTask hands one workflow task to the worker and records the round.
 func (r *run) workflowTask() (err error) {
 	// As on a Temporal server (AddWorkflowTaskScheduledEvent), a task that
@@ -762,17 +783,8 @@ func (r *run) workflowTask() (err error) {
 	// gone (12ms after the activity completed in s2 on the CLI's dev server).
 	// As on a Temporal server (stickyWorkerAvailable), the task waits on
 	// the sticky queue only while its worker polls it.
-	stickyQ, named := "", r.lastSticky
-	if si, ok := r.f.stickyFor(r.runID); ok && r.lastStarted > 0 && si.lastStarted == r.lastStarted {
-		named = si.queue
-		if r.f.stickyWorkerAvailable(si.queue) {
-			stickyQ = si.queue
-		}
-	}
-	tq := &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	if named != "" {
-		tq = &taskqueuepb.TaskQueue{Name: named, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: r.queue}
-	}
+	tq, stickyQ := r.nextTaskQueue()
+	named := tq.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
 	sched := newEvent(now, &historypb.WorkflowTaskScheduledEventAttributes{
 		TaskQueue:           tq,
 		StartToCloseTimeout: durationpb.New(r.wtTimeout()),
@@ -797,7 +809,7 @@ func (r *run) workflowTask() (err error) {
 	// the sticky schedule-to-start timeout, from either queue, and so does a
 	// speculative one in 5s, also once an input made it a normal task.
 	switch {
-	case named != "":
+	case named:
 		b.s2sAt = sched.EventTime.AsTime().Add(r.lastStickyTimeout)
 	case speculative:
 		b.s2sAt = sched.EventTime.AsTime().Add(speculativeScheduleToStart)
@@ -820,7 +832,7 @@ func (r *run) workflowTask() (err error) {
 	round, sched, started, id := b.events, b.sched, b.started, b.started.EventId+1
 	speculative = speculative && len(b.late) == 0
 	taken := r.f.queueTaken(it)
-	r.taskUnstuck = named != "" && taken != "" && taken != named
+	r.taskUnstuck = named && taken != "" && taken != tq.GetName()
 	// The task ends when this function returns, after the worker's answer:
 	// a response for it then finds nothing.
 	defer r.f.endWT(it)
@@ -914,9 +926,14 @@ func (r *run) workflowTask() (err error) {
 				r.f.rearmWT(it)
 				answer(refused)
 				refused = nil
-				if res, err = r.rewait(it, started.GetEventTime().AsTime()); err != nil {
+				startedTask := func() []*historypb.HistoryEvent { return r.forceClosedTask(b, true, false) }
+				if res, err = r.rewait(it, started.GetEventTime().AsTime(), startedTask); err != nil {
 					if errors.Is(err, errRunTimedOut) {
-						_, err = r.endOn(err, round)
+						closing, ferr := r.forceClosed(b, true, false)
+						if ferr != nil {
+							return ferr
+						}
+						_, err = r.endOn(err, closing)
 					}
 					return err
 				}
@@ -1003,6 +1020,15 @@ func (r *run) workflowTask() (err error) {
 // task's scheduled and started events first); then the inputs that came
 // meanwhile.
 func (r *run) forceClosed(b *wtBuild, taken, speculative bool) ([]*historypb.HistoryEvent, error) {
+	in, err := r.inputsNow()
+	if err != nil {
+		return nil, err
+	}
+	return r.withInputs(r.forceClosedTask(b, taken, speculative), in), nil
+}
+
+// forceClosedTask is the part of forceClosed's round that the task makes.
+func (r *run) forceClosedTask(b *wtBuild, taken, speculative bool) []*historypb.HistoryEvent {
 	evs := []*historypb.HistoryEvent{}
 	switch {
 	case r.wtAttempt > 1:
@@ -1020,15 +1046,7 @@ func (r *run) forceClosed(b *wtBuild, taken, speculative bool) ([]*historypb.His
 		failed.EventId = b.started.EventId + 1
 		evs = append(evs, failed)
 	}
-	in, err := r.inputsNow()
-	if err != nil {
-		return nil, err
-	}
-	next := r.nextID
-	if len(evs) > 0 {
-		next = evs[len(evs)-1].EventId + 1
-	}
-	return append(evs, r.numbered(in, next)...), nil
+	return evs
 }
 
 // scheduleToStartTimedOut records a workflow task that no worker started in
@@ -1148,7 +1166,7 @@ func (r *run) closeRefused(err error) error {
 // outcomes, due timers, inbox messages (updates only with updates). They
 // are not taken yet.
 func (r *run) newInputs(updates bool) (int, error) {
-	n := len(r.done)
+	n := len(r.done) + len(r.held)
 	now := time.Now()
 	for _, t := range r.timers {
 		if !t.fired && !t.deadline.After(now) {
@@ -1252,8 +1270,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	// messages go into it; once one has it, they wait for the next task.
 	taken, takeC, doneC := it.taken, it.takeReq, r.done
 	var wakeC <-chan struct{} // an inbox message was published in this process
+	var freezeC <-chan freezeReq
 	if r.local != nil {
-		wakeC = r.local.wake
+		wakeC, freezeC = r.local.wake, r.local.freeze
 	}
 	var timerC <-chan time.Time
 	var lateTimer *time.Timer
@@ -1364,6 +1383,17 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			}
 		case res := <-it.result:
 			return res, it, nil
+		case fr := <-freezeC:
+			// A terminate: the task fails with FORCE_CLOSE_COMMAND if a
+			// worker has it, and the inputs that came follow.
+			task := r.forceClosedTask(b, takeC == nil, b.speculative && len(b.late) == 0)
+			err := r.hold(fr, func(in []*historypb.HistoryEvent) []*historypb.HistoryEvent { return r.withInputs(task, in) })
+			if err == nil && takeC != nil {
+				err = r.lateInputs(it, b, partial) // it did not happen: the inputs it took go into the task
+			}
+			if err != nil {
+				return wtResult{}, it, err
+			}
 		case <-timeoutC:
 			if r.f.claimWT(it.resp.TaskToken) == nil {
 				// A response claimed the task just now: take it.
@@ -1488,7 +1518,8 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 // are due, and the inbox's messages.
 func (r *run) inputsNow() ([]*historypb.HistoryEvent, error) {
 	r.pokesTaken() // drainInbox reads the inbox after this
-	var inputs []*historypb.HistoryEvent
+	inputs := r.held
+	r.held = nil
 	// A Receive that completed while the run was suspended, or before the
 	// process stopped, comes first: it arrived before anything seen now.
 	for {
@@ -1540,8 +1571,12 @@ func (r *run) nextTimer() (time.Time, bool) {
 // dropped (rearmWT took it back): the task stays started, as on a Temporal
 // server, until it times out (startedAt plus the task timeout) or the run's
 // deadline passes.
-func (r *run) rewait(it *wtItem, startedAt time.Time) (wtResult, error) {
+func (r *run) rewait(it *wtItem, startedAt time.Time, task func() []*historypb.HistoryEvent) (wtResult, error) {
 	defer r.f.dropWT(it)
+	var freezeC <-chan freezeReq
+	if r.local != nil {
+		freezeC = r.local.freeze
+	}
 	timeout := time.NewTimer(time.Until(startedAt.Add(r.wtTimeout())))
 	defer timeout.Stop()
 	timeoutC := timeout.C
@@ -1558,6 +1593,11 @@ func (r *run) rewait(it *wtItem, startedAt time.Time) (wtResult, error) {
 		select {
 		case res := <-it.result:
 			return res, nil
+		case fr := <-freezeC:
+			evs := task()
+			if err := r.hold(fr, func(in []*historypb.HistoryEvent) []*historypb.HistoryEvent { return r.withInputs(evs, in) }); err != nil {
+				return wtResult{}, err
+			}
 		case <-timeoutC:
 			if r.f.claimWT(it.resp.TaskToken) == nil {
 				timeoutC = nil // a response claimed the task just now: take it
@@ -2155,7 +2195,7 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		idle := len(inputs) == 0 && len(r.carry) == 0 && len(r.admitted) == 0 && needInput
 		if len(r.live) > 0 || (has && time.Until(deadline) <= r.f.opts.WaitInProcess) {
 			r.local.idle.Store(idle)
-			d, err := r.waitInProcess(until)
+			d, err := r.waitInProcess(until, inputs)
 			r.local.idle.Store(false)
 			if err != nil {
 				return nil, err
@@ -2195,8 +2235,9 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 }
 
 // waitInProcess waits, with activities running, for an outcome, a timer, the
-// end of until, or the next poll of the inbox and the status.
-func (r *run) waitInProcess(until time.Time) (*actDone, error) {
+// end of until, the next poll of the inbox and the status, or a terminate,
+// which writes the inputs collect gathered (pending).
+func (r *run) waitInProcess(until time.Time, pending []*historypb.HistoryEvent) (*actDone, error) {
 	var timerC <-chan time.Time
 	deadline, has := r.nextDeadline()
 	if !until.IsZero() && (!has || until.Before(deadline)) {
@@ -2213,6 +2254,10 @@ func (r *run) waitInProcess(until time.Time) (*actDone, error) {
 	select {
 	case d := <-r.done:
 		return &d, nil
+	case fr := <-r.local.freeze:
+		return nil, r.hold(fr, func(in []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+			return r.idleRound(append(slices.Clone(pending), in...))
+		})
 	case <-timerC:
 	case <-r.local.wake:
 	case <-tick.C:

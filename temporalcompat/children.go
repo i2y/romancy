@@ -399,7 +399,22 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 	st := f.app.Storage()
 	ns, runID := rec.Namespace, rec.RunID
 	at := time.Now().UTC()
-	data, err := json.Marshal(terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at})
+	term := terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at}
+	var historyLength int64
+	if fz := frozenIn(tx, runID); fz != nil {
+		// The run's driver holds still (withFrozen): the round in flight
+		// is written before the terminated event, as a Temporal server
+		// writes it (TerminateWorkflow).
+		held, err := fz.heldEvents(tx, st)
+		if err != nil {
+			return err
+		}
+		if len(held.events) > 0 {
+			term.Events = pj(&historypb.History{Events: held.events})
+		}
+		historyLength = held.next
+	}
+	data, err := json.Marshal(term)
 	if err != nil {
 		return err
 	}
@@ -435,7 +450,7 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 		}
 		afterCommit(tx, st, func(context.Context) { f.poke(runID) })
 	}
-	return closeRun(tx, st, ns, runID, statusTerminated, at, 0)
+	return closeRun(tx, st, ns, runID, statusTerminated, at, historyLength)
 }
 
 // notifyParent tells a run's parent that the run closed, in the transaction
