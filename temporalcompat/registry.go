@@ -329,7 +329,10 @@ func mergePayloads(dst, src map[string]*commonpb.Payload) map[string]*commonpb.P
 		dst = map[string]*commonpb.Payload{}
 	}
 	for k, p := range src {
-		if p == nil || len(p.GetData()) == 0 || string(p.GetData()) == "null" {
+		// The server's payload.MergeMapOfPayload: a value whose data is
+		// that of nil or of an empty list removes the key, whatever its
+		// encoding (its isEqual compares the data only).
+		if d := p.GetData(); len(d) == 0 || string(d) == "[]" {
 			delete(dst, k)
 			continue
 		}

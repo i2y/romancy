@@ -724,6 +724,9 @@ type badCommand struct {
 	cause     enumspb.WorkflowTaskFailedCause
 	msg       string
 	terminate bool
+	// drop: the server refuses the task with msg alone and records
+	// nothing; the task times out (an invalid command sequence).
+	drop bool
 }
 
 func (e *badCommand) Error() string { return e.msg }

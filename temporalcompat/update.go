@@ -557,6 +557,12 @@ func (t *taskMessages) rest(closing bool, add func(proto.Message) *historypb.His
 }
 
 func (t *taskMessages) message(m *protocolpb.Message, add func(proto.Message) *historypb.HistoryEvent) error {
+	// As the server's handleMessage, before it looks at the update.
+	o := &t.r.f.opts
+	if name := m.GetBody().MessageName(); name != "" &&
+		t.r.f.checkBlobSize(proto.Size(m.GetBody()), o.BlobSizeLimitWarn, o.BlobSizeLimitError, string(name), t.r.wfID, t.r.runID) != nil {
+		return &badCommand{cause: badUpdateMessage, msg: fmt.Sprintf("Message type %v exceeds size limit.", name), terminate: true}
+	}
 	body, err := m.GetBody().UnmarshalNew()
 	if err != nil {
 		return badCommandf(badUpdateMessage, "protocol message %s: %v", m.GetId(), err)

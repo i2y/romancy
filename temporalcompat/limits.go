@@ -2,11 +2,18 @@ package temporalcompat
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"strings"
 	"unicode/utf8"
 
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
 	"google.golang.org/protobuf/proto"
@@ -152,4 +159,230 @@ func approximateSchedulePayloadsSize(sched *schedulepb.Schedule) (int, error) {
 		},
 		Data: data,
 	}}}), nil
+}
+
+// The server's limits of a workflow's search attributes
+// (frontend.searchAttributesSizeOfValueLimit and
+// frontend.searchAttributesTotalSizeLimit).
+const (
+	searchAttributeValueLimit  = 2 * 1024
+	searchAttributesTotalLimit = 40 * 1024
+)
+
+// validateSearchAttributeSizes is the server's searchattribute
+// Validator.ValidateSize. Of several values over the limit it names the
+// first in name order; the server takes them in map order.
+func validateSearchAttributeSizes(sa *commonpb.SearchAttributes) error {
+	if sa == nil {
+		return nil
+	}
+	fields := sa.GetIndexedFields()
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if n := len(fields[name].GetData()); n > searchAttributeValueLimit {
+			return serviceerror.NewInvalidArgumentf("search attribute %s value size %d exceeds size limit %d", name, n, searchAttributeValueLimit)
+		}
+	}
+	if n := proto.Size(sa); n > searchAttributesTotalLimit {
+		return serviceerror.NewInvalidArgumentf("total size of search attributes %d exceeds size limit %d", n, searchAttributesTotalLimit)
+	}
+	return nil
+}
+
+// The server's descriptions of a workflow's pending work, in the error of
+// a command over its limit (workflow_size_checker.go).
+const (
+	pendingActivitiesDescription = "pending activities"
+	pendingChildrenDescription   = "pending child workflow executions"
+	pendingCancelsDescription    = "pending requests to cancel external workflows"
+	pendingSignalsDescription    = "pending signals to external workflows"
+)
+
+// workflowLimits checks the commands of a completed workflow task as a
+// Temporal server's workflowSizeChecker does: a payload over a size limit
+// terminates the workflow, and a command that adds to pending work at its
+// per-workflow limit fails the task. It counts the pending work as the
+// server's mutable state holds it while the commands come: what the run has
+// open, less what the round records the end of before the task, plus what
+// the task's earlier commands added.
+type workflowLimits struct {
+	r                                      *run
+	activities, children, signals, cancels int
+	attrsRead                              bool
+	searchAttributes, memo                 map[string]*commonpb.Payload
+}
+
+func (r *run) workflowLimits() *workflowLimits {
+	ended := map[int64]bool{}
+	for _, e := range r.carry {
+		switch e.Attributes.(type) {
+		case *historypb.HistoryEvent_ActivityTaskCompletedEventAttributes, *historypb.HistoryEvent_ActivityTaskFailedEventAttributes,
+			*historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes, *historypb.HistoryEvent_ActivityTaskCanceledEventAttributes:
+			ended[activityScheduledID(e)] = true
+		}
+		if id, ok := childClosedID(e); ok {
+			ended[id] = true
+		}
+		if id, ok := externalDoneID(e); ok {
+			ended[id] = true
+		}
+	}
+	l := &workflowLimits{r: r}
+	for s := range r.acts {
+		if !ended[s] {
+			l.activities++
+		}
+	}
+	for id := range r.children {
+		if !ended[id] {
+			l.children++
+		}
+	}
+	for id, x := range r.externals {
+		switch {
+		case ended[id]:
+		case x.event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes() != nil:
+			l.signals++
+		default:
+			l.cancels++
+		}
+	}
+	return l
+}
+
+// payload is the server's checkIfPayloadSizeExceedsLimit.
+func (l *workflowLimits) payload(size int, cmd enumspb.CommandType, msg string, cause enumspb.WorkflowTaskFailedCause) error {
+	o := &l.r.f.opts
+	if l.r.f.checkBlobSize(size, o.BlobSizeLimitWarn, o.BlobSizeLimitError, cmd.String(), l.r.wfID, l.r.runID) != nil {
+		return &badCommand{cause: cause, msg: msg, terminate: true}
+	}
+	return nil
+}
+
+// memoSize is the server's checkIfMemoSizeExceedsLimit.
+func (l *workflowLimits) memoSize(memo *commonpb.Memo, cmd enumspb.CommandType, msg string, cause enumspb.WorkflowTaskFailedCause) error {
+	o := &l.r.f.opts
+	if l.r.f.checkBlobSize(protoSize(memo), o.MemoSizeLimitWarn, o.MemoSizeLimitError, cmd.String(), l.r.wfID, l.r.runID) != nil {
+		return &badCommand{cause: cause, msg: msg, terminate: true}
+	}
+	return nil
+}
+
+// searchAttributeSizes is the server's
+// checkIfSearchAttributesSizeExceedsLimit.
+func (l *workflowLimits) searchAttributeSizes(sa *commonpb.SearchAttributes, cause enumspb.WorkflowTaskFailedCause) error {
+	if err := validateSearchAttributeSizes(sa); err != nil {
+		l.r.log.Warn("Search attributes size exceeds limits. Fail workflow.", "error", err)
+		return &badCommand{cause: cause, msg: err.Error(), terminate: true}
+	}
+	return nil
+}
+
+// pending is the server's checkCountConstraint for one more of *n: it
+// fails the task when as many are pending as the limit (no limit at zero
+// or less). Otherwise it counts the new one.
+func (l *workflowLimits) pending(n *int, limit int, what string, cause enumspb.WorkflowTaskFailedCause) error {
+	if limit > 0 && *n >= limit {
+		err := fmt.Sprintf("the number of %s, %d, has reached the per-workflow limit of %d", what, *n, limit)
+		l.r.log.Error(err)
+		return &badCommand{cause: cause, msg: err}
+	}
+	*n++
+	return nil
+}
+
+// attributes are the run's search attributes and memo as the task's
+// commands change them.
+func (l *workflowLimits) attributes() (sa, memo map[string]*commonpb.Payload) {
+	if !l.attrsRead {
+		s, m := attributesOf(l.r.history)
+		l.searchAttributes, l.memo, l.attrsRead = s.GetIndexedFields(), m.GetFields(), true
+	}
+	return l.searchAttributes, l.memo
+}
+
+// upsert checks an upsert of search attributes, and keeps it.
+func (l *workflowLimits) upsert(cmd *commandpb.UpsertWorkflowSearchAttributesCommandAttributes) error {
+	const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SEARCH_ATTRIBUTES
+	fields := cmd.GetSearchAttributes().GetIndexedFields()
+	if err := l.payload(payloadsMapSize(fields), enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+		"UpsertWorkflowSearchAttributesCommandAttributes exceeds size limit.", bad); err != nil {
+		return err
+	}
+	sa, _ := l.attributes()
+	merged := mergePayloads(maps.Clone(sa), fields)
+	if err := l.searchAttributeSizes(&commonpb.SearchAttributes{IndexedFields: merged}, bad); err != nil {
+		return err
+	}
+	l.searchAttributes = merged
+	return nil
+}
+
+// modify checks a change of the memo, and keeps it.
+func (l *workflowLimits) modify(cmd *commandpb.ModifyWorkflowPropertiesCommandAttributes) error {
+	const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_MODIFY_WORKFLOW_PROPERTIES_ATTRIBUTES
+	fields := cmd.GetUpsertedMemo().GetFields()
+	if err := l.payload(payloadsMapSize(fields), enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES,
+		"ModifyWorkflowPropertiesCommandAttributes exceeds size limit.", bad); err != nil {
+		return err
+	}
+	_, memo := l.attributes()
+	merged := mergePayloads(maps.Clone(memo), fields)
+	if err := l.memoSize(&commonpb.Memo{Fields: merged}, enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES,
+		"ModifyWorkflowPropertiesCommandAttributes. Memo exceeds size limit.", bad); err != nil {
+		return err
+	}
+	l.memo = merged
+	return nil
+}
+
+// payloadsMapSize is the size the server measures of search attributes
+// and memo fields (respondworkflowtaskcompleted's payloadsMapSize): the
+// keys and the payloads' data.
+func payloadsMapSize(fields map[string]*commonpb.Payload) int {
+	n := 0
+	for k, p := range fields {
+		n += len(k) + len(p.GetData())
+	}
+	return n
+}
+
+// payloadsMapsSize is the server's common.GetPayloadsMapSize: the keys
+// and the encoded Payloads.
+func payloadsMapsSize(fields map[string]*commonpb.Payloads) int {
+	n := 0
+	for k, p := range fields {
+		n += len(k) + protoSize(p)
+	}
+	return n
+}
+
+// commandSequence is the server's ValidateCommandSequence: a command that
+// closes the workflow comes last, and every command is of a known type.
+// The server refuses such a task without recording it.
+func commandSequence(cmds []*commandpb.Command) error {
+	closing := enumspb.COMMAND_TYPE_UNSPECIFIED
+	for _, cmd := range cmds {
+		if closing != enumspb.COMMAND_TYPE_UNSPECIFIED {
+			types := make([]string, len(cmds))
+			for i, c := range cmds {
+				types[i] = c.GetCommandType().String()
+			}
+			return &badCommand{drop: true, msg: fmt.Sprintf("invalid command sequence: [%v], command %s must be the last command.",
+				strings.Join(types, ", "), closing.String())}
+		}
+		switch cmd.GetCommandType() {
+		case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+			enumspb.COMMAND_TYPE_START_TIMER, enumspb.COMMAND_TYPE_CANCEL_TIMER, enumspb.COMMAND_TYPE_RECORD_MARKER,
+			enumspb.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION, enumspb.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+			enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+			enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES, enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+			enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION:
+		case enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION:
+			closing = cmd.GetCommandType()
+		default:
+			return &badCommand{drop: true, msg: fmt.Sprintf("unknown command type: %v", cmd.GetCommandType())}
+		}
+	}
+	return nil
 }

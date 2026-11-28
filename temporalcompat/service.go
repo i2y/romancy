@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -741,16 +742,17 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 }
 
 // attributesOf is a run's search attributes and memo: those of the start,
-// then the upserts and memo changes in event order. An empty payload
-// removes an attribute, as on a Temporal server.
+// then the upserts and memo changes in event order. An upserted empty
+// payload removes an attribute, as on a Temporal server; the start's are
+// kept as they are.
 func attributesOf(events []*historypb.HistoryEvent) (*commonpb.SearchAttributes, *commonpb.Memo) {
 	sa := map[string]*commonpb.Payload{}
 	memo := map[string]*commonpb.Payload{}
 	for _, e := range events {
 		switch a := e.Attributes.(type) {
 		case *historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes:
-			sa = mergePayloads(sa, a.WorkflowExecutionStartedEventAttributes.GetSearchAttributes().GetIndexedFields())
-			memo = mergePayloads(memo, a.WorkflowExecutionStartedEventAttributes.GetMemo().GetFields())
+			maps.Copy(sa, a.WorkflowExecutionStartedEventAttributes.GetSearchAttributes().GetIndexedFields())
+			maps.Copy(memo, a.WorkflowExecutionStartedEventAttributes.GetMemo().GetFields())
 		case *historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes:
 			sa = mergePayloads(sa, a.UpsertWorkflowSearchAttributesEventAttributes.GetSearchAttributes().GetIndexedFields())
 		case *historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes:

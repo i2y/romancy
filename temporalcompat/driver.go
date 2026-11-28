@@ -726,46 +726,12 @@ func (r *run) workflowTask() (err error) {
 		tm := r.taskMessages(c.GetMessages())
 		cmdEvents, closing, err := r.commandEvents(c, tm, done.EventId, done.EventTime.AsTime(), id+1)
 		if err != nil {
-			// As on a Temporal server (RespondWorkflowTaskCompleted): the
-			// worker hears InvalidArgument. The first attempt fails with a
-			// server failure, and a command over a size limit terminates the
-			// workflow; a later attempt records nothing and times out.
-			cause, terminate := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false
-			var bad *badCommand
-			if errors.As(err, &bad) {
-				cause, terminate = bad.cause, bad.terminate
-			}
-			msg := refusal(cause, err)
-			r.log.Warn("workflow task completed with a command that is refused", "attempt", r.wtAttempt, "error", msg, "terminate", terminate)
-			refused = serviceerror.NewInvalidArgument(msg)
-			if r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
-				answer(refused)
-				if err := r.holdTask(started.GetEventTime().AsTime()); err != nil {
-					if errors.Is(err, errRunTimedOut) {
-						_, err = r.endOn(err, round)
-					}
-					return err
-				}
-				r.log.Warn("workflow task timed out", "attempt", r.wtAttempt)
-				r.f.forgetSticky(r.runID)
-				retryLater()
-				return nil
-			}
-			if terminate {
-				failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
-					ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
-					Cause: cause, Failure: serverFailure(msg, false), Identity: c.GetIdentity(),
-				})
-				failed.EventId = id
-				term := newEvent(failed.GetEventTime().AsTime(), &historypb.WorkflowExecutionTerminatedEventAttributes{
-					Reason: msg, Identity: identityHistoryService,
-				})
-				term.EventId = id + 1
-				r.f.forgetSticky(r.runID)
-				_, err := r.record(append(round, failed, term), "", &closeSpec{Status: statusTerminated}, nil, nil)
+			if errors.Is(err, romancy.ErrRunAborted) {
 				return err
 			}
-			return failTask(cause, serverFailure(msg, false), c.GetIdentity())
+			var rerr error
+			refused, rerr = r.refuseTask(err, c, round, sched, started, id, answer, failTask, retryLater)
+			return rerr
 		}
 		sticky := ""
 		if !r.f.opts.NoSticky && closing == nil {
@@ -802,6 +768,7 @@ func (r *run) workflowTask() (err error) {
 				// new events wait fails, and a new task delivers them.
 				r.log.Info("workflow task closed the workflow while new events waited: UNHANDLED_COMMAND", "new_inputs", n)
 				r.f.forgetSticky(r.runID)
+				refused = unhandledRefusal()
 				_, err := r.record(alt, "", nil, nil, nil)
 				return err
 			}
@@ -815,6 +782,7 @@ func (r *run) workflowTask() (err error) {
 		if closing != nil && !closed {
 			// A message reached the inbox before the round was recorded.
 			r.f.forgetSticky(r.runID)
+			refused = unhandledRefusal()
 			return nil
 		}
 		if sticky != "" {
@@ -827,20 +795,108 @@ func (r *run) workflowTask() (err error) {
 			"failure", res.failed.GetFailure().GetMessage())
 		return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity())
 	case res.timedOut:
-		r.log.Warn("workflow task timed out", "attempt", r.wtAttempt)
-		ev := newEvent(time.Now(), &historypb.WorkflowTaskTimedOutEventAttributes{
-			ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
-			TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
-		})
-		ev.EventId = id
-		r.f.forgetSticky(r.runID)
-		if r.wtAttempt == 1 {
-			_, err := r.record(append(round, ev), "", nil, nil, nil)
-			return err
-		}
-		retryLater()
+		return r.taskTimedOut(round, sched, started, id, retryLater)
 	}
 	return nil
+}
+
+// taskTimedOut records a workflow task that timed out: the first attempt's
+// timeout is recorded, a later one's is transient.
+func (r *run) taskTimedOut(round []*historypb.HistoryEvent, sched, started *historypb.HistoryEvent, id int64, retryLater func()) error {
+	r.log.Warn("workflow task timed out", "attempt", r.wtAttempt)
+	ev := newEvent(time.Now(), &historypb.WorkflowTaskTimedOutEventAttributes{
+		ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
+		TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+	})
+	ev.EventId = id
+	r.f.forgetSticky(r.runID)
+	if r.wtAttempt == 1 {
+		_, err := r.record(append(round, ev), "", nil, nil, nil)
+		return err
+	}
+	retryLater()
+	return nil
+}
+
+// refuseTask handles a completed workflow task whose commands the server
+// refuses, as a Temporal server's RespondWorkflowTaskCompleted does: the
+// worker hears InvalidArgument. The first attempt fails with a server
+// failure, and a command over a size limit terminates the workflow too; a
+// later attempt, and a task the server refuses outright (an invalid
+// command sequence), records nothing and times out. It returns what the
+// worker hears.
+func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskCompletedRequest, round []*historypb.HistoryEvent,
+	sched, started *historypb.HistoryEvent, id int64, answer func(error),
+	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string) error, retryLater func(),
+) (refused, _ error) {
+	cause, terminate, drop, reason := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false, false, err
+	var bad *badCommand
+	if errors.As(err, &bad) {
+		cause, terminate, drop = bad.cause, bad.terminate, bad.drop
+		if bad.msg == "" {
+			reason = nil
+		}
+	}
+	msg := refusal(cause, reason)
+	if drop {
+		msg = err.Error()
+	}
+	r.log.Warn("workflow task completed with a command that is refused", "attempt", r.wtAttempt, "error", msg, "terminate", terminate)
+	refused = serviceerror.NewInvalidArgument(msg)
+	if drop || (r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND) {
+		answer(refused)
+		if err := r.holdTask(started.GetEventTime().AsTime()); err != nil {
+			if errors.Is(err, errRunTimedOut) {
+				_, err = r.endOn(err, round)
+			}
+			return refused, err
+		}
+		return refused, r.taskTimedOut(round, sched, started, id, retryLater)
+	}
+	if !terminate {
+		return refused, failTask(cause, serverFailure(msg, false), c.GetIdentity())
+	}
+	failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
+		ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
+		Cause: cause, Failure: serverFailure(msg, false), Identity: c.GetIdentity(),
+	})
+	failed.EventId = id
+	// The events that came while the task ran come before the end, as the
+	// server flushes its buffered events before it terminates.
+	inputs, err := r.collect(time.Now(), false)
+	if err != nil && !errors.Is(err, errRunTimedOut) {
+		return refused, err
+	}
+	events := append(append(round, failed), r.numbered(inputs, id+1)...)
+	term := newEvent(failed.GetEventTime().AsTime(), &historypb.WorkflowExecutionTerminatedEventAttributes{
+		Reason: msg, Identity: identityHistoryService,
+	})
+	term.EventId = id + 1 + int64(len(inputs))
+	r.f.forgetSticky(r.runID)
+	_, err = r.record(append(events, term), "", &closeSpec{Status: statusTerminated}, nil, nil)
+	return refused, err
+}
+
+// unhandledRefusal is what the worker hears when its task closed the
+// workflow while new events waited: the server answers every task it fails
+// with InvalidArgument, and the SDK then drops the workflow from its cache.
+func unhandledRefusal() error {
+	return serviceerror.NewInvalidArgument(refusal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, nil))
+}
+
+// closeRefused is the refusal of a command that closes the workflow. A
+// Temporal server first checks that nothing came while the task ran: if
+// something did, the task fails with UNHANDLED_COMMAND instead, and a new
+// task delivers it.
+func (r *run) closeRefused(err error) error {
+	n, perr := r.newInputs(true)
+	if perr != nil {
+		return perr
+	}
+	if n > 0 {
+		return &badCommand{cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND}
+	}
+	return err
 }
 
 // newInputs counts the inputs that arrived while the task ran: activity
@@ -1057,10 +1113,11 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		reqID int64
 	}
 	var cancels []cancelCheck
+	if err := commandSequence(c.GetCommands()); err != nil {
+		return nil, nil, err
+	}
+	lim, o := r.workflowLimits(), &r.f.opts
 	for _, cmd := range c.GetCommands() {
-		if closing != nil {
-			break // nothing follows a close event
-		}
 		meta = cmd.GetUserMetadata()
 		switch cmd.GetCommandType() {
 		case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
@@ -1075,6 +1132,14 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			}
 			if startToClose.AsDuration() <= 0 {
 				return nil, nil, fmt.Errorf("activity %s has neither StartToClose nor ScheduleToClose timeout", a.GetActivityType().GetName())
+			}
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
+			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "ScheduleActivityTaskCommandAttributes.Input exceeds size limit.", bad); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.pending(&lim.activities, o.NumPendingActivitiesLimit, pendingActivitiesDescription,
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_ACTIVITIES_LIMIT_EXCEEDED); err != nil {
+				return nil, nil, err
 			}
 			add(&historypb.ActivityTaskScheduledEventAttributes{
 				ActivityId: a.GetActivityId(), ActivityType: a.GetActivityType(), TaskQueue: tq,
@@ -1106,23 +1171,48 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 		case enumspb.COMMAND_TYPE_RECORD_MARKER:
 			a := cmd.GetRecordMarkerCommandAttributes()
+			if err := lim.payload(payloadsMapsSize(a.GetDetails()), cmd.GetCommandType(), "RecordMarkerCommandAttributes.Details exceeds size limit.",
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES); err != nil {
+				return nil, nil, err
+			}
 			add(&historypb.MarkerRecordedEventAttributes{
 				MarkerName: a.GetMarkerName(), Details: a.GetDetails(), WorkflowTaskCompletedEventId: completedID,
 				Header: a.GetHeader(), Failure: a.GetFailure(),
 			})
 		case enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES:
+			if err := lim.upsert(cmd.GetUpsertWorkflowSearchAttributesCommandAttributes()); err != nil {
+				return nil, nil, err
+			}
 			add(&historypb.UpsertWorkflowSearchAttributesEventAttributes{
 				WorkflowTaskCompletedEventId: completedID,
 				SearchAttributes:             cmd.GetUpsertWorkflowSearchAttributesCommandAttributes().GetSearchAttributes(),
 			})
 		case enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
+			if err := lim.modify(cmd.GetModifyWorkflowPropertiesCommandAttributes()); err != nil {
+				return nil, nil, err
+			}
 			add(&historypb.WorkflowPropertiesModifiedEventAttributes{
 				WorkflowTaskCompletedEventId: completedID,
 				UpsertedMemo:                 cmd.GetModifyWorkflowPropertiesCommandAttributes().GetUpsertedMemo(),
 			})
 		case enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION:
-			attrs, err := r.childInitiated(cmd.GetStartChildWorkflowExecutionCommandAttributes(), completedID)
+			a := cmd.GetStartChildWorkflowExecutionCommandAttributes()
+			attrs, err := r.childInitiated(a, completedID)
 			if err != nil {
+				return nil, nil, err
+			}
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES
+			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit.", bad); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.memoSize(a.GetMemo(), cmd.GetCommandType(), "StartChildWorkflowExecutionCommandAttributes.Memo exceeds size limit.", bad); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.searchAttributeSizes(a.GetSearchAttributes(), bad); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.pending(&lim.children, o.NumPendingChildExecutionsLimit, pendingChildrenDescription,
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_CHILD_WORKFLOWS_LIMIT_EXCEEDED); err != nil {
 				return nil, nil, err
 			}
 			add(attrs)
@@ -1135,6 +1225,13 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			if a.GetSignalName() == "" {
 				return nil, nil, badCommandf(bad, "SignalName is not set on SignalExternalWorkflowExecutionCommand.")
 			}
+			if err := lim.pending(&lim.signals, o.NumPendingSignalsLimit, pendingSignalsDescription,
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_SIGNALS_LIMIT_EXCEEDED); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.", bad); err != nil {
+				return nil, nil, err
+			}
 			add(&historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes{
 				WorkflowTaskCompletedEventId: completedID, Namespace: r.ns, NamespaceId: namespaceID(r.ns),
 				WorkflowExecution: a.GetExecution(), SignalName: a.GetSignalName(), Input: a.GetInput(),
@@ -1146,6 +1243,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			if err := r.checkTarget(a.GetNamespace(), a.GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
 				return nil, nil, err
 			}
+			if err := lim.pending(&lim.cancels, o.NumPendingCancelRequestsLimit, pendingCancelsDescription,
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_REQUEST_CANCEL_LIMIT_EXCEEDED); err != nil {
+				return nil, nil, err
+			}
 			add(&historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes{
 				WorkflowTaskCompletedEventId: completedID, Namespace: r.ns, NamespaceId: namespaceID(r.ns),
 				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId(), RunId: a.GetRunId()},
@@ -1153,6 +1254,11 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 		case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 			result := cmd.GetCompleteWorkflowExecutionCommandAttributes().GetResult()
+			// The server's cause, though no activity is scheduled.
+			if err := lim.payload(protoSize(result), cmd.GetCommandType(), "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			next, _ := r.successor(closeCompleted, nil, result, now)
 			add(&historypb.WorkflowExecutionCompletedEventAttributes{
 				Result: result, WorkflowTaskCompletedEventId: completedID, NewExecutionRunId: nextRunID(next),
@@ -1160,6 +1266,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			closing = &closeSpec{Status: statusCompleted, Next: next}
 		case enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION:
 			failure := cmd.GetFailWorkflowExecutionCommandAttributes().GetFailure()
+			if err := lim.payload(protoSize(failure), cmd.GetCommandType(), "FailWorkflowExecutionCommandAttributes.Failure exceeds size limit.",
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_FAIL_WORKFLOW_EXECUTION_ATTRIBUTES); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			next, state := r.successor(closeFailed, failure, nil, now)
 			add(&historypb.WorkflowExecutionFailedEventAttributes{
 				Failure: failure, RetryState: state, WorkflowTaskCompletedEventId: completedID, NewExecutionRunId: nextRunID(next),
@@ -1172,6 +1282,16 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			closing = &closeSpec{Status: statusCanceled}
 		case enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
 			a := cmd.GetContinueAsNewWorkflowExecutionCommandAttributes()
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES
+			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit.", bad); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
+			if err := lim.memoSize(a.GetMemo(), cmd.GetCommandType(), "ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit.", bad); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
+			if err := lim.searchAttributeSizes(a.GetSearchAttributes(), bad); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			next, attrs := r.continueAsNew(a, now)
 			add(&historypb.WorkflowExecutionContinuedAsNewEventAttributes{
 				NewExecutionRunId: next.RunID, WorkflowType: attrs.GetWorkflowType(), TaskQueue: attrs.GetTaskQueue(),

@@ -97,6 +97,16 @@ type Options struct {
 	// limit.memoSize.error and limit.memoSize.warn.
 	MemoSizeLimitError int
 	MemoSizeLimitWarn  int
+	// The per-workflow limits of pending work (2000 each, none when
+	// negative): a Temporal server's limit.numPendingActivities.error,
+	// limit.numPendingChildExecutions.error, limit.numPendingSignals.error
+	// and limit.numPendingCancelRequests.error. A workflow task that would
+	// schedule one more activity, start one more child, or send one more
+	// signal or cancel request than its limit fails.
+	NumPendingActivitiesLimit      int
+	NumPendingChildExecutionsLimit int
+	NumPendingSignalsLimit         int
+	NumPendingCancelRequestsLimit  int
 }
 
 // Frontend is the in-process WorkflowService.
@@ -225,6 +235,12 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.MemoSizeLimitWarn == 0 {
 		opts.MemoSizeLimitWarn = 2 * 1024
+	}
+	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
+		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {
+		if *limit == 0 {
+			*limit = 2000
+		}
 	}
 	f := &Frontend{
 		app: app, opts: opts, log: opts.Logger,
