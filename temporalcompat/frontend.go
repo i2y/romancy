@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/i2y/romancy"
@@ -367,7 +368,11 @@ type wtResult struct {
 	ack       chan error
 }
 
-func (it *wtItem) take(identity string) {
+// take marks the task taken by a worker. It holds f.mu, under which
+// inflightHistory copies the started event it writes.
+func (f *Frontend) takeWT(it *wtItem, identity string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	it.once.Do(func() {
 		now := timestamppb.New(time.Now().UTC())
 		if it.started != nil { // a query task has no events
@@ -494,13 +499,26 @@ func (f *Frontend) lookupAT(token []byte) *atItem {
 	return f.ats[string(token)]
 }
 
+// inflightHistory is the history of a run with a workflow task in flight:
+// the recorded events and the task's scheduled event, and its started event
+// once a worker took the task, as a Temporal server's history has them. It
+// copies the started event, which takeWT writes.
 func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if it := f.inflight[runID]; it != nil {
-		return it.full
+	it := f.inflight[runID]
+	if it == nil {
+		return nil
 	}
-	return nil
+	last := len(it.full) - 1 // the started event
+	select {
+	case <-it.taken:
+	default:
+		return slices.Clone(it.full[:last])
+	}
+	events := slices.Clone(it.full)
+	events[last] = proto.Clone(it.started).(*historypb.HistoryEvent)
+	return events
 }
 
 func (f *Frontend) stickyFor(runID string) (stickyInfo, bool) {

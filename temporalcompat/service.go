@@ -39,7 +39,7 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 	if !ok {
 		return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
 	}
-	it.take(req.GetIdentity())
+	s.f.takeWT(it, req.GetIdentity())
 	return it.resp, nil
 }
 

@@ -23,6 +23,10 @@ import (
 
 const testTaskQueue = "tq"
 
+// idleTaskQueue is a task queue the frontend serves and no worker polls:
+// its workflow tasks stay scheduled.
+const idleTaskQueue = "tq-idle"
+
 type env struct {
 	app      *romancy.App
 	frontend *temporalcompat.Frontend
@@ -52,7 +56,7 @@ func newEnvWithWorkerOptions(t *testing.T, opts worker.Options, register func(wo
 		romancy.WithWorkflowResumptionInterval(200*time.Millisecond),
 	)
 	fe := temporalcompat.New(app, temporalcompat.Options{
-		TaskQueues: []string{testTaskQueue},
+		TaskQueues: []string{testTaskQueue, idleTaskQueue},
 		Logger:     testLogger(),
 	})
 	fe.Start()

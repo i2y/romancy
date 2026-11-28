@@ -414,3 +414,30 @@ func TestTimerPrecision(t *testing.T) {
 		}
 	}
 }
+
+// TestHistoryOfUntakenTask: until a worker takes the first workflow task,
+// the history has the task's scheduled event and no started event, as on a
+// Temporal server.
+func TestHistoryOfUntakenTask(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(reg worker.Registry) {
+		registerWorkflow(reg, "untaken", func(workflow.Context) error { return nil })
+	})
+	const id = "untaken-task"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: id, TaskQueue: idleTaskQueue}, "untaken")
+	waitForCondition(t, "the first task in flight", 5*time.Second, func() (bool, error) {
+		events := collectHistory(t, e.client, id, run.GetRunID())
+		if len(events) < 2 {
+			return false, nil
+		}
+		if len(events) != 2 || events[1].GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+			return false, fmt.Errorf("%d events, the last %v; want [started, task scheduled]", len(events), events[len(events)-1].GetEventType())
+		}
+		return true, nil
+	})
+	ctx, cancel := rpcCtx(5 * time.Second)
+	defer cancel()
+	if err := e.client.TerminateWorkflow(ctx, id, run.GetRunID(), "done"); err != nil {
+		t.Fatal(err)
+	}
+}
