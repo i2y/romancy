@@ -54,6 +54,8 @@ func WorkflowName(taskQueue string) string { return "temporal/" + taskQueue }
 
 // Options configures a Frontend.
 type Options struct {
+	// Namespace is the one namespace this frontend serves ("default").
+	Namespace string
 	// TaskQueues are the queues whose executions this process runs. A
 	// process that only starts or signals workflows leaves it empty.
 	TaskQueues []string
@@ -63,6 +65,11 @@ type Options struct {
 	PollInterval time.Duration
 	// NoSticky sends every workflow task with the full history.
 	NoSticky bool
+	// WaitInProcess is how close a timer (or another deadline) must be for
+	// a waiting run to wait for it in the process instead of suspending
+	// (10s). A suspended run comes back half this long before its next
+	// deadline. Keep it above romancy's message check interval (5s).
+	WaitInProcess time.Duration
 }
 
 // Frontend is the in-process WorkflowService.
@@ -76,10 +83,13 @@ type Frontend struct {
 	mu       sync.Mutex
 	wtq      map[string]*queue[*wtItem]
 	atq      map[string]*queue[*atItem]
-	wts      map[string]*wtItem    // workflow tasks waiting for a response, by token
-	ats      map[string]*atItem    // activity tasks waiting for a response, by token
-	sticky   map[string]stickyInfo // by run ID
-	inflight map[string]*wtItem    // the workflow task in flight, by run ID
+	wts      map[string]*wtItem       // workflow tasks waiting for a response, by token
+	ats      map[string]*atItem       // activity tasks waiting for a response, by token
+	sticky   map[string]stickyInfo    // by run ID
+	inflight map[string]*wtItem       // the workflow task in flight, by run ID
+	runs     map[string]chan struct{} // runs this process is running, by run ID
+
+	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
 }
 
 type stickyInfo struct {
@@ -96,11 +106,17 @@ func New(app *romancy.App, opts Options) *Frontend {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Namespace == "" {
+		opts.Namespace = Namespace
+	}
+	if opts.WaitInProcess == 0 {
+		opts.WaitInProcess = 10 * time.Second
+	}
 	f := &Frontend{
 		app: app, opts: opts, log: opts.Logger,
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
-		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{},
+		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]chan struct{}{},
 	}
 	for _, q := range opts.TaskQueues {
 		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
@@ -136,7 +152,7 @@ func (f *Frontend) Stop() {
 func (f *Frontend) ClientOptions(o client.Options) client.Options {
 	o.HostPort = "passthrough:///romancy"
 	if o.Namespace == "" {
-		o.Namespace = Namespace
+		o.Namespace = f.opts.Namespace
 	}
 	o.ConnectionOptions.DialOptions = append(o.ConnectionOptions.DialOptions,
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return f.lis.DialContext(ctx) }))
@@ -404,4 +420,50 @@ func (f *Frontend) forgetStickyQueue(q string) {
 		}
 	}
 	f.mu.Unlock()
+}
+
+// --- runs of this process -----------------------------------------------------
+
+// register marks a run as running in this process until release.
+func (f *Frontend) register(runID string) (wake <-chan struct{}, release func()) {
+	ch := make(chan struct{}, 1)
+	f.mu.Lock()
+	f.runs[runID] = ch
+	f.mu.Unlock()
+	return ch, func() {
+		f.mu.Lock()
+		if f.runs[runID] == ch {
+			delete(f.runs, runID)
+		}
+		f.mu.Unlock()
+	}
+}
+
+// poke tells a run of this process that its inbox has a new message.
+func (f *Frontend) poke(runID string) {
+	f.mu.Lock()
+	ch, ok := f.runs[runID]
+	f.mu.Unlock()
+	if ok {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// recheckSuspended makes sure a run that just suspended is resumed when a
+// message reached its inbox while it registered its wait: romancy then
+// leaves the instance running and unlocked for a resumption to take, and
+// the resumption loop may be in a long backoff.
+func (f *Frontend) recheckSuspended(runID string) {
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pending, err := f.app.Storage().GetPendingChannelMessagesForInstance(ctx, runID, inboxChannel(runID))
+		if err == nil && len(pending) > 0 {
+			f.app.WakeResumption()
+		}
+	}()
 }

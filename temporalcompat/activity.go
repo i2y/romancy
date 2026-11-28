@@ -296,7 +296,7 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 		resp: &workflowservice.PollActivityTaskQueueResponse{
 			TaskToken:                   []byte(token),
 			WorkflowNamespace:           Namespace,
-			WorkflowType:                r.req.GetWorkflowType(),
+			WorkflowType:                r.attrs.GetWorkflowType(),
 			WorkflowExecution:           &commonpb.WorkflowExecution{WorkflowId: r.wfID, RunId: r.runID},
 			ActivityType:                attrs.GetActivityType(),
 			ActivityId:                  attrs.GetActivityId(),

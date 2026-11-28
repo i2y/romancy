@@ -108,7 +108,9 @@ func runWorker(args []string) {
 	var fe *frontend.Frontend
 	if *server == "" {
 		app = romancy.NewApp(appOptions(*db, *id)...)
-		fe = frontend.New(app, frontend.Options{TaskQueues: []string{taskQueue}, Logger: logger})
+		// The scenarios check runs that suspend while they wait for a timer:
+		// never wait for a deadline in the process.
+		fe = frontend.New(app, frontend.Options{TaskQueues: []string{taskQueue}, Logger: logger, WaitInProcess: time.Millisecond})
 		fe.Start()
 		opts = fe.ClientOptions(opts) // the only difference from a Temporal deployment
 	} else {
@@ -381,7 +383,11 @@ func (h *harness) rstatus(id string) string {
 	if h.app == nil {
 		return "-"
 	}
-	inst, err := h.app.Storage().GetInstance(h.ctx, id)
+	runID, err := h.fe.CurrentRunID(h.ctx, id)
+	if err != nil {
+		return "unknown"
+	}
+	inst, err := h.app.Storage().GetInstance(h.ctx, runID)
 	if err != nil || inst == nil {
 		return "unknown"
 	}
@@ -410,9 +416,13 @@ func (h *harness) rounds(id string) int {
 	if h.app == nil {
 		return 0
 	}
+	runID, err := h.fe.CurrentRunID(h.ctx, id)
+	if err != nil {
+		return 0
+	}
 	var n int
 	_ = h.app.Storage().DB().QueryRowContext(h.ctx,
-		`SELECT COUNT(*) FROM workflow_history WHERE instance_id = ? AND activity_id LIKE 'round:%'`, id).Scan(&n)
+		`SELECT COUNT(*) FROM workflow_history WHERE instance_id = ? AND activity_id LIKE 'round:%'`, runID).Scan(&n)
 	return n
 }
 

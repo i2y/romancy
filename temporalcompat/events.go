@@ -87,6 +87,12 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	case *historypb.WorkflowExecutionCanceledEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED
 		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes{WorkflowExecutionCanceledEventAttributes: a}
+	case *historypb.WorkflowExecutionContinuedAsNewEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{WorkflowExecutionContinuedAsNewEventAttributes: a}
+	case *historypb.WorkflowExecutionTimedOutEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionTimedOutEventAttributes{WorkflowExecutionTimedOutEventAttributes: a}
 	case *historypb.WorkflowExecutionTerminatedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED
 		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{WorkflowExecutionTerminatedEventAttributes: a}
@@ -102,34 +108,74 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	return e
 }
 
-func workflowTaskTimeout(req *workflowservice.StartWorkflowExecutionRequest) time.Duration {
-	if d := req.GetWorkflowTaskTimeout(); d != nil && d.AsDuration() > 0 {
-		return d.AsDuration()
-	}
-	return defaultWorkflowTaskTimeout
-}
-
-// startedEvent is event 1, made from the start request.
-func startedEvent(req *workflowservice.StartWorkflowExecutionRequest, in StartInput) *historypb.HistoryEvent {
-	e := newEvent(in.StartTime, &historypb.WorkflowExecutionStartedEventAttributes{
-		WorkflowType:             req.GetWorkflowType(),
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: req.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-		Header:                   req.GetHeader(),
-		Input:                    req.GetInput(),
-		WorkflowExecutionTimeout: req.GetWorkflowExecutionTimeout(),
-		WorkflowRunTimeout:       req.GetWorkflowRunTimeout(),
-		WorkflowTaskTimeout:      durationpb.New(workflowTaskTimeout(req)),
-		OriginalExecutionRunId:   in.RunID,
-		FirstExecutionRunId:      in.RunID,
-		Identity:                 req.GetIdentity(),
-		Attempt:                  1,
-		RetryPolicy:              req.GetRetryPolicy(),
-		CronSchedule:             req.GetCronSchedule(),
-		Memo:                     req.GetMemo(),
-		SearchAttributes:         req.GetSearchAttributes(),
-	})
+// startedEvent is event 1 of a run.
+func startedEvent(in StartInput, attrs *historypb.WorkflowExecutionStartedEventAttributes) *historypb.HistoryEvent {
+	e := newEvent(in.StartTime, proto.Clone(attrs).(*historypb.WorkflowExecutionStartedEventAttributes))
 	e.EventId = 1
 	return e
+}
+
+// maxWorkflowTaskTimeout is the server's cap on a workflow task timeout.
+const maxWorkflowTaskTimeout = 120 * time.Second
+
+// startAttrs are event 1 of a run a client starts: the request, with the
+// server's defaults filled in. The first task waits for a start delay or
+// for a cron schedule's first time.
+func startAttrs(req *workflowservice.StartWorkflowExecutionRequest, runID string, now time.Time) (*historypb.WorkflowExecutionStartedEventAttributes, error) {
+	wt := req.GetWorkflowTaskTimeout().AsDuration()
+	if wt <= 0 {
+		wt = defaultWorkflowTaskTimeout
+	}
+	wt = min(wt, maxWorkflowTaskTimeout)
+	exec, runT := req.GetWorkflowExecutionTimeout().AsDuration(), req.GetWorkflowRunTimeout().AsDuration()
+	if exec > 0 && (runT <= 0 || runT > exec) {
+		runT = exec // the run timeout defaults to, and is capped by, the execution timeout
+	}
+	attrs := &historypb.WorkflowExecutionStartedEventAttributes{
+		WorkflowId:             req.GetWorkflowId(),
+		WorkflowType:           req.GetWorkflowType(),
+		TaskQueue:              &taskqueuepb.TaskQueue{Name: req.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Header:                 req.GetHeader(),
+		Input:                  req.GetInput(),
+		WorkflowTaskTimeout:    durationpb.New(wt),
+		OriginalExecutionRunId: runID,
+		FirstExecutionRunId:    runID,
+		Identity:               req.GetIdentity(),
+		Attempt:                1,
+		CronSchedule:           req.GetCronSchedule(),
+		Memo:                   req.GetMemo(),
+		SearchAttributes:       req.GetSearchAttributes(),
+		Priority:               req.GetPriority(),
+	}
+	if exec > 0 {
+		attrs.WorkflowExecutionTimeout = durationpb.New(exec)
+	}
+	if runT > 0 {
+		attrs.WorkflowRunTimeout = durationpb.New(runT)
+	}
+	if p := req.GetRetryPolicy(); p != nil {
+		attrs.RetryPolicy = withRetryDefaults(p)
+	}
+	var wait time.Duration
+	switch {
+	case req.GetCronSchedule() != "" && req.GetWorkflowStartDelay().AsDuration() > 0:
+		return nil, errInvalid("CronSchedule and WorkflowStartDelay may not be used together")
+	case req.GetCronSchedule() != "":
+		d, err := cronBackoff(req.GetCronSchedule(), now, now)
+		if err != nil {
+			return nil, errInvalid("invalid CronSchedule %q: %v", req.GetCronSchedule(), err)
+		}
+		wait = d
+	default:
+		wait = req.GetWorkflowStartDelay().AsDuration()
+	}
+	if wait > 0 {
+		attrs.FirstWorkflowTaskBackoff = durationpb.New(wait)
+	}
+	if exec > 0 {
+		attrs.WorkflowExecutionExpirationTime = timestamppb.New(now.Add(wait + exec))
+	}
+	return attrs, nil
 }
 
 // linkStarted points each activity close event at the ActivityTaskStarted

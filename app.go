@@ -1697,6 +1697,9 @@ func (a *App) wakeWaitingChannelSubscribers(
 			slog.Error("error delivering message", "instance_id", sub.InstanceID, "error", err)
 			continue
 		}
+		if result != nil {
+			a.WakeResumption() // runnable now: do not wait for the loop's backoff
+		}
 
 		// For competing mode, stop after first successful delivery
 		if result != nil && sub.Mode == storage.ChannelModeCompeting {
@@ -1910,6 +1913,9 @@ func (a *App) handleChannelTimeout(sub *storage.ChannelSubscription) error {
 	if errors.Is(err, storage.ErrInstanceTerminated) {
 		return nil // cancelled meanwhile
 	}
+	if err == nil {
+		a.WakeResumption() // runnable now: do not wait for the loop's backoff
+	}
 	return err
 }
 
@@ -2075,6 +2081,18 @@ func (a *App) runWorkflowResumption() {
 		case <-a.ctx.Done():
 			return
 		}
+	}
+}
+
+// WakeResumption makes this worker look for resumable instances now,
+// instead of after its poll interval (which grows while there is no work).
+// Code that makes an instance resumable outside a workflow, such as an
+// integration that writes to storage directly, calls it after its
+// transaction commits.
+func (a *App) WakeResumption() {
+	select {
+	case a.resumeWakeEvent <- struct{}{}:
+	default:
 	}
 }
 

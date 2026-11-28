@@ -3,7 +3,6 @@ package temporalcompat
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,7 +13,6 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/serviceerror"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -186,129 +184,290 @@ func (s *service) ResetStickyTaskQueue(_ context.Context, req *workflowservice.R
 
 // --- clients -------------------------------------------------------------------
 
+// checkNamespace answers NamespaceNotFound for a namespace this frontend
+// does not serve.
+func (f *Frontend) checkNamespace(ns string) error {
+	if ns != "" && ns != f.opts.Namespace {
+		return serviceerror.NewNamespaceNotFound(ns)
+	}
+	return nil
+}
+
+func errInvalid(format string, a ...any) error {
+	return serviceerror.NewInvalidArgument(fmt.Sprintf(format, a...))
+}
+
 func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservice.StartWorkflowExecutionRequest) (*workflowservice.StartWorkflowExecutionResponse, error) {
-	runID, started, err := s.start(ctx, req, nil)
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
+	var res startResult
+	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
+		res, err = s.f.startIn(tx, req, nil)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &workflowservice.StartWorkflowExecutionResponse{RunId: runID, Started: started}, nil
+	s.f.started(res)
+	return &workflowservice.StartWorkflowExecutionResponse{RunId: res.runID, Started: res.started}, nil
 }
 
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {
-	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
-	v, err := s.f.view(ctx, req.GetWorkflowId(), "")
-	if err == nil && v.closed == nil {
-		if err := s.f.send(ctx, req.GetWorkflowId(), *sig); err != nil {
-			return nil, err
-		}
-		return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: v.in.RunID, Started: false}, nil
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
 	}
+	if req.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL {
+		return nil, errInvalid("SignalWithStart does not take WorkflowIdConflictPolicy FAIL")
+	}
+	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
 	start := &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: req.GetNamespace(), WorkflowId: req.GetWorkflowId(), WorkflowType: req.GetWorkflowType(),
 		TaskQueue: req.GetTaskQueue(), Input: req.GetInput(), WorkflowExecutionTimeout: req.GetWorkflowExecutionTimeout(),
 		WorkflowRunTimeout: req.GetWorkflowRunTimeout(), WorkflowTaskTimeout: req.GetWorkflowTaskTimeout(),
-		Identity: req.GetIdentity(), RequestId: req.GetRequestId(), RetryPolicy: req.GetRetryPolicy(),
+		Identity: req.GetIdentity(), RequestId: req.GetRequestId(), WorkflowIdReusePolicy: req.GetWorkflowIdReusePolicy(),
+		WorkflowIdConflictPolicy: req.GetWorkflowIdConflictPolicy(), RetryPolicy: req.GetRetryPolicy(),
 		CronSchedule: req.GetCronSchedule(), Memo: req.GetMemo(), SearchAttributes: req.GetSearchAttributes(), Header: req.GetHeader(),
+		WorkflowStartDelay: req.GetWorkflowStartDelay(), Priority: req.GetPriority(),
 	}
-	runID, started, err := s.start(ctx, start, sig)
+	var res startResult
+	var sent *sentMessage
+	err := s.f.inTx(ctx, func(tx context.Context) error {
+		res, sent = startResult{}, nil
+		st := s.store()
+		rec, _, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
+		if err != nil {
+			return err
+		}
+		if rec != nil && rec.Open && start.GetWorkflowIdConflictPolicy() != enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING {
+			id, data, err := publishInbox(tx, st, rec.RunID, *sig)
+			if err != nil {
+				return err
+			}
+			res, sent = startResult{runID: rec.RunID}, &sentMessage{runID: rec.RunID, id: id, data: data}
+			return nil
+		}
+		res, err = s.f.startIn(tx, start, sig)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: runID, Started: started}, nil
+	if sent != nil {
+		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+	}
+	s.f.started(res)
+	return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: res.runID, Started: res.started}, nil
 }
 
-// start creates the romancy instance of a new execution. A worker of the
-// task queue claims it. A workflow ID is used once: reusing the ID of a
-// closed execution is not supported by the spike.
-func (s *service) start(ctx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage) (runID string, started bool, err error) {
-	if req.GetWorkflowId() == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
-		return "", false, serviceerror.NewInvalidArgument("workflow ID, type and task queue are required")
+type sentMessage struct {
+	runID string
+	id    int64
+	data  []byte
+}
+
+type startResult struct {
+	runID      string
+	started    bool   // a new run was created
+	terminated string // the run TERMINATE_EXISTING ended
+}
+
+// started wakes the resumption loop for a new run, so that its first task
+// does not wait for the loop's next poll.
+func (f *Frontend) started(res startResult) {
+	if res.terminated != "" {
+		f.poke(res.terminated)
 	}
-	if v, err := s.f.view(ctx, req.GetWorkflowId(), ""); err == nil {
-		if v.closed == nil && req.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING {
-			return v.in.RunID, false, nil
-		}
-		return "", false, serviceerror.NewWorkflowExecutionAlreadyStarted("workflow execution already started", req.GetRequestId(), v.in.RunID)
-	} else if !isNotFound(err) {
-		return "", false, err
+	if res.started {
+		f.app.WakeResumption()
 	}
-	in := StartInput{Request: pj(req), RunID: uuid.NewString(), StartTime: time.Now().UTC(), Signal: sig}
-	data, err := json.Marshal(in)
+}
+
+// startIn starts a run in tx under the workflow ID's policies: the
+// conflict policy when a run is open, the reuse policy when the last one
+// closed. A repeated request (the same request ID) gets the run it started.
+func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage) (startResult, error) {
+	ns, wfID := f.opts.Namespace, req.GetWorkflowId()
+	if wfID == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
+		return startResult{}, errInvalid("workflow ID, type and task queue are required")
+	}
+	st := f.app.Storage()
+	path := wfPath(ns, wfID)
+	rec, version, err := lockRecord[wfRecord](tx, st, path)
 	if err != nil {
-		return "", false, err
+		return startResult{}, err
+	}
+	var res startResult
+	if rec != nil {
+		if rec.Open {
+			if req.GetRequestId() != "" && rec.RequestID == req.GetRequestId() {
+				return startResult{runID: rec.RunID, started: true}, nil
+			}
+			terminate := false
+			switch req.GetWorkflowIdConflictPolicy() {
+			case enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING:
+				return startResult{runID: rec.RunID}, nil
+			case enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING:
+				terminate = true
+			default:
+				terminate = req.GetWorkflowIdReusePolicy() == enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING //nolint:staticcheck // deprecated, still sent by older clients
+			}
+			if !terminate {
+				return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
+					fmt.Sprintf("Workflow execution is already running. WorkflowId: %s, RunId: %s.", wfID, rec.RunID),
+					req.GetRequestId(), rec.RunID)
+			}
+			if err := terminateRun(tx, st, ns, rec.RunID, "terminated by a new start of the workflow ID", req.GetIdentity(), nil); err != nil {
+				return startResult{}, err
+			}
+			res.terminated = rec.RunID
+		} else {
+			switch req.GetWorkflowIdReusePolicy() {
+			case enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE:
+				return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
+					fmt.Sprintf("Workflow execution already finished. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: reject duplicate.", wfID, rec.RunID),
+					req.GetRequestId(), rec.RunID)
+			case enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY:
+				if rec.Status == statusCompleted || rec.Status == statusContinuedAsNew {
+					return startResult{}, serviceerror.NewWorkflowExecutionAlreadyStarted(
+						fmt.Sprintf("Workflow execution already finished successfully. WorkflowId: %s, RunId: %s. Workflow ID reuse policy: allow duplicate workflow ID if last run failed.", wfID, rec.RunID),
+						req.GetRequestId(), rec.RunID)
+				}
+			}
+		}
 	}
 	now := time.Now().UTC()
-	if err := s.f.createExecution(ctx, &storage.WorkflowInstance{
-		InstanceID: req.GetWorkflowId(), WorkflowName: WorkflowName(req.GetTaskQueue().GetName()),
-		Status: storage.StatusRunning, InputData: data, StartedAt: now, UpdatedAt: now,
-	}); err != nil {
-		if v, verr := s.f.view(ctx, req.GetWorkflowId(), ""); verr == nil {
-			return "", false, serviceerror.NewWorkflowExecutionAlreadyStarted("workflow execution already started", req.GetRequestId(), v.in.RunID)
-		}
-		return "", false, err
+	runID := uuid.NewString()
+	attrs, err := startAttrs(req, runID, now)
+	if err != nil {
+		return startResult{}, err
 	}
-	s.f.log.Info("execution started", "wf", req.GetWorkflowId(), "type", req.GetWorkflowType().GetName(), "run", in.RunID)
-	return in.RunID, true, nil
+	in := StartInput{Namespace: ns, WorkflowID: wfID, RunID: runID, Attrs: pj(attrs), StartTime: now, Signal: sig}
+	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
+		return startResult{}, err
+	}
+	next := &wfRecord{Namespace: ns, WorkflowID: wfID, RunID: runID, FirstRunID: runID, Open: true, Status: statusRunning, RequestID: req.GetRequestId()}
+	if err := writeRecord(tx, st, path, next, version); err != nil {
+		return startResult{}, err
+	}
+	f.log.Info("execution started", "wf", wfID, "type", req.GetWorkflowType().GetName(), "run", runID)
+	res.runID, res.started = runID, true
+	return res, nil
+}
+
+// openRun takes the workflow ID's record lock in tx and returns the open
+// run the request names, or NotFound: no such workflow, or its run (the one
+// named, or the current one) closed.
+func (f *Frontend) openRun(tx context.Context, exec *commonpb.WorkflowExecution) (*wfRecord, int64, error) {
+	st := f.app.Storage()
+	rec, version, err := lockRecord[wfRecord](tx, st, wfPath(f.opts.Namespace, exec.GetWorkflowId()))
+	if err != nil {
+		return nil, 0, err
+	}
+	if rec == nil {
+		return nil, 0, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", exec.GetWorkflowId())
+	}
+	if run := exec.GetRunId(); run != "" && run != rec.RunID {
+		rr, err := readRecord[runRecord](tx, st, runPath(f.opts.Namespace, run))
+		if err != nil {
+			return nil, 0, err
+		}
+		if rr == nil || rr.WorkflowID != exec.GetWorkflowId() {
+			return nil, 0, serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", exec.GetWorkflowId(), run)
+		}
+		return nil, 0, serviceerror.NewNotFound("workflow execution already completed")
+	}
+	if !rec.Open {
+		return nil, 0, serviceerror.NewNotFound("workflow execution already completed")
+	}
+	return rec, version, nil
+}
+
+// send puts a message into the inbox of the open run a request names.
+func (f *Frontend) send(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage) error {
+	var sent sentMessage
+	err := f.inTx(ctx, func(tx context.Context) error {
+		rec, _, err := f.openRun(tx, exec)
+		if err != nil {
+			return err
+		}
+		id, data, err := publishInbox(tx, f.app.Storage(), rec.RunID, m)
+		sent = sentMessage{runID: rec.RunID, id: id, data: data}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+	return nil
 }
 
 func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowservice.SignalWorkflowExecutionRequest) (*workflowservice.SignalWorkflowExecutionResponse, error) {
-	if err := s.f.mustBeOpen(ctx, req.GetWorkflowExecution()); err != nil {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
 	m := InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
-	if err := s.f.send(ctx, req.GetWorkflowExecution().GetWorkflowId(), m); err != nil {
+	if err := s.f.send(ctx, req.GetWorkflowExecution(), m); err != nil {
 		return nil, err
 	}
 	return &workflowservice.SignalWorkflowExecutionResponse{}, nil
 }
 
 func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workflowservice.RequestCancelWorkflowExecutionRequest) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
-	if err := s.f.mustBeOpen(ctx, req.GetWorkflowExecution()); err != nil {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
 	m := InboxMessage{Kind: "cancel", Identity: req.GetIdentity(), Reason: req.GetReason()}
-	if err := s.f.send(ctx, req.GetWorkflowExecution().GetWorkflowId(), m); err != nil {
+	if err := s.f.send(ctx, req.GetWorkflowExecution(), m); err != nil {
 		return nil, err
 	}
 	return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil
 }
 
-// terminateRecord is the history row a terminate leaves.
-type terminateRecord struct {
-	Reason   string          `json:"reason"`
-	Identity string          `json:"identity"`
-	Details  json.RawMessage `json:"details,omitempty"`
-	At       time.Time       `json:"at"`
-}
-
 // TerminateWorkflowExecution ends the execution without running workflow
-// code: a history row for the Terminated event, then romancy's
-// storage-level cancel. The run that holds the lock is not fenced off by
-// it; the driver reads the status before it records a round and while it
-// waits in the process.
+// code (terminateRun). The run that holds the romancy lock, if any, is not
+// fenced off by it: it stops when it reads the status (while it waits in
+// the process) or when it records its next round and finds the workflow
+// ID's record changed.
 func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflowservice.TerminateWorkflowExecutionRequest) (*workflowservice.TerminateWorkflowExecutionResponse, error) {
-	id := req.GetWorkflowExecution().GetWorkflowId()
-	if err := s.f.mustBeOpen(ctx, req.GetWorkflowExecution()); err != nil {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(terminateRecord{Reason: req.GetReason(), Identity: req.GetIdentity(), Details: pj(req.GetDetails()), At: time.Now().UTC()})
+	var runID string
+	err := s.f.inTx(ctx, func(tx context.Context) error {
+		rec, version, err := s.f.openRun(tx, req.GetWorkflowExecution())
+		if err != nil {
+			return err
+		}
+		st := s.store()
+		if err := terminateRun(tx, st, s.f.opts.Namespace, rec.RunID, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
+			return err
+		}
+		rec.Open, rec.Status = false, statusTerminated
+		runID = rec.RunID
+		return writeRecord(tx, st, wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store().AppendHistory(ctx, &storage.HistoryEvent{
-		InstanceID: id, ActivityID: "terminate", EventType: storage.HistoryActivityCompleted, EventData: data, DataType: "json",
-	}); err != nil {
-		return nil, err
-	}
-	if err := s.store().CancelInstance(ctx, id, "temporal: terminated: "+req.GetReason()); err != nil {
-		return nil, err
-	}
-	s.f.log.Info("execution terminated", "wf", id, "reason", req.GetReason())
+	s.f.poke(runID)
+	s.f.log.Info("execution terminated", "wf", req.GetWorkflowExecution().GetWorkflowId(), "run", runID, "reason", req.GetReason())
 	return &workflowservice.TerminateWorkflowExecutionResponse{}, nil
 }
 
 func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
 	exec := req.GetExecution()
+	if exec.GetRunId() == "" {
+		// A long poll follows the run that is current now.
+		runID, err := s.f.currentRun(ctx, exec.GetWorkflowId())
+		if err != nil {
+			return nil, err
+		}
+		exec = &commonpb.WorkflowExecution{WorkflowId: exec.GetWorkflowId(), RunId: runID}
+	}
 	closeOnly := req.GetHistoryEventFilterType() == enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT
 	deadline := time.Now().Add(pollWait)
 	for {
@@ -342,84 +501,79 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 }
 
 func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowservice.DescribeWorkflowExecutionRequest) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
 	v, err := s.f.view(ctx, req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId())
 	if err != nil {
 		return nil, err
 	}
+	a := v.attrs
 	searchAttrs, memo := attributesOf(v.events)
 	info := &workflowpb.WorkflowExecutionInfo{
-		Execution:     &commonpb.WorkflowExecution{WorkflowId: req.GetExecution().GetWorkflowId(), RunId: v.in.RunID},
-		Type:          v.req.GetWorkflowType(),
+		Execution:     &commonpb.WorkflowExecution{WorkflowId: v.in.WorkflowID, RunId: v.in.RunID},
+		Type:          a.GetWorkflowType(),
 		StartTime:     timestamppb.New(v.in.StartTime),
-		ExecutionTime: timestamppb.New(v.in.StartTime),
+		ExecutionTime: timestamppb.New(v.in.StartTime.Add(a.GetFirstWorkflowTaskBackoff().AsDuration())),
 		Status:        enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 		HistoryLength: int64(len(v.events)),
-		TaskQueue:     v.req.GetTaskQueue().GetName(),
-		FirstRunId:    v.in.RunID,
+		TaskQueue:     a.GetTaskQueue().GetName(),
+		FirstRunId:    a.GetFirstExecutionRunId(),
 		// The SDK reads SearchAttributes.IndexedFields without a nil check:
 		// a Temporal server always sends the message.
-		SearchAttributes: searchAttrs,
-		Memo:             memo,
+		SearchAttributes:  searchAttrs,
+		Memo:              memo,
+		ParentExecution:   a.GetParentWorkflowExecution(),
+		ParentNamespaceId: a.GetParentWorkflowNamespaceId(),
+		RootExecution:     a.GetRootWorkflowExecution(),
 	}
+	ext := &workflowpb.WorkflowExecutionExtendedInfo{}
 	if v.closed != nil {
 		info.Status = closeStatus(v.closed.EventType)
 		info.CloseTime = v.closed.EventTime
+		info.ExecutionDuration = durationpb.New(v.closed.EventTime.AsTime().Sub(info.ExecutionTime.AsTime()))
+	}
+	if exp := a.GetWorkflowExecutionExpirationTime(); exp != nil {
+		ext.ExecutionExpirationTime = exp
+	}
+	if d := a.GetWorkflowRunTimeout().AsDuration(); d > 0 {
+		ext.RunExpirationTime = timestamppb.New(info.ExecutionTime.AsTime().Add(d))
 	}
 	return &workflowservice.DescribeWorkflowExecutionResponse{
 		ExecutionConfig: &workflowpb.WorkflowExecutionConfig{
-			TaskQueue:                  &taskqueuepb.TaskQueue{Name: v.req.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-			WorkflowExecutionTimeout:   v.req.GetWorkflowExecutionTimeout(),
-			WorkflowRunTimeout:         v.req.GetWorkflowRunTimeout(),
-			DefaultWorkflowTaskTimeout: durationpb.New(workflowTaskTimeout(v.req)),
+			TaskQueue:                  a.GetTaskQueue(),
+			WorkflowExecutionTimeout:   a.GetWorkflowExecutionTimeout(),
+			WorkflowRunTimeout:         a.GetWorkflowRunTimeout(),
+			DefaultWorkflowTaskTimeout: a.GetWorkflowTaskTimeout(),
 		},
 		WorkflowExecutionInfo: info,
+		WorkflowExtendedInfo:  ext,
 		PendingActivities:     pendingActivities(v.events),
 	}, nil
 }
 
-// attributesOf is the execution's search attributes and memo: those of
-// the start, then the upserts and memo changes in event order. A nil value
-// (an empty payload) removes an attribute, as on a Temporal server.
+// attributesOf is a run's search attributes and memo: those of the start,
+// then the upserts and memo changes in event order. An empty payload
+// removes an attribute, as on a Temporal server.
 func attributesOf(events []*historypb.HistoryEvent) (*commonpb.SearchAttributes, *commonpb.Memo) {
 	sa := map[string]*commonpb.Payload{}
 	memo := map[string]*commonpb.Payload{}
-	merge := func(dst, src map[string]*commonpb.Payload) {
-		for k, p := range src {
-			if p == nil || len(p.GetData()) == 0 || string(p.GetData()) == "null" {
-				delete(dst, k)
-				continue
-			}
-			dst[k] = p
-		}
-	}
 	for _, e := range events {
 		switch a := e.Attributes.(type) {
 		case *historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes:
-			merge(sa, a.WorkflowExecutionStartedEventAttributes.GetSearchAttributes().GetIndexedFields())
-			merge(memo, a.WorkflowExecutionStartedEventAttributes.GetMemo().GetFields())
+			sa = mergePayloads(sa, a.WorkflowExecutionStartedEventAttributes.GetSearchAttributes().GetIndexedFields())
+			memo = mergePayloads(memo, a.WorkflowExecutionStartedEventAttributes.GetMemo().GetFields())
 		case *historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes:
-			merge(sa, a.UpsertWorkflowSearchAttributesEventAttributes.GetSearchAttributes().GetIndexedFields())
+			sa = mergePayloads(sa, a.UpsertWorkflowSearchAttributesEventAttributes.GetSearchAttributes().GetIndexedFields())
 		case *historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes:
-			merge(memo, a.WorkflowPropertiesModifiedEventAttributes.GetUpsertedMemo().GetFields())
+			memo = mergePayloads(memo, a.WorkflowPropertiesModifiedEventAttributes.GetUpsertedMemo().GetFields())
 		}
 	}
 	return &commonpb.SearchAttributes{IndexedFields: sa}, &commonpb.Memo{Fields: memo}
 }
 
 func closeStatus(t enumspb.EventType) enumspb.WorkflowExecutionStatus {
-	switch t {
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
-		return enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
-		return enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
-		return enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-		return enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT:
-		return enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
-	}
-	return enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED
+	return statusEnums[closeStatusName(t)]
 }
 
 func pendingActivities(events []*historypb.HistoryEvent) []*workflowpb.PendingActivityInfo {
@@ -453,46 +607,61 @@ func pendingActivities(events []*historypb.HistoryEvent) []*workflowpb.PendingAc
 
 // --- reading executions ----------------------------------------------------------
 
-// execView is an execution as the database has it.
+// execView is a run as the database has it.
 type execView struct {
 	inst   *storage.WorkflowInstance
 	in     StartInput
-	req    *workflowservice.StartWorkflowExecutionRequest
+	attrs  *historypb.WorkflowExecutionStartedEventAttributes
 	events []*historypb.HistoryEvent
 	closed *historypb.HistoryEvent
 }
 
-func isNotFound(err error) bool {
-	var nf *serviceerror.NotFound
-	return errors.As(err, &nf)
+// currentRun is the run ID of a workflow ID's current run.
+func (f *Frontend) currentRun(ctx context.Context, wfID string) (string, error) {
+	rec, err := readRecord[wfRecord](ctx, f.app.Storage(), wfPath(f.opts.Namespace, wfID))
+	if err != nil {
+		return "", err
+	}
+	if rec == nil {
+		return "", serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", wfID)
+	}
+	return rec.RunID, nil
 }
 
-// view reads an execution: event 1 from its input, then the events of the
-// recorded rounds, then a Terminated event if it was terminated.
+// view reads a run (the current one when runID is empty): event 1 from its
+// input, then the events of the recorded rounds, then a Terminated event if
+// it was terminated.
 func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, error) {
+	if runID == "" {
+		var err error
+		if runID, err = f.currentRun(ctx, wfID); err != nil {
+			return nil, err
+		}
+	}
 	st := f.app.Storage()
-	inst, err := st.GetInstance(ctx, wfID)
+	inst, err := st.GetInstance(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
+	notFound := serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", wfID, runID)
 	if inst == nil || !strings.HasPrefix(inst.WorkflowName, "temporal/") {
-		return nil, serviceerror.NewNotFoundf("workflow execution %s not found", wfID)
+		return nil, notFound
 	}
-	v := &execView{inst: inst, req: &workflowservice.StartWorkflowExecutionRequest{}}
+	v := &execView{inst: inst, attrs: &historypb.WorkflowExecutionStartedEventAttributes{}}
 	if err := json.Unmarshal(inst.InputData, &v.in); err != nil {
-		return nil, fmt.Errorf("decode input of %s: %w", wfID, err)
+		return nil, fmt.Errorf("decode input of %s: %w", runID, err)
 	}
-	if runID != "" && runID != v.in.RunID {
-		return nil, serviceerror.NewNotFoundf("workflow execution %s/%s not found", wfID, runID)
+	if v.in.WorkflowID != wfID || v.in.Namespace != f.opts.Namespace {
+		return nil, notFound
 	}
-	if err := decodeInto(v.in.Request, v.req); err != nil {
+	if err := decodeInto(v.in.Attrs, v.attrs); err != nil {
 		return nil, err
 	}
-	v.events = []*historypb.HistoryEvent{startedEvent(v.req, v.in)}
+	v.events = []*historypb.HistoryEvent{startedEvent(v.in, v.attrs)}
 	var term *terminateRecord
 	var after int64
 	for {
-		rows, more, err := st.GetHistoryPaginated(ctx, wfID, after, 1000)
+		rows, more, err := st.GetHistoryPaginated(ctx, runID, after, 1000)
 		if err != nil {
 			return nil, err
 		}
@@ -502,7 +671,7 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 			case strings.HasPrefix(row.ActivityID, "round:"):
 				var rec Round
 				if err := json.Unmarshal(row.EventData, &rec); err != nil {
-					return nil, fmt.Errorf("decode %s of %s: %w", row.ActivityID, wfID, err)
+					return nil, fmt.Errorf("decode %s of %s: %w", row.ActivityID, runID, err)
 				}
 				evs, err := decodeEvents(rec.History)
 				if err != nil {
@@ -531,74 +700,19 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 	return v, nil
 }
 
-// mustBeOpen answers NotFound for an execution that is closed or unknown.
-func (f *Frontend) mustBeOpen(ctx context.Context, exec *commonpb.WorkflowExecution) error {
-	v, err := f.view(ctx, exec.GetWorkflowId(), exec.GetRunId())
-	if err != nil {
-		return err
-	}
-	if v.closed != nil || isTerminal(v.inst.Status) {
-		return serviceerror.NewNotFound("workflow execution already completed")
-	}
-	return nil
+// CurrentRunID is the run ID of a workflow ID's current (open or last) run.
+func (f *Frontend) CurrentRunID(ctx context.Context, wfID string) (string, error) {
+	return f.currentRun(ctx, wfID)
 }
 
-// createExecution creates the instance of an execution and subscribes it
-// to its inbox in one transaction. A direct channel is a broadcast channel
-// inside romancy: a subscription reads the messages published after it. The
-// run subscribes again when it starts, which keeps this cursor, so a signal
-// sent between the start and the run's first task is not lost.
-func (f *Frontend) createExecution(ctx context.Context, inst *storage.WorkflowInstance) (err error) {
-	st := f.app.Storage()
-	txCtx, err := st.BeginTransaction(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = st.RollbackTransaction(txCtx)
-		}
-	}()
-	if err := st.CreateInstance(txCtx, inst); err != nil {
-		return err
-	}
-	if err := st.SubscribeToChannel(txCtx, inst.InstanceID, inboxChannel(inst.InstanceID), storage.ChannelModeBroadcast); err != nil {
-		return err
-	}
-	return st.CommitTransaction(txCtx)
-}
-
-// send puts a message into the execution's inbox and wakes the run if it
-// waits there, as romancy's Publish does.
-func (f *Frontend) send(ctx context.Context, wfID string, m InboxMessage) error {
-	data, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	st := f.app.Storage()
-	ch := inboxChannel(wfID)
-	msgID, err := st.PublishToChannel(ctx, ch, data, nil)
-	if err != nil {
-		return err
-	}
-	subs, err := st.GetChannelSubscribersWaiting(ctx, ch)
-	if err != nil {
-		return err
-	}
-	for _, sub := range subs {
-		if _, err := st.DeliverChannelMessageWithLock(ctx, sub.InstanceID, ch,
-			&storage.ChannelMessage{ID: msgID, Channel: ch, Data: data},
-			storage.NewLockIdentity(f.app.WorkerID()), 300); err != nil {
-			return fmt.Errorf("wake %s: %w", sub.InstanceID, err)
-		}
-	}
-	return nil
-}
-
-// ExpireLease ends the lease of a run whose process died, as waiting for
-// LockLeaseSeconds (300s) would (spike helper).
+// ExpireLease ends the lease of the current run of a workflow ID whose
+// process died, as waiting for LockLeaseSeconds (300s) would (for tests).
 func (f *Frontend) ExpireLease(ctx context.Context, wfID string) error {
-	_, err := f.app.Storage().DB().ExecContext(ctx,
-		`UPDATE workflow_instances SET lock_expires_at = '2000-01-01 00:00:00' WHERE instance_id = ? AND locked_by IS NOT NULL`, wfID)
+	runID, err := f.currentRun(ctx, wfID)
+	if err != nil {
+		return err
+	}
+	_, err = f.app.Storage().DB().ExecContext(ctx,
+		`UPDATE workflow_instances SET lock_expires_at = '2000-01-01 00:00:00' WHERE instance_id = ? AND locked_by IS NOT NULL`, runID)
 	return err
 }
