@@ -152,7 +152,8 @@ func (r *run) nextAttrs(init enumspb.ContinueAsNewInitiator, wait time.Duration)
 func (r *run) nextInput(attrs *historypb.WorkflowExecutionStartedEventAttributes, now time.Time) *StartInput {
 	id := uuid.NewString()
 	attrs.OriginalExecutionRunId = id
-	return &StartInput{Namespace: r.ns, WorkflowID: r.wfID, RunID: id, Attrs: pj(attrs), StartTime: now.UTC()}
+	// The server gives the new run a request ID of its own.
+	return &StartInput{Namespace: r.ns, WorkflowID: r.wfID, RunID: id, Attrs: pj(attrs), StartTime: now.UTC(), RequestID: uuid.NewString()}
 }
 
 // cronBackoff is the wait until a cron schedule's next time after now,

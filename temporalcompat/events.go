@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -161,6 +162,12 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 func startedEvent(in StartInput, attrs *historypb.WorkflowExecutionStartedEventAttributes) *historypb.HistoryEvent {
 	e := newEvent(in.StartTime, proto.Clone(attrs).(*historypb.WorkflowExecutionStartedEventAttributes))
 	e.EventId = 1
+	if len(in.UserMetadata) > 0 {
+		md := &sdkpb.UserMetadata{}
+		if err := protojson.Unmarshal(in.UserMetadata, md); err == nil {
+			e.UserMetadata = md
+		}
+	}
 	return e
 }
 

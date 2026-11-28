@@ -181,7 +181,7 @@ func (f *Frontend) transfer(tx context.Context, in transferIn) (transferOut, err
 	var err error
 	switch a := ev.Attributes.(type) {
 	case *historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes:
-		out, err = f.startChild(tx, in, ev.GetEventId(), a.StartChildWorkflowExecutionInitiatedEventAttributes)
+		out, err = f.startChild(tx, in, ev, a.StartChildWorkflowExecutionInitiatedEventAttributes)
 	case *historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes:
 		out, err = f.signalExternal(tx, in, ev.GetEventId(), a.SignalExternalWorkflowExecutionInitiatedEventAttributes)
 	case *historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes:
@@ -195,14 +195,20 @@ func (f *Frontend) transfer(tx context.Context, in transferIn) (transferOut, err
 	return transferOut{Event: pj(out)}, nil
 }
 
-func (f *Frontend) startChild(tx context.Context, in transferIn, initiated int64, a *historypb.StartChildWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
+func (f *Frontend) startChild(tx context.Context, in transferIn, ev *historypb.HistoryEvent, a *historypb.StartChildWorkflowExecutionInitiatedEventAttributes) (*historypb.HistoryEvent, error) {
+	initiated := ev.GetEventId()
+	// As the server's transfer task, the child's start carries the
+	// initiated event's user metadata, and a request ID of its own (the
+	// server makes one when it records the initiated event; this one is
+	// derived from that event, so a retried transfer gets it again).
 	req := &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: f.opts.Namespace, WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
 		TaskQueue: a.GetTaskQueue(), Input: a.GetInput(), Header: a.GetHeader(),
 		WorkflowExecutionTimeout: a.GetWorkflowExecutionTimeout(), WorkflowRunTimeout: a.GetWorkflowRunTimeout(),
 		WorkflowTaskTimeout: a.GetWorkflowTaskTimeout(), WorkflowIdReusePolicy: a.GetWorkflowIdReusePolicy(),
 		RetryPolicy: a.GetRetryPolicy(), CronSchedule: a.GetCronSchedule(), Memo: a.GetMemo(),
-		SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(),
+		SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(), UserMetadata: ev.GetUserMetadata(),
+		RequestId: uuid.NewSHA1(uuid.NameSpaceURL, fmt.Appendf(nil, "temporalcompat:child:%s:%d", in.RunID, initiated)).String(),
 	}
 	link := &childLink{
 		parent:    &commonpb.WorkflowExecution{WorkflowId: in.WorkflowID, RunId: in.RunID},

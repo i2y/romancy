@@ -21,6 +21,7 @@ package temporalcompat
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -35,6 +36,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
@@ -466,10 +468,14 @@ type wtItem struct {
 	resp    *workflowservice.PollWorkflowTaskQueueResponse
 	started *historypb.HistoryEvent   // WorkflowTaskStarted: identity and time are set when polled
 	full    []*historypb.HistoryEvent // the whole history of the task
-	taken   chan struct{}
-	once    sync.Once
-	result  chan wtResult // unbuffered: a send succeeds only while the driver waits
-	gone    chan struct{} // closed when the driver stops waiting
+	// origScheduled is the server's OriginalScheduledTime: that of the
+	// task a heartbeat task continues, else the task's own.
+	origScheduled *timestamppb.Timestamp
+	polledFrom    string // the task queue the worker polled (takeWT, under f.mu)
+	taken         chan struct{}
+	once          sync.Once
+	result        chan wtResult // unbuffered: a send succeeds only while the driver waits
+	gone          chan struct{} // closed when the driver stops waiting
 }
 
 // wtResult is the worker's response. The driver answers ack once the
@@ -486,10 +492,11 @@ type wtResult struct {
 
 // take marks the task taken by a worker. It holds f.mu, under which
 // inflightHistory copies the started event it writes.
-func (f *Frontend) takeWT(it *wtItem, identity string) {
+func (f *Frontend) takeWT(it *wtItem, identity, queue string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	it.once.Do(func() {
+		it.polledFrom = queue
 		now := timestamppb.New(time.Now().UTC())
 		if it.started != nil { // a query task has no events
 			it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
@@ -498,6 +505,14 @@ func (f *Frontend) takeWT(it *wtItem, identity string) {
 		it.resp.StartedTime = now
 		close(it.taken)
 	})
+}
+
+// queueTaken is the task queue a worker polled the task from: empty while
+// no worker has it.
+func (f *Frontend) queueTaken(it *wtItem) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return it.polledFrom
 }
 
 type atItem struct {
@@ -708,6 +723,11 @@ func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 		return nil
 	}
 	last := len(it.full) - 1 // the started event
+	if it.resp.GetAttempt() > 1 {
+		// A later attempt's scheduled and started events are transient: a
+		// history read shows none of them, as on a Temporal server.
+		return slices.Clone(it.full[:last-1])
+	}
 	select {
 	case <-it.taken:
 	default:
@@ -716,6 +736,67 @@ func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 	events := slices.Clone(it.full)
 	events[last] = proto.Clone(it.started).(*historypb.HistoryEvent)
 	return events
+}
+
+// pendingTask is the workflow task in flight for runID as a Temporal
+// server's DescribeWorkflowExecution shows it (PendingWorkflowTask), with
+// the events of its round after event afterID that the server has
+// persisted: the inputs it carries and a first attempt's scheduled and
+// started events (a later attempt's are transient). A task whose round was
+// recorded after afterID is none.
+func (f *Frontend) pendingTask(runID string, afterID int64) (*workflowpb.PendingWorkflowTaskInfo, []*historypb.HistoryEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it := f.inflight[runID]
+	if it == nil || it.started == nil || it.started.EventId <= afterID {
+		return nil, nil
+	}
+	info := &workflowpb.PendingWorkflowTaskInfo{
+		State:                 enumspb.PENDING_WORKFLOW_TASK_STATE_SCHEDULED,
+		ScheduledTime:         it.resp.GetScheduledTime(),
+		OriginalScheduledTime: it.origScheduled,
+		Attempt:               it.resp.GetAttempt(),
+	}
+	persisted := it.full[:len(it.full)-1] // the started event once taken
+	select {
+	case <-it.taken:
+		info.State = enumspb.PENDING_WORKFLOW_TASK_STATE_STARTED
+		info.StartedTime = proto.Clone(it.started.EventTime).(*timestamppb.Timestamp)
+		persisted = it.full
+	default:
+	}
+	if info.Attempt > 1 {
+		persisted = it.full[:len(it.full)-2]
+	}
+	var events []*historypb.HistoryEvent
+	for _, e := range persisted {
+		if e.EventId > afterID {
+			if e == it.started {
+				e = proto.Clone(e).(*historypb.HistoryEvent) // takeWT writes it under f.mu
+			}
+			events = append(events, e)
+		}
+	}
+	return info, events
+}
+
+// cancelPending reports whether a cancel request waits in a run's inbox: a
+// Temporal server marks the run cancel-requested as soon as it takes the
+// request, even while the event is buffered.
+func (f *Frontend) cancelPending(ctx context.Context, runID string) (bool, error) {
+	pending, err := f.app.Storage().GetPendingChannelMessagesForInstance(ctx, runID, inboxChannel(runID))
+	if err != nil {
+		return false, err
+	}
+	for _, m := range pending {
+		var im struct {
+			Kind string `json:"kind"`
+		}
+		if json.Unmarshal(m.Data, &im) == nil && im.Kind == "cancel" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *Frontend) stickyFor(runID string) (stickyInfo, bool) {

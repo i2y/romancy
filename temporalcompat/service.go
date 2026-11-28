@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
@@ -42,7 +44,7 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 	if !ok {
 		return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
 	}
-	s.f.takeWT(it, req.GetIdentity())
+	s.f.takeWT(it, req.GetIdentity(), req.GetTaskQueue().GetName())
 	return it.resp, nil
 }
 
@@ -405,7 +407,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		Identity: req.GetIdentity(), RequestId: req.GetRequestId(), WorkflowIdReusePolicy: req.GetWorkflowIdReusePolicy(),
 		WorkflowIdConflictPolicy: req.GetWorkflowIdConflictPolicy(), RetryPolicy: req.GetRetryPolicy(),
 		CronSchedule: req.GetCronSchedule(), Memo: req.GetMemo(), SearchAttributes: req.GetSearchAttributes(), Header: req.GetHeader(),
-		WorkflowStartDelay: req.GetWorkflowStartDelay(), Priority: req.GetPriority(),
+		WorkflowStartDelay: req.GetWorkflowStartDelay(), Priority: req.GetPriority(), UserMetadata: req.GetUserMetadata(),
 	}
 	var res startResult
 	var sent *sentMessage
@@ -535,7 +537,10 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 		attrs.ParentWorkflowExecution, attrs.ParentInitiatedEventId = link.parent, link.initiated
 		attrs.RootWorkflowExecution = link.root
 	}
-	in := StartInput{Namespace: ns, WorkflowID: wfID, RunID: runID, Attrs: pj(attrs), StartTime: now, Signal: sig}
+	in := StartInput{
+		Namespace: ns, WorkflowID: wfID, RunID: runID, Attrs: pj(attrs), StartTime: now, Signal: sig,
+		UserMetadata: pj(req.GetUserMetadata()), RequestID: req.GetRequestId(),
+	}
 	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
 		return startResult{}, err
 	}
@@ -819,16 +824,40 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 		return nil, err
 	}
 	a := v.attrs
+	start := v.events[0]
 	searchAttrs, memo := attributesOf(v.events)
+	// As a Temporal server's mutable state: the history counts the events
+	// of the task in flight that the server has persisted, and the cancel
+	// request shows as soon as it is taken, even while its event waits.
+	var task *workflowpb.PendingWorkflowTaskInfo
+	events := v.events
+	if v.closed == nil {
+		var inflight []*historypb.HistoryEvent
+		task, inflight = s.f.pendingTask(v.in.RunID, v.events[len(v.events)-1].EventId)
+		events = append(slices.Clip(v.events), inflight...)
+	}
+	var size int64
+	cancelRequested := false
+	for _, e := range events {
+		size += eventBytes(e)
+		cancelRequested = cancelRequested || e.EventType == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED
+	}
+	if !cancelRequested && v.closed == nil {
+		if cancelRequested, err = s.f.cancelPending(ctx, v.in.RunID); err != nil {
+			return nil, err
+		}
+	}
 	info := &workflowpb.WorkflowExecutionInfo{
-		Execution:     &commonpb.WorkflowExecution{WorkflowId: v.in.WorkflowID, RunId: v.in.RunID},
-		Type:          a.GetWorkflowType(),
-		StartTime:     timestamppb.New(v.in.StartTime),
-		ExecutionTime: timestamppb.New(v.in.StartTime.Add(a.GetFirstWorkflowTaskBackoff().AsDuration())),
-		Status:        enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-		HistoryLength: int64(len(v.events)),
-		TaskQueue:     a.GetTaskQueue().GetName(),
-		FirstRunId:    a.GetFirstExecutionRunId(),
+		Execution:        &commonpb.WorkflowExecution{WorkflowId: v.in.WorkflowID, RunId: v.in.RunID},
+		Type:             a.GetWorkflowType(),
+		StartTime:        timestamppb.New(v.in.StartTime),
+		ExecutionTime:    timestamppb.New(v.in.StartTime.Add(a.GetFirstWorkflowTaskBackoff().AsDuration())),
+		Status:           enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		HistoryLength:    int64(len(events)),
+		HistorySizeBytes: size,
+		TaskQueue:        a.GetTaskQueue().GetName(),
+		FirstRunId:       a.GetFirstExecutionRunId(),
+		Priority:         a.GetPriority(),
 		// The SDK reads SearchAttributes.IndexedFields without a nil check:
 		// a Temporal server always sends the message.
 		SearchAttributes:  searchAttrs,
@@ -840,7 +869,14 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	if info.RootExecution == nil { // a run that no parent started is its own root
 		info.RootExecution = info.Execution
 	}
-	ext := &workflowpb.WorkflowExecutionExtendedInfo{}
+	ext := &workflowpb.WorkflowExecutionExtendedInfo{
+		OriginalStartTime: start.GetEventTime(),
+		CancelRequested:   cancelRequested,
+		RequestIdInfos:    map[string]*workflowpb.RequestIdInfo{},
+	}
+	if v.in.RequestID != "" {
+		ext.RequestIdInfos[v.in.RequestID] = &workflowpb.RequestIdInfo{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EventId: 1}
+	}
 	if v.closed != nil {
 		info.Status = closeStatus(v.closed.EventType)
 		info.CloseTime = v.closed.EventTime
@@ -854,15 +890,17 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	}
 	return &workflowservice.DescribeWorkflowExecutionResponse{
 		ExecutionConfig: &workflowpb.WorkflowExecutionConfig{
-			TaskQueue:                  a.GetTaskQueue(),
+			TaskQueue:                  &taskqueuepb.TaskQueue{Name: a.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			WorkflowExecutionTimeout:   a.GetWorkflowExecutionTimeout(),
 			WorkflowRunTimeout:         a.GetWorkflowRunTimeout(),
 			DefaultWorkflowTaskTimeout: a.GetWorkflowTaskTimeout(),
+			UserMetadata:               start.GetUserMetadata(),
 		},
 		WorkflowExecutionInfo: info,
 		WorkflowExtendedInfo:  ext,
 		PendingActivities:     pending,
 		PendingChildren:       pendingChildren(v.events),
+		PendingWorkflowTask:   task,
 	}, nil
 }
 

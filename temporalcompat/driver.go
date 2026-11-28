@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/i2y/romancy"
 	"github.com/i2y/romancy/internal/replay"
@@ -38,6 +39,11 @@ type StartInput struct {
 	Attrs      json.RawMessage `json:"attrs"`            // protojson WorkflowExecutionStartedEventAttributes: event 1
 	StartTime  time.Time       `json:"start_time"`       // event 1's time
 	Signal     *InboxMessage   `json:"signal,omitempty"` // SignalWithStart: delivered in the first task
+	// UserMetadata is the start request's (protojson sdk UserMetadata):
+	// event 1 carries it, as on a Temporal server.
+	UserMetadata json.RawMessage `json:"user_metadata,omitempty"`
+	// RequestID is the start request's ID (Describe's RequestIdInfos).
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // Output is the romancy output of a Temporal run.
@@ -59,6 +65,10 @@ type Round struct {
 	// WorkflowTaskScheduled names it even when this process cannot reach the
 	// queue, as on a Temporal server.
 	Sticky string `json:"sticky,omitempty"`
+	// Unstuck: the task named a sticky queue and a worker took it from
+	// another queue, which made the run not sticky any more, as on a
+	// Temporal server (RecordWorkflowTaskStarted).
+	Unstuck bool `json:"unstuck,omitempty"`
 	// Inbox is the ID of the last inbox message the run had taken.
 	Inbox int64 `json:"inbox,omitempty"`
 	// Rejected are the updates the task rejected: a rejection has no
@@ -294,10 +304,13 @@ type run struct {
 	carry           []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
 	wtAttempt       int32
 	schedAtt        int32  // attempt of the last WorkflowTaskScheduled
-	schedSticky     bool   // whether that task named a sticky queue
+	schedSticky     bool   // whether that task ran on the sticky queue it named: the server's IsStickyTaskQueueSet
 	lastSticky      string // the sticky queue the last recorded round asked for
+	taskUnstuck     bool   // the task in flight named a sticky queue and a worker took it from another (Round.Unstuck)
 	forceTask       bool
-	closeAttempted  bool // the server's IsWorkflowCloseAttempted (localRun)
+	heartbeat       bool                   // the last completion asked for a new task (ForceCreateNewWorkflowTask)
+	origScheduled   *timestamppb.Timestamp // the server's OriginalScheduledTime of the task in flight
+	closeAttempted  bool                   // the server's IsWorkflowCloseAttempted (localRun)
 	cancelRequested bool
 	acts            map[int64]*actState
 	live            map[*actState]struct{} // goroutines whose outcome the run has not taken
@@ -406,7 +419,7 @@ func (r *run) execute() (Output, error) {
 		if err != nil {
 			return Output{}, err
 		}
-		r.apply(events)
+		r.apply(events, rec.Unstuck)
 		r.rejectUpdates(rec.Rejected)
 		r.k, r.lastSticky = k, rec.Sticky
 	}
@@ -553,7 +566,8 @@ func nextRunID(next *StartInput) string {
 }
 
 // apply appends recorded events and updates the execution state from them.
-func (r *run) apply(events []*historypb.HistoryEvent) {
+// unstuck is the round's Unstuck.
+func (r *run) apply(events []*historypb.HistoryEvent, unstuck bool) {
 	for _, e := range events {
 		r.history = append(r.history, e)
 		r.histBytes += eventBytes(e)
@@ -561,7 +575,9 @@ func (r *run) apply(events []*historypb.HistoryEvent) {
 		switch a := e.Attributes.(type) {
 		case *historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes:
 			r.schedAtt = max(a.WorkflowTaskScheduledEventAttributes.GetAttempt(), 1)
-			r.schedSticky = a.WorkflowTaskScheduledEventAttributes.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+			// As on a Temporal server, the run stays sticky while the task
+			// runs only if a worker took it from the sticky queue it names.
+			r.schedSticky = a.WorkflowTaskScheduledEventAttributes.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY && !unstuck
 		case *historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes:
 			r.lastStarted = a.WorkflowTaskCompletedEventAttributes.GetStartedEventId()
 			r.wtAttempt, r.closeAttempted = 1, false
@@ -573,7 +589,15 @@ func (r *run) apply(events []*historypb.HistoryEvent) {
 				r.wtAttempt, r.forceTask, r.closeAttempted = 1, true, true
 				break
 			}
-			r.wtAttempt, r.closeAttempted = r.schedAtt+1, false
+			r.closeAttempted = false
+			if r.schedSticky {
+				// As on a Temporal server (failWorkflowTask), a task that
+				// fails while the run is sticky is not an attempt: the next
+				// one goes to the normal queue as attempt 1.
+				r.wtAttempt, r.forceTask = 1, true
+				break
+			}
+			r.wtAttempt = r.schedAtt + 1
 		case *historypb.HistoryEvent_WorkflowTaskTimedOutEventAttributes:
 			r.closeAttempted = false
 			if r.schedSticky {
@@ -650,6 +674,12 @@ func (r *run) workflowTask() (err error) {
 		StartToCloseTimeout: durationpb.New(r.wtTimeout()),
 		Attempt:             r.wtAttempt,
 	})
+	// As on a Temporal server, a task that a completion asked for as a
+	// heartbeat keeps the original scheduled time of the one before it.
+	if !r.heartbeat || r.origScheduled == nil {
+		r.origScheduled = sched.EventTime
+	}
+	r.heartbeat = false
 	sched.EventId = id
 	id++
 	// As on a Temporal server, the started event carries the size of the
@@ -684,6 +714,8 @@ func (r *run) workflowTask() (err error) {
 		}
 	}
 	res, it, err := r.dispatch(full, started, stickyQ, msgs)
+	taken := r.f.queueTaken(it)
+	r.taskUnstuck = named != "" && taken != "" && taken != named
 	// The task ends when this function returns, after the worker's answer:
 	// a response for it then finds nothing.
 	defer r.f.endWT(it)
@@ -834,6 +866,7 @@ func (r *run) workflowTask() (err error) {
 				r.f.setSticky(r.runID, sticky, started.EventId)
 			}
 			r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask()
+			r.heartbeat = c.GetForceCreateNewWorkflowTask()
 			r.effects()
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
@@ -1004,6 +1037,7 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 	it := &wtItem{
 		token: token, runID: r.runID, started: started, full: full,
 		taken: make(chan struct{}), result: make(chan wtResult), gone: make(chan struct{}),
+		origScheduled: r.origScheduled,
 		resp: &workflowservice.PollWorkflowTaskQueueResponse{
 			TaskToken:                  []byte(token),
 			WorkflowExecution:          &commonpb.WorkflowExecution{WorkflowId: r.wfID, RunId: r.runID},
@@ -1495,8 +1529,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 // task did to updates; the unhandled round does nothing to them.
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
+	unstuck := r.taskUnstuck
+	r.taskUnstuck = false
 	in := roundInput{
-		Round:     Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}), Sticky: sticky, Inbox: r.inboxSeq},
+		Round:     Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}), Sticky: sticky, Unstuck: unstuck, Inbox: r.inboxSeq},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
 	if u != nil {
@@ -1508,7 +1544,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		cl.Parent = parentOf(r.attrs)
 		in.Close = cl
 		if unhandled != nil {
-			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Inbox: r.inboxSeq}
+			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
 		}
 	}
 	if in.Unhandled != nil && r.f.beforeCloseRound != nil {
@@ -1524,7 +1560,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		events, sticky, closed, u = unhandled, "", false, nil
 	}
 	r.k, r.sinceRound, r.carry, r.lastSticky = k, 0, nil, sticky
-	r.apply(events)
+	r.apply(events, unstuck)
 	if u != nil {
 		r.rejectUpdates(u.rejected)
 	}
