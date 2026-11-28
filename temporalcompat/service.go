@@ -442,7 +442,9 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 			if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
 				return err
 			}
-			sent, err = s.f.takeSignal(tx, rec, version, *sig, req.GetRequestId())
+			toRun := *sig
+			toRun.SkipDelay = true
+			sent, err = s.f.takeSignal(tx, rec, version, toRun, req.GetRequestId())
 			return err
 		}
 		res, err = s.f.startIn(tx, start, sig, nil, "")

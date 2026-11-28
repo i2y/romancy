@@ -315,7 +315,9 @@ func TestContinueAsNewChain(t *testing.T) {
 	}
 }
 
-// TestStartDelay delays the first task; a signal ends the delay early.
+// TestStartDelay delays the first task. As on a Temporal server, a signal
+// waits for it, written before the task; SignalWithStart's signal to the
+// delayed run ends the delay early.
 func TestStartDelay(t *testing.T) {
 	t.Parallel()
 	const wfName = "delay-workflow"
@@ -343,17 +345,36 @@ func TestStartDelay(t *testing.T) {
 		t.Fatalf("FirstWorkflowTaskBackoff = %s", b)
 	}
 
-	run = startWorkflow(t, e, client.StartWorkflowOptions{ID: "delayed-signaled", StartDelay: 5 * time.Second}, wfName)
-	ctx, cancel := rpcCtx(5 * time.Second)
+	run = startWorkflow(t, e, client.StartWorkflowOptions{ID: "delayed-signaled", StartDelay: 1500 * time.Millisecond}, wfName)
+	ctx, cancel := rpcCtx(10 * time.Second)
 	defer cancel()
-	if err := e.client.SignalWorkflow(ctx, "delayed-signaled", "", "wake", nil); err != nil {
+	if err := e.client.SignalWorkflow(ctx, "delayed-signaled", "", "wait", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := getWorkflowResult(t, run, nil); err != nil {
 		t.Fatal(err)
 	}
-	if d := firstTask("delayed-signaled", run.GetRunID()); d > 2*time.Second {
-		t.Fatalf("a signal did not end the delay: first task after %s", d)
+	if d := firstTask("delayed-signaled", run.GetRunID()); d < 1500*time.Millisecond {
+		t.Fatalf("a signal ended the delay: first task after %s", d)
+	}
+	if got := collectHistory(t, e.client, "delayed-signaled", run.GetRunID())[1].GetEventType(); got != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+		t.Fatalf("event 2 is %v, want the signal before the delayed task", got)
+	}
+
+	run = startWorkflow(t, e, client.StartWorkflowOptions{ID: "delayed-sws", StartDelay: 5 * time.Second}, wfName)
+	sws, err := e.client.SignalWithStartWorkflow(ctx, "delayed-sws", "wake", nil,
+		client.StartWorkflowOptions{TaskQueue: testTaskQueue, StartDelay: 5 * time.Second}, wfName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sws.GetRunID() != run.GetRunID() {
+		t.Fatalf("SignalWithStart started run %s, want the delayed run %s", sws.GetRunID(), run.GetRunID())
+	}
+	if err := getWorkflowResult(t, run, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := firstTask("delayed-sws", run.GetRunID()); d > 2*time.Second {
+		t.Fatalf("SignalWithStart did not end the delay: first task after %s", d)
 	}
 }
 

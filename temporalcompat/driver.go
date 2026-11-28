@@ -97,6 +97,10 @@ type InboxMessage struct {
 	Event     json.RawMessage `json:"event,omitempty"`
 	// An update's request (Kind update), protojson updatepb.Request.
 	Update json.RawMessage `json:"update,omitempty"`
+	// SkipDelay: SignalWithStart's signal to a running run. A run that
+	// waits out its first task's backoff starts the task at once, as on a
+	// Temporal server ("Skipped workflow start delay for signalWithStart").
+	SkipDelay bool `json:"skip_delay,omitempty"`
 }
 
 // roundInput is what recording a round needs besides the round itself.
@@ -300,6 +304,7 @@ type run struct {
 	receives    int   // Receive calls on the inbox in this run
 	inboxSeq    int64 // ID of the last inbox message taken
 	sinceRound  int   // of which after the last recorded round
+	skipDelay   bool  // SignalWithStart's signal came (InboxMessage.SkipDelay)
 
 	carry           []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
 	wtAttempt       int32
@@ -451,11 +456,13 @@ func (r *run) execute() (Output, error) {
 			r.carry = append(r.carry, r.inboxEvent(*r.in.Signal)...)
 		}
 		// A cron or retry run, and a delayed start, wait before the first
-		// task. A signal ends a start delay early (SignalWithStart's own
-		// does not); in a cron or retry run it waits for the task.
+		// task. As on a Temporal server, a signal waits for it too
+		// (IsWorkflowPendingOnWorkflowTaskBackoff); SignalWithStart's signal
+		// to the run ends the wait (InboxMessage.SkipDelay), its own does not.
 		if b := r.attrs.GetFirstWorkflowTaskBackoff().AsDuration(); b > 0 {
-			early := r.attrs.GetInitiator() == enumspb.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED
-			inputs, err := r.collect(r.in.StartTime.Add(b), early)
+			r.skipDelay = false
+			inputs, err := r.collect(r.in.StartTime.Add(b), false)
+			r.skipDelay = false
 			r.carry = append(r.carry, inputs...)
 			if err != nil {
 				return r.endOn(err, nil)
@@ -2025,7 +2032,7 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 			return inputs, errRunTimedOut
 		}
-		if needInput && (len(inputs) > 0 || len(r.admitted) > 0) {
+		if (needInput && (len(inputs) > 0 || len(r.admitted) > 0)) || r.skipDelay {
 			return inputs, nil
 		}
 		if !until.IsZero() && !time.Now().Before(until) {
@@ -2134,6 +2141,7 @@ func (r *run) drainInbox() ([]*historypb.HistoryEvent, error) {
 // take turns an inbox message into the run's inputs. A "terminated"
 // message ends the wait with errTerminated.
 func (r *run) take(m InboxMessage) ([]*historypb.HistoryEvent, error) {
+	r.skipDelay = r.skipDelay || m.SkipDelay
 	switch m.Kind {
 	case "terminated":
 		return nil, errTerminated
