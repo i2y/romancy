@@ -19,6 +19,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
@@ -674,10 +675,23 @@ func (r *run) workflowTask() (err error) {
 		}
 		return err
 	}
-	if res.ack != nil {
-		// The worker's RPC returns once its response is handled.
-		defer func() { res.ack <- err }()
+	// The worker's RPC returns once its response is handled: with the
+	// error that stopped the run, or with refused when the server refused
+	// a command and the run went on.
+	ack := res.ack
+	var refused error
+	answer := func(err error) {
+		if ack != nil {
+			ack <- err
+			ack = nil
+		}
 	}
+	defer func() {
+		if err != nil {
+			answer(err)
+		}
+		answer(refused)
+	}()
 	r.forceTask = false
 	retryLater := func() {
 		r.wtAttempt++ // recorded by wtRetry before this attempt went out
@@ -712,13 +726,46 @@ func (r *run) workflowTask() (err error) {
 		tm := r.taskMessages(c.GetMessages())
 		cmdEvents, closing, err := r.commandEvents(c, tm, done.EventId, done.EventTime.AsTime(), id+1)
 		if err != nil {
-			r.log.Warn("workflow task completed with a command that is refused", "error", err)
-			cause := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED
+			// As on a Temporal server (RespondWorkflowTaskCompleted): the
+			// worker hears InvalidArgument. The first attempt fails with a
+			// server failure, and a command over a size limit terminates the
+			// workflow; a later attempt records nothing and times out.
+			cause, terminate := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false
 			var bad *badCommand
 			if errors.As(err, &bad) {
-				cause = bad.cause
+				cause, terminate = bad.cause, bad.terminate
 			}
-			return failTask(cause, &failurepb.Failure{Message: err.Error()}, c.GetIdentity())
+			msg := refusal(cause, err)
+			r.log.Warn("workflow task completed with a command that is refused", "attempt", r.wtAttempt, "error", msg, "terminate", terminate)
+			refused = serviceerror.NewInvalidArgument(msg)
+			if r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
+				answer(refused)
+				if err := r.holdTask(started.GetEventTime().AsTime()); err != nil {
+					if errors.Is(err, errRunTimedOut) {
+						_, err = r.endOn(err, round)
+					}
+					return err
+				}
+				r.log.Warn("workflow task timed out", "attempt", r.wtAttempt)
+				r.f.forgetSticky(r.runID)
+				retryLater()
+				return nil
+			}
+			if terminate {
+				failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
+					ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
+					Cause: cause, Failure: serverFailure(msg, false), Identity: c.GetIdentity(),
+				})
+				failed.EventId = id
+				term := newEvent(failed.GetEventTime().AsTime(), &historypb.WorkflowExecutionTerminatedEventAttributes{
+					Reason: msg, Identity: identityHistoryService,
+				})
+				term.EventId = id + 1
+				r.f.forgetSticky(r.runID)
+				_, err := r.record(append(round, failed, term), "", &closeSpec{Status: statusTerminated}, nil, nil)
+				return err
+			}
+			return failTask(cause, serverFailure(msg, false), c.GetIdentity())
 		}
 		sticky := ""
 		if !r.f.opts.NoSticky && closing == nil {
@@ -737,7 +784,7 @@ func (r *run) workflowTask() (err error) {
 			ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 				ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 				Cause:    enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
-				Failure:  &failurepb.Failure{Message: "UnhandledCommand"},
+				Failure:  serverFailure(refusal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, nil), false),
 				Identity: c.GetIdentity(),
 			})
 			ev.EventId = id
@@ -949,6 +996,48 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 		}
 	}
 }
+
+// holdTask keeps a task whose response the server dropped (a refused
+// command on a later attempt) until it times out, as a Temporal server
+// does: the next attempt goes out then.
+func (r *run) holdTask(startedAt time.Time) error {
+	timeout := time.NewTimer(time.Until(startedAt.Add(r.wtTimeout())))
+	defer timeout.Stop()
+	var deadlineC <-chan time.Time
+	if !r.deadline.IsZero() {
+		t := time.NewTimer(time.Until(r.deadline))
+		defer t.Stop()
+		deadlineC = t.C
+	}
+	tick := time.NewTicker(r.f.opts.PollInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-timeout.C:
+			return nil
+		case <-deadlineC:
+			return errRunTimedOut
+		case <-tick.C:
+			if err := r.checkRunning(); err != nil {
+				return err
+			}
+		case <-r.ctx.Done():
+			return fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
+		}
+	}
+}
+
+// serverFailure is a Temporal server's failure from the server itself
+// (failure.NewServerFailure): no source.
+func serverFailure(message string, nonRetryable bool) *failurepb.Failure {
+	return &failurepb.Failure{Message: message, FailureInfo: &failurepb.Failure_ServerFailureInfo{
+		ServerFailureInfo: &failurepb.ServerFailureInfo{NonRetryable: nonRetryable},
+	}}
+}
+
+// identityHistoryService is the identity a Temporal server gives what its
+// history service does on its own, such as terminating a workflow.
+const identityHistoryService = "history-service"
 
 // commandEvents turns the worker's commands into events with IDs from
 // nextID on. closing is set when a command closes the run.
@@ -1308,6 +1397,13 @@ func (r *run) finish() (Output, error) {
 	case *historypb.HistoryEvent_WorkflowExecutionTimedOutEventAttributes:
 		r.log.Info("run timed out", "next_run", shortID(a.WorkflowExecutionTimedOutEventAttributes.GetNewExecutionRunId()))
 		return Output{}, errors.New("temporal workflow timed out")
+	case *historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes:
+		// The server terminated the workflow: a command over a size limit.
+		if err := r.s.CancelInstance(r.ctx.Context(), r.runID, "temporal: terminated"); err != nil && !errors.Is(err, storage.ErrWorkflowNotCancellable) {
+			return Output{}, fmt.Errorf("mark cancelled: %v: %w", err, romancy.ErrRunAborted)
+		}
+		r.log.Info("run terminated by the server: instance marked cancelled", "reason", a.WorkflowExecutionTerminatedEventAttributes.GetReason())
+		return Output{Status: statusTerminated}, nil
 	}
 	return Output{}, fmt.Errorf("close event %s is not supported", e.EventType)
 }

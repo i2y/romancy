@@ -3,6 +3,7 @@ package temporalcompat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -137,6 +138,10 @@ func respond[T acked](ctx context.Context, ch chan<- T, gone <-chan struct{}, re
 	}
 	select {
 	case err := <-res.ackChan():
+		var refused *serviceerror.InvalidArgument
+		if errors.As(err, &refused) {
+			return refused // the server refused the response: a workflow task's command
+		}
 		if err != nil {
 			return serviceerror.NewNotFound(what + " not recorded: " + err.Error())
 		}

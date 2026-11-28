@@ -716,14 +716,27 @@ func pendingChildren(events []*historypb.HistoryEvent) []*workflowpb.PendingChil
 	return out
 }
 
-// badCommand is a command the server refuses: the task fails with cause.
+// badCommand is a command the server refuses: the task fails with cause,
+// and with terminate the workflow is terminated too, as for a payload over
+// a size limit (the server's workflowTaskCompletedHandler.failWorkflowTask
+// and terminateWorkflow).
 type badCommand struct {
-	cause enumspb.WorkflowTaskFailedCause
-	msg   string
+	cause     enumspb.WorkflowTaskFailedCause
+	msg       string
+	terminate bool
 }
 
 func (e *badCommand) Error() string { return e.msg }
 
 func badCommandf(cause enumspb.WorkflowTaskFailedCause, format string, a ...any) error {
 	return &badCommand{cause: cause, msg: fmt.Sprintf(format, a...)}
+}
+
+// refusal is the server's message for a refused workflow task
+// (workflowTaskFailedCause.Message): the cause, then the error.
+func refusal(cause enumspb.WorkflowTaskFailedCause, err error) string {
+	if err == nil {
+		return cause.String()
+	}
+	return fmt.Sprintf("%v: %v", cause, err.Error())
 }
