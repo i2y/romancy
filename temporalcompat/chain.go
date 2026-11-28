@@ -1,6 +1,7 @@
 package temporalcompat
 
 import (
+	"errors"
 	"math"
 	"time"
 
@@ -59,7 +60,10 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 		}
 	}
 	if cs := r.attrs.GetCronSchedule(); cs != "" {
-		wait, err := cronBackoff(cs, r.in.StartTime, now)
+		// As on a Temporal server (GetCronBackoffDuration), from the run's
+		// execution time: its start and the wait before its first task.
+		executionTime := r.in.StartTime.Add(r.attrs.GetFirstWorkflowTaskBackoff().AsDuration())
+		wait, err := cronBackoff(cs, executionTime, now)
 		if err != nil {
 			r.log.Warn("cron schedule: no next run", "schedule", cs, "error", err)
 			return nil, state
@@ -156,18 +160,26 @@ func (r *run) nextInput(attrs *historypb.WorkflowExecutionStartedEventAttributes
 	return &StartInput{Namespace: r.ns, WorkflowID: r.wfID, RunID: id, Attrs: pj(attrs), StartTime: now.UTC(), RequestID: uuid.NewString()}
 }
 
-// cronBackoff is the wait until a cron schedule's next time after now,
-// counted from the run's start and rounded up to the second, as on a
-// Temporal server.
-func cronBackoff(schedule string, start, now time.Time) (time.Duration, error) {
+// cronBackoff is the wait until a cron schedule's first time from
+// scheduled on that is not before now, rounded up to the second, as on a
+// Temporal server (GetBackoffForNextSchedule): scheduled itself while now
+// is before it.
+func cronBackoff(schedule string, scheduled, now time.Time) (time.Duration, error) {
 	sched, err := cron.ParseStandard(schedule)
 	if err != nil {
 		return 0, err
 	}
-	next := sched.Next(start.UTC())
-	for next.Before(now.UTC()) {
-		next = sched.Next(next)
+	scheduled, now = scheduled.UTC(), now.UTC()
+	next := scheduled
+	if !now.Before(scheduled) {
+		next = sched.Next(scheduled)
+		for !next.IsZero() && next.Before(now) {
+			next = sched.Next(next)
+		}
 	}
-	d := next.Sub(now.UTC())
+	if next.IsZero() {
+		return 0, errors.New("no time satisfies the schedule")
+	}
+	d := next.Sub(now)
 	return time.Duration(math.Ceil(d.Seconds())) * time.Second, nil
 }
