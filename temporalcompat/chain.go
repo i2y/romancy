@@ -99,7 +99,9 @@ func (r *run) continueAsNew(a *commandpb.ContinueAsNewWorkflowExecutionCommandAt
 		attrs.WorkflowTaskTimeout = d
 	}
 	if p := a.GetRetryPolicy(); p != nil {
-		attrs.RetryPolicy = withRetryDefaults(p)
+		// The command validator normalized the policy in place, as the
+		// server's ValidateContinueAsNewWorkflowExecutionAttributes does.
+		attrs.RetryPolicy = p
 	}
 	if cs := a.GetCronSchedule(); cs != "" {
 		attrs.CronSchedule = cs

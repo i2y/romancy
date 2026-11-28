@@ -56,7 +56,7 @@ func TestRefusedCommand(t *testing.T) {
 			Execution: &commonpb.WorkflowExecution{WorkflowId: "another-workflow"},
 		}},
 	}
-	const want = "BadSignalWorkflowExecutionAttributes: SignalName is not set on SignalExternalWorkflowExecutionCommand."
+	const want = "BadSignalWorkflowExecutionAttributes: SignalName is not set on SignalExternalWorkflowExecutionCommand. WorkflowId=another-workflow Namespace= RunId="
 	failedEvents := func() int {
 		n := 0
 		for _, ev := range collectHistory(t, e.client, run.GetID(), run.GetRunID()) {

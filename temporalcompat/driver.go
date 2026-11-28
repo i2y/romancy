@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -848,6 +847,9 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	}
 	r.log.Warn("workflow task completed with a command that is refused", "attempt", r.wtAttempt, "error", msg, "terminate", terminate)
 	refused = serviceerror.NewInvalidArgument(msg)
+	if bad != nil && bad.answer != nil {
+		refused = bad.answer
+	}
 	if drop || (r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND) {
 		answer(refused)
 		if err := r.holdTask(started.GetEventTime().AsTime()); err != nil {
@@ -1122,23 +1124,19 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		return nil, nil, err
 	}
 	lim, o := r.workflowLimits(), &r.f.opts
+	cv := newCommandValidation(r)
 	for _, cmd := range c.GetCommands() {
 		meta = cmd.GetUserMetadata()
 		switch cmd.GetCommandType() {
 		case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
 			a := cmd.GetScheduleActivityTaskCommandAttributes()
-			tq := a.GetTaskQueue()
-			if tq.GetName() == "" {
-				tq = &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-			}
-			startToClose := a.GetStartToCloseTimeout()
-			if startToClose.AsDuration() <= 0 {
-				startToClose = a.GetScheduleToCloseTimeout()
-			}
-			if startToClose.AsDuration() <= 0 {
-				return nil, nil, fmt.Errorf("activity %s has neither StartToClose nor ScheduleToClose timeout", a.GetActivityType().GetName())
-			}
 			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
+			// As the server's handleCommandScheduleActivity: validation
+			// first, then the size and pending checks, then the mutable
+			// state's add with its duplicate check.
+			if err := validateCommandAttr(bad, validateActivityScheduleAttributes(a, r.attrs.GetWorkflowRunTimeout())); err != nil {
+				return nil, nil, err
+			}
 			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "ScheduleActivityTaskCommandAttributes.Input exceeds size limit.", bad); err != nil {
 				return nil, nil, err
 			}
@@ -1146,36 +1144,61 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_ACTIVITIES_LIMIT_EXCEEDED); err != nil {
 				return nil, nil, err
 			}
-			add(&historypb.ActivityTaskScheduledEventAttributes{
-				ActivityId: a.GetActivityId(), ActivityType: a.GetActivityType(), TaskQueue: tq,
+			if err := cv.checkDuplicateActivity(a.GetActivityId()); err != nil {
+				return nil, nil, err
+			}
+			e := add(&historypb.ActivityTaskScheduledEventAttributes{
+				ActivityId: a.GetActivityId(), ActivityType: a.GetActivityType(), TaskQueue: a.GetTaskQueue(),
 				Header: a.GetHeader(), Input: a.GetInput(),
 				ScheduleToCloseTimeout: a.GetScheduleToCloseTimeout(), ScheduleToStartTimeout: a.GetScheduleToStartTimeout(),
-				StartToCloseTimeout: startToClose, HeartbeatTimeout: a.GetHeartbeatTimeout(),
-				WorkflowTaskCompletedEventId: completedID, RetryPolicy: withRetryDefaults(a.GetRetryPolicy()),
+				StartToCloseTimeout: a.GetStartToCloseTimeout(), HeartbeatTimeout: a.GetHeartbeatTimeout(),
+				WorkflowTaskCompletedEventId: completedID, RetryPolicy: a.GetRetryPolicy(),
 				Priority: a.GetPriority(),
 			})
+			cv.noteActivity(a.GetActivityId(), e.EventId)
 		case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
-			sched := cmd.GetRequestCancelActivityTaskCommandAttributes().GetScheduledEventId()
+			a := cmd.GetRequestCancelActivityTaskCommandAttributes()
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, validateActivityCancelAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			sched := a.GetScheduledEventId()
+			if err := cv.checkActivityCancel(sched); err != nil {
+				return nil, nil, err
+			}
 			e := add(&historypb.ActivityTaskCancelRequestedEventAttributes{ScheduledEventId: sched, WorkflowTaskCompletedEventId: completedID})
-			if a := r.acts[sched]; a != nil && !a.delivered {
-				cancels = append(cancels, cancelCheck{a: a, reqID: e.EventId})
+			cv.noteActivityCancel(sched)
+			if act := r.acts[sched]; act != nil && !act.delivered {
+				cancels = append(cancels, cancelCheck{a: act, reqID: e.EventId})
 			}
 		case enumspb.COMMAND_TYPE_START_TIMER:
 			a := cmd.GetStartTimerCommandAttributes()
-			add(&historypb.TimerStartedEventAttributes{
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_TIMER_ATTRIBUTES, validateTimerScheduleAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			if err := cv.checkDuplicateTimer(a.GetTimerId()); err != nil {
+				return nil, nil, err
+			}
+			e := add(&historypb.TimerStartedEventAttributes{
 				TimerId: a.GetTimerId(), StartToFireTimeout: a.GetStartToFireTimeout(), WorkflowTaskCompletedEventId: completedID,
 			})
+			cv.noteTimerStarted(a.GetTimerId(), e.EventId)
 		case enumspb.COMMAND_TYPE_CANCEL_TIMER:
 			a := cmd.GetCancelTimerCommandAttributes()
-			var startedID int64
-			if t := r.timers[a.GetTimerId()]; t != nil {
-				startedID = t.startedID
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CANCEL_TIMER_ATTRIBUTES, validateTimerCancelAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			startedID, err := cv.cancelTimerTarget(a.GetTimerId())
+			if err != nil {
+				return nil, nil, err
 			}
 			add(&historypb.TimerCanceledEventAttributes{
 				TimerId: a.GetTimerId(), StartedEventId: startedID, WorkflowTaskCompletedEventId: completedID, Identity: c.GetIdentity(),
 			})
 		case enumspb.COMMAND_TYPE_RECORD_MARKER:
 			a := cmd.GetRecordMarkerCommandAttributes()
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES, validateRecordMarkerAttributes(a)); err != nil {
+				return nil, nil, err
+			}
 			if err := lim.payload(payloadsMapsSize(a.GetDetails()), cmd.GetCommandType(), "RecordMarkerCommandAttributes.Details exceeds size limit.",
 				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES); err != nil {
 				return nil, nil, err
@@ -1185,7 +1208,16 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				Header: a.GetHeader(), Failure: a.GetFailure(),
 			})
 		case enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES:
-			if err := lim.upsert(cmd.GetUpsertWorkflowSearchAttributesCommandAttributes()); err != nil {
+			a := cmd.GetUpsertWorkflowSearchAttributesCommandAttributes()
+			if a != nil {
+				if err := r.unaliasCommandSearchAttributes(&a.SearchAttributes); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SEARCH_ATTRIBUTES, r.validateUpsertWorkflowSearchAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.upsert(a); err != nil {
 				return nil, nil, err
 			}
 			add(&historypb.UpsertWorkflowSearchAttributesEventAttributes{
@@ -1193,7 +1225,11 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				SearchAttributes:             cmd.GetUpsertWorkflowSearchAttributesCommandAttributes().GetSearchAttributes(),
 			})
 		case enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
-			if err := lim.modify(cmd.GetModifyWorkflowPropertiesCommandAttributes()); err != nil {
+			a := cmd.GetModifyWorkflowPropertiesCommandAttributes()
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_MODIFY_WORKFLOW_PROPERTIES_ATTRIBUTES, validateModifyWorkflowProperties(a)); err != nil {
+				return nil, nil, err
+			}
+			if err := lim.modify(a); err != nil {
 				return nil, nil, err
 			}
 			add(&historypb.WorkflowPropertiesModifiedEventAttributes{
@@ -1202,11 +1238,28 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 		case enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION:
 			a := cmd.GetStartChildWorkflowExecutionCommandAttributes()
-			attrs, err := r.childInitiated(a, completedID)
-			if err != nil {
+			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES
+			// As the server's handleCommandStartChildWorkflow: the
+			// namespace lookup first, then the search attributes'
+			// unaliasing, validation, the size and pending checks, then the
+			// close/reuse policy defaults and the mutable state's add.
+			if err := r.commandNamespace(a.GetNamespace()); err != nil { //nolint:staticcheck // the SDK still sends the namespace
 				return nil, nil, err
 			}
-			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES
+			if a != nil {
+				if a.GetNamespace() == "" { //nolint:staticcheck // the SDK still sends the namespace
+					a.Namespace = r.ns //nolint:staticcheck // the SDK still sends the namespace
+				}
+				if err := r.unaliasCommandSearchAttributes(&a.SearchAttributes); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := validateCommandAttr(bad, r.validateStartChildExecutionAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			if a.GetInheritBuildId() && a.GetTaskQueue().GetName() != "" && a.GetTaskQueue().GetName() != r.queue { //nolint:staticcheck // the server still checks it
+				return nil, nil, badCommandf(bad, "StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.")
+			}
 			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit.", bad); err != nil {
 				return nil, nil, err
 			}
@@ -1220,15 +1273,33 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_CHILD_WORKFLOWS_LIMIT_EXCEEDED); err != nil {
 				return nil, nil, err
 			}
-			add(attrs)
+			// The server's enums.SetDefaultParentClosePolicy and
+			// enums.SetDefaultWorkflowIdReusePolicy.
+			policy := a.GetParentClosePolicy()
+			if policy == enumspb.PARENT_CLOSE_POLICY_UNSPECIFIED {
+				policy = enumspb.PARENT_CLOSE_POLICY_TERMINATE
+			}
+			reuse := a.GetWorkflowIdReusePolicy()
+			if reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED {
+				reuse = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+			}
+			add(&historypb.StartChildWorkflowExecutionInitiatedEventAttributes{
+				Namespace: r.ns, NamespaceId: namespaceID(r.ns), WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
+				TaskQueue: a.GetTaskQueue(), Input: a.GetInput(), WorkflowExecutionTimeout: a.GetWorkflowExecutionTimeout(),
+				WorkflowRunTimeout: a.GetWorkflowRunTimeout(), WorkflowTaskTimeout: a.GetWorkflowTaskTimeout(),
+				ParentClosePolicy: policy, Control: a.GetControl(), WorkflowTaskCompletedEventId: completedID, //nolint:staticcheck // Control correlates the SDK's command
+				WorkflowIdReusePolicy: reuse, RetryPolicy: a.GetRetryPolicy(), CronSchedule: a.GetCronSchedule(),
+				Header: a.GetHeader(), Memo: a.GetMemo(), SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(),
+			})
+			cv.noteChild(a.GetWorkflowId())
 		case enumspb.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION:
 			a := cmd.GetSignalExternalWorkflowExecutionCommandAttributes()
 			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES
-			if err := r.checkTarget(a.GetNamespace(), a.GetExecution().GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+			if err := r.commandNamespace(a.GetNamespace()); err != nil { //nolint:staticcheck // the SDK still sends the namespace
 				return nil, nil, err
 			}
-			if a.GetSignalName() == "" {
-				return nil, nil, badCommandf(bad, "SignalName is not set on SignalExternalWorkflowExecutionCommand.")
+			if err := validateCommandAttr(bad, validateSignalExternalWorkflowExecutionAttributes(a)); err != nil {
+				return nil, nil, err
 			}
 			if err := lim.pending(&lim.signals, o.NumPendingSignalsLimit, pendingSignalsDescription,
 				enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_SIGNALS_LIMIT_EXCEEDED); err != nil {
@@ -1245,7 +1316,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		case enumspb.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION:
 			a := cmd.GetRequestCancelExternalWorkflowExecutionCommandAttributes()
 			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES
-			if err := r.checkTarget(a.GetNamespace(), a.GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+			if err := r.commandNamespace(a.GetNamespace()); err != nil { //nolint:staticcheck // the SDK still sends the namespace
+				return nil, nil, err
+			}
+			if err := validateCommandAttr(bad, validateCancelExternalWorkflowExecutionAttributes(cv.childInitiated, a)); err != nil {
 				return nil, nil, err
 			}
 			if err := lim.pending(&lim.cancels, o.NumPendingCancelRequestsLimit, pendingCancelsDescription,
@@ -1258,6 +1332,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 				Control:           a.GetControl(), ChildWorkflowOnly: a.GetChildWorkflowOnly(), Reason: a.GetReason(), //nolint:staticcheck // Control correlates the SDK's command
 			})
 		case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_COMPLETE_WORKFLOW_EXECUTION_ATTRIBUTES,
+				validateCompleteWorkflowExecutionAttributes(cmd.GetCompleteWorkflowExecutionCommandAttributes())); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			result := cmd.GetCompleteWorkflowExecutionCommandAttributes().GetResult()
 			// The server's cause, though no activity is scheduled.
 			if err := lim.payload(protoSize(result), cmd.GetCommandType(), "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
@@ -1270,6 +1348,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 			closing = &closeSpec{Status: statusCompleted, Next: next}
 		case enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION:
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_FAIL_WORKFLOW_EXECUTION_ATTRIBUTES,
+				validateFailWorkflowExecutionAttributes(cmd.GetFailWorkflowExecutionCommandAttributes())); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			failure := cmd.GetFailWorkflowExecutionCommandAttributes().GetFailure()
 			if err := lim.payload(protoSize(failure), cmd.GetCommandType(), "FailWorkflowExecutionCommandAttributes.Failure exceeds size limit.",
 				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_FAIL_WORKFLOW_EXECUTION_ATTRIBUTES); err != nil {
@@ -1281,6 +1363,10 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 			closing = &closeSpec{Status: statusFailed, Next: next}
 		case enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION:
+			if err := validateCommandAttr(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CANCEL_WORKFLOW_EXECUTION_ATTRIBUTES,
+				validateCancelWorkflowExecutionAttributes(cmd.GetCancelWorkflowExecutionCommandAttributes())); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
 			add(&historypb.WorkflowExecutionCanceledEventAttributes{
 				WorkflowTaskCompletedEventId: completedID, Details: cmd.GetCancelWorkflowExecutionCommandAttributes().GetDetails(),
 			})
@@ -1288,6 +1374,17 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		case enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
 			a := cmd.GetContinueAsNewWorkflowExecutionCommandAttributes()
 			const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES
+			if a != nil {
+				if err := r.unaliasCommandSearchAttributes(&a.SearchAttributes); err != nil {
+					return nil, nil, r.closeRefused(err)
+				}
+			}
+			if err := validateCommandAttr(bad, r.validateContinueAsNewWorkflowExecutionAttributes(a)); err != nil {
+				return nil, nil, r.closeRefused(err)
+			}
+			if a.GetInheritBuildId() && a.GetTaskQueue().GetName() != "" && a.GetTaskQueue().GetName() != r.queue { //nolint:staticcheck // the server still checks it
+				return nil, nil, r.closeRefused(badCommandf(bad, "ContinueAsNew with UseCompatibleVersion cannot run on different task queue."))
+			}
 			if err := lim.payload(protoSize(a.GetInput()), cmd.GetCommandType(), "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit.", bad); err != nil {
 				return nil, nil, r.closeRefused(err)
 			}
@@ -1307,7 +1404,11 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 			})
 			closing = &closeSpec{Status: statusContinuedAsNew, Next: next}
 		case enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE:
-			if err := tm.command(cmd.GetProtocolMessageCommandAttributes().GetMessageId(), add); err != nil {
+			a := cmd.GetProtocolMessageCommandAttributes()
+			if err := validateCommandAttr(badUpdateMessage, validateProtocolMessageAttributes(a)); err != nil {
+				return nil, nil, err
+			}
+			if err := tm.command(a.GetMessageId(), add); err != nil {
 				return nil, nil, err
 			}
 		default:
@@ -1334,75 +1435,6 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		}
 	}
 	return out, closing, nil
-}
-
-// checkTarget refuses a command to another execution without a workflow
-// ID, or in another namespace.
-func (r *run) checkTarget(ns, wfID string, cause enumspb.WorkflowTaskFailedCause) error {
-	if wfID == "" {
-		return badCommandf(cause, "WorkflowId is not set on the command.")
-	}
-	if ns != "" && ns != r.ns {
-		return badCommandf(cause, "namespace %q is not served here (only %q)", ns, r.ns)
-	}
-	return nil
-}
-
-// childInitiated validates a StartChildWorkflowExecution command and fills
-// in the server's defaults: the parent's task queue, the run timeout from
-// the execution timeout, the default task timeout, the TERMINATE parent
-// close policy and the ALLOW_DUPLICATE reuse policy.
-func (r *run) childInitiated(a *commandpb.StartChildWorkflowExecutionCommandAttributes, completedID int64) (*historypb.StartChildWorkflowExecutionInitiatedEventAttributes, error) {
-	const bad = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES
-	if err := r.checkTarget(a.GetNamespace(), a.GetWorkflowId(), bad); err != nil { //nolint:staticcheck // the SDK still sends the namespace
-		return nil, err
-	}
-	if a.GetWorkflowType().GetName() == "" {
-		return nil, badCommandf(bad, "Required field WorkflowType is not set on StartChildWorkflowExecutionCommand.")
-	}
-	execT, runT, taskT := a.GetWorkflowExecutionTimeout().AsDuration(), a.GetWorkflowRunTimeout().AsDuration(), a.GetWorkflowTaskTimeout().AsDuration()
-	if execT < 0 || runT < 0 || taskT < 0 {
-		return nil, badCommandf(bad, "A valid timeout may not be negative.")
-	}
-	if cs := a.GetCronSchedule(); cs != "" {
-		if _, err := cronBackoff(cs, time.Now(), time.Now()); err != nil {
-			return nil, badCommandf(bad, "Invalid CronSchedule: %v", err)
-		}
-	}
-	tq := a.GetTaskQueue()
-	if tq.GetName() == "" {
-		tq = &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	}
-	if execT > 0 && (runT == 0 || runT > execT) {
-		runT = execT
-	}
-	if taskT == 0 {
-		taskT = defaultWorkflowTaskTimeout
-	}
-	taskT = min(taskT, maxWorkflowTaskTimeout)
-	if runT > 0 {
-		taskT = min(taskT, runT)
-	}
-	policy := a.GetParentClosePolicy()
-	if policy == enumspb.PARENT_CLOSE_POLICY_UNSPECIFIED {
-		policy = enumspb.PARENT_CLOSE_POLICY_TERMINATE
-	}
-	reuse := a.GetWorkflowIdReusePolicy()
-	if reuse == enumspb.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED {
-		reuse = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
-	}
-	var retryPolicy *commonpb.RetryPolicy
-	if p := a.GetRetryPolicy(); p != nil {
-		retryPolicy = withRetryDefaults(p)
-	}
-	return &historypb.StartChildWorkflowExecutionInitiatedEventAttributes{
-		Namespace: r.ns, NamespaceId: namespaceID(r.ns), WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
-		TaskQueue: tq, Input: a.GetInput(), WorkflowExecutionTimeout: durationpb.New(execT),
-		WorkflowRunTimeout: durationpb.New(runT), WorkflowTaskTimeout: durationpb.New(taskT),
-		ParentClosePolicy: policy, Control: a.GetControl(), WorkflowTaskCompletedEventId: completedID, //nolint:staticcheck // Control correlates the SDK's command
-		WorkflowIdReusePolicy: reuse, RetryPolicy: retryPolicy, CronSchedule: a.GetCronSchedule(),
-		Header: a.GetHeader(), Memo: a.GetMemo(), SearchAttributes: a.GetSearchAttributes(), Priority: a.GetPriority(),
-	}, nil
 }
 
 // record writes round k+1 and applies it. A round that closes the run

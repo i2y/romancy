@@ -557,11 +557,19 @@ func (t *taskMessages) rest(closing bool, add func(proto.Message) *historypb.His
 }
 
 func (t *taskMessages) message(m *protocolpb.Message, add func(proto.Message) *historypb.HistoryEvent) error {
-	// As the server's handleMessage, before it looks at the update.
+	// As the server's handleMessage: protocol.Identify first. Its errors
+	// come back as InvalidArgument without failing the task: the server
+	// returns them from handleCommands as they are.
+	protoType, name, err := identifyProtocolMessage(m)
+	if err != nil {
+		return &badCommand{drop: true, msg: err.Error()}
+	}
 	o := &t.r.f.opts
-	if name := m.GetBody().MessageName(); name != "" &&
-		t.r.f.checkBlobSize(proto.Size(m.GetBody()), o.BlobSizeLimitWarn, o.BlobSizeLimitError, string(name), t.r.wfID, t.r.runID) != nil {
+	if t.r.f.checkBlobSize(proto.Size(m.GetBody()), o.BlobSizeLimitWarn, o.BlobSizeLimitError, name, t.r.wfID, t.r.runID) != nil {
 		return &badCommand{cause: badUpdateMessage, msg: fmt.Sprintf("Message type %v exceeds size limit.", name), terminate: true}
+	}
+	if protoType != "temporal.api.update.v1" { // the server's update.ProtocolV1
+		return badCommandf(badUpdateMessage, "unsupported protocol type %s", protoType)
 	}
 	body, err := m.GetBody().UnmarshalNew()
 	if err != nil {

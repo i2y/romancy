@@ -762,6 +762,10 @@ type badCommand struct {
 	// drop: the server refuses the task with msg alone and records
 	// nothing; the task times out (an invalid command sequence).
 	drop bool
+	// answer is what a dropped refusal answers with; nil is
+	// InvalidArgument msg. A namespace lookup failure answers NotFound,
+	// as the server returns namespaceRegistry.GetNamespace's error.
+	answer error
 }
 
 func (e *badCommand) Error() string { return e.msg }
