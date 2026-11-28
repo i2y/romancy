@@ -80,6 +80,13 @@ type Options struct {
 	// (10s). A suspended run comes back half this long before its next
 	// deadline. Keep it above romancy's message check interval (5s).
 	WaitInProcess time.Duration
+	// HistorySizeSuggestContinueAsNew and HistoryCountSuggestContinueAsNew
+	// are the history size in bytes (4 MiB) and length in events (4096)
+	// from which workflow tasks suggest continue-as-new: a Temporal server's
+	// limit.historySize.suggestContinueAsNew and
+	// limit.historyCount.suggestContinueAsNew.
+	HistorySizeSuggestContinueAsNew  int64
+	HistoryCountSuggestContinueAsNew int64
 }
 
 // Frontend is the in-process WorkflowService.
@@ -186,6 +193,12 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.WaitInProcess == 0 {
 		opts.WaitInProcess = 10 * time.Second
+	}
+	if opts.HistorySizeSuggestContinueAsNew == 0 {
+		opts.HistorySizeSuggestContinueAsNew = 4 * 1024 * 1024
+	}
+	if opts.HistoryCountSuggestContinueAsNew == 0 {
+		opts.HistoryCountSuggestContinueAsNew = 4 * 1024
 	}
 	f := &Frontend{
 		app: app, opts: opts, log: opts.Logger,

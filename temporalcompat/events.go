@@ -12,6 +12,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -369,6 +370,28 @@ func describeAll(events []*historypb.HistoryEvent) string {
 		parts[i] = describe(e)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// eventBytes is what an event adds to the size of a history as a Temporal
+// server counts it: the server adds up the encoded batches of events
+// (temporal.api.history.v1.History messages), in which each event is a
+// length-delimited field.
+func eventBytes(e *historypb.HistoryEvent) int64 {
+	return int64(protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(e)))
+}
+
+// continueAsNewReasons are why a workflow task whose started event has ID
+// startedID, after size bytes of history, suggests continue-as-new: as on a
+// Temporal server, a size or a length at the frontend's limit.
+func (f *Frontend) continueAsNewReasons(size, startedID int64) []enumspb.SuggestContinueAsNewReason {
+	var reasons []enumspb.SuggestContinueAsNewReason
+	if size >= f.opts.HistorySizeSuggestContinueAsNew {
+		reasons = append(reasons, enumspb.SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE)
+	}
+	if startedID >= f.opts.HistoryCountSuggestContinueAsNew {
+		reasons = append(reasons, enumspb.SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_HISTORY_EVENTS)
+	}
+	return reasons
 }
 
 func pj(m proto.Message) json.RawMessage {

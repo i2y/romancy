@@ -283,6 +283,7 @@ type run struct {
 	expires  bool
 
 	history     []*historypb.HistoryEvent // recorded events
+	histBytes   int64                     // their size, as a Temporal server counts it
 	nextID      int64
 	lastStarted int64 // started event ID of the last completed workflow task
 	k           int   // rounds recorded
@@ -383,6 +384,7 @@ func (r *run) execute() (Output, error) {
 		return Output{}, err
 	}
 	r.history = []*historypb.HistoryEvent{startedEvent(r.in, r.attrs)}
+	r.histBytes = eventBytes(r.history[0])
 	for k := 1; ; k++ {
 		rec, ok, err := r.peekRound(k)
 		if err != nil {
@@ -547,6 +549,7 @@ func nextRunID(next *StartInput) string {
 func (r *run) apply(events []*historypb.HistoryEvent) {
 	for _, e := range events {
 		r.history = append(r.history, e)
+		r.histBytes += eventBytes(e)
 		r.nextID = e.GetEventId() + 1
 		switch a := e.Attributes.(type) {
 		case *historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes:
@@ -630,8 +633,17 @@ func (r *run) workflowTask() (err error) {
 	})
 	sched.EventId = id
 	id++
+	// As on a Temporal server, the started event carries the size of the
+	// history before it, and suggests continue-as-new from a size or a
+	// length on.
+	size := r.histBytes + eventBytes(sched)
+	for _, e := range round {
+		size += eventBytes(e)
+	}
+	reasons := r.f.continueAsNewReasons(size, id)
 	started := newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{
 		ScheduledEventId: sched.EventId, RequestId: uuid.NewString(),
+		SuggestContinueAsNew: len(reasons) > 0, SuggestContinueAsNewReasons: reasons, HistorySizeBytes: size,
 	})
 	started.EventId = id
 	id++

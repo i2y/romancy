@@ -48,6 +48,13 @@ func newEnv(t *testing.T, register func(worker.Registry)) *env {
 
 func newEnvWithWorkerOptions(t *testing.T, opts worker.Options, register func(worker.Registry)) *env {
 	t.Helper()
+	return newEnvWith(t, nil, opts, register)
+}
+
+// newEnvWith is newEnvWithWorkerOptions with the frontend's options changed
+// by adjust.
+func newEnvWith(t *testing.T, adjust func(*temporalcompat.Options), opts worker.Options, register func(worker.Registry)) *env {
+	t.Helper()
 	dir := t.TempDir()
 	app := romancy.NewApp(
 		romancy.WithDatabase(filepath.Join(dir, "t.db")),
@@ -55,10 +62,14 @@ func newEnvWithWorkerOptions(t *testing.T, opts worker.Options, register func(wo
 		romancy.WithMessageCheckInterval(200*time.Millisecond),
 		romancy.WithWorkflowResumptionInterval(200*time.Millisecond),
 	)
-	fe := temporalcompat.New(app, temporalcompat.Options{
+	feOpts := temporalcompat.Options{
 		TaskQueues: []string{testTaskQueue, idleTaskQueue},
 		Logger:     testLogger(),
-	})
+	}
+	if adjust != nil {
+		adjust(&feOpts)
+	}
+	fe := temporalcompat.New(app, feOpts)
 	fe.Start()
 	ctx := context.Background()
 	if err := app.Start(ctx); err != nil {
