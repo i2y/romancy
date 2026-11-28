@@ -20,14 +20,18 @@ import (
 	"time"
 
 	googleuuid "github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -70,6 +74,9 @@ func srvMustPayloads(values ...any) *commonpb.Payloads {
 
 func (srvPayloadsShim) EncodeString(v string) *commonpb.Payloads { return srvMustPayloads(v) }
 func (srvPayloadsShim) EncodeBytes(v []byte) *commonpb.Payloads  { return srvMustPayloads(v) }
+func (srvPayloadsShim) Encode(values ...any) (*commonpb.Payloads, error) {
+	return converter.GetDefaultDataConverter().ToPayloads(values...)
+}
 
 var payload = srvPayloadShim{}
 
@@ -88,6 +95,7 @@ var convert = srvConvertShim{}
 type srvConvertShim struct{}
 
 func (srvConvertShim) Int32ToString(v int32) string { return strconv.FormatInt(int64(v), 10) }
+func (srvConvertShim) IntToString(v int) string     { return strconv.Itoa(v) }
 
 type srvLogField struct{}
 
@@ -103,19 +111,25 @@ var tag = srvTagShim{}
 
 type srvTagShim struct{}
 
-func (srvTagShim) Error(error) srvLogField              { return srvLogField{} }
-func (srvTagShim) WorkflowRunID(string) srvLogField     { return srvLogField{} }
-func (srvTagShim) WorkflowNamespace(string) srvLogField { return srvLogField{} }
-func (srvTagShim) Counter(any) srvLogField              { return srvLogField{} }
+func (srvTagShim) Error(error) srvLogField               { return srvLogField{} }
+func (srvTagShim) WorkflowRunID(string) srvLogField      { return srvLogField{} }
+func (srvTagShim) WorkflowNamespace(string) srvLogField  { return srvLogField{} }
+func (srvTagShim) WorkflowID(string) srvLogField         { return srvLogField{} }
+func (srvTagShim) WorkflowActivityID(string) srvLogField { return srvLogField{} }
+func (srvTagShim) Counter(any) srvLogField               { return srvLogField{} }
+func (srvTagShim) NewInt(string, any) srvLogField        { return srvLogField{} }
+func (srvTagShim) Number(any) srvLogField                { return srvLogField{} }
 
 var consts = srvConstsShim{
-	ErrWorkflowClosing: errors.New("workflow operation can not be applied because workflow is closing"),
-	ErrDuplicate:       errors.New("duplicate task"),
+	ErrWorkflowClosing:      errors.New("workflow operation can not be applied because workflow is closing"),
+	ErrDuplicate:            errors.New("duplicate task"),
+	ErrActivityTaskNotFound: serviceerror.NewNotFound("invalid activityID or activity already timed out or invoking workflow is completed"),
 }
 
 type srvConstsShim struct {
-	ErrWorkflowClosing error
-	ErrDuplicate       error
+	ErrWorkflowClosing      error
+	ErrDuplicate            error
+	ErrActivityTaskNotFound error
 }
 
 var rpc = srvRPCShim{}
@@ -129,14 +143,29 @@ func (srvRPCShim) NewContextWithTimeoutAndVersionHeaders(d time.Duration) (conte
 	return context.WithTimeout(context.Background(), d)
 }
 
-var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond}
+var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks}
 
 type srvTestcoreShim struct {
 	WaitForESToSettle time.Duration
+	ErrNoTasks        error
 }
 
 func (srvTestcoreShim) NewContext() context.Context {
 	return srvContextWithTimeout(srvRPCTimeout)
+}
+
+func (srvTestcoreShim) RandomizeStr(id string) string {
+	return fmt.Sprintf("%v-%v", id, srvUUID())
+}
+
+func (srvTestcoreShim) DecodeString(t require.TestingT, pls *commonpb.Payloads) string {
+	if th, ok := t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	var str string
+	err := converter.GetDefaultDataConverter().FromPayloads(pls, &str)
+	require.NoError(t, err)
+	return str
 }
 
 // srvContextWithTimeout returns a bounded context in the shape of the server
@@ -163,11 +192,91 @@ func (srvTestcoreShim) WithForceNewWorkflowTask(o *srvPollWorkflowTaskOptions) {
 	o.ForceNewWorkflowTask = true
 }
 
+// Additional package shims used by the ported tests. Only the parts the tests
+// use are represented.
+
+var failure = srvFailureShim{}
+
+type srvFailureShim struct{}
+
+func (srvFailureShim) NewServerFailure(message string, nonRetryable bool) *failurepb.Failure {
+	return &failurepb.Failure{
+		Message: message,
+		FailureInfo: &failurepb.Failure_ServerFailureInfo{ServerFailureInfo: &failurepb.ServerFailureInfo{
+			NonRetryable: nonRetryable,
+		}},
+	}
+}
+
+var timestamp = srvTimestampShim{}
+
+type srvTimestampShim struct{}
+
+func (srvTimestampShim) TimeValue(t *timestamppb.Timestamp) time.Time { return srvTimeValue(t) }
+
+var headers = srvHeadersShim{
+	ClientNameJavaSDK:       "temporal-java",
+	SupportedServerVersions: ">=1.0.0 <2.0.0",
+}
+
+type srvHeadersShim struct {
+	ClientNameJavaSDK       string
+	SupportedServerVersions string
+}
+
+func (srvHeadersShim) SetVersionsForTests(ctx context.Context, _ string, _ string, _ string, _ string) context.Context {
+	return ctx
+}
+
+var searchattribute = srvSearchAttributeShim{
+	TemporalWorkerDeploymentVersion:    "TemporalWorkerDeploymentVersion",
+	TemporalWorkerDeployment:           "TemporalWorkerDeployment",
+	TemporalWorkflowVersioningBehavior: "TemporalWorkflowVersioningBehavior",
+	BatcherUser:                        "BatcherUser",
+	BatcherNamespace:                   "BatcherNamespace",
+}
+
+type srvSearchAttributeShim struct {
+	TemporalWorkerDeploymentVersion    string
+	TemporalWorkerDeployment           string
+	TemporalWorkflowVersioningBehavior string
+	BatcherUser                        string
+	BatcherNamespace                   string
+}
+
+type srvDynamicConfigSetting struct{ name string }
+
+func (s srvDynamicConfigSetting) Key() srvDynamicConfigSetting { return s }
+
+var dynamicconfig = srvDynamicConfigShim{
+	EnableRequestIdRefLinks:        srvDynamicConfigSetting{"EnableRequestIdRefLinks"},
+	MaxCallbacksPerWorkflow:        srvDynamicConfigSetting{"MaxCallbacksPerWorkflow"},
+	WorkflowIdReuseMinimalInterval: srvDynamicConfigSetting{"WorkflowIdReuseMinimalInterval"},
+}
+
+type srvDynamicConfigShim struct {
+	EnableRequestIdRefLinks        srvDynamicConfigSetting
+	MaxCallbacksPerWorkflow        srvDynamicConfigSetting
+	WorkflowIdReuseMinimalInterval srvDynamicConfigSetting
+}
+
+var callbacks = srvCallbacksShim{
+	AllowedAddresses: srvDynamicConfigSetting{"AllowedAddresses"},
+}
+
+type srvCallbacksShim struct {
+	AllowedAddresses srvDynamicConfigSetting
+}
+
 // --- suite/environment --------------------------------------------------------
 
 type srvNamespace string
 
 func (n srvNamespace) String() string { return string(n) }
+
+type srvNamespaceID string
+
+func (n srvNamespaceID) String() string { return string(n) }
 
 type srvSuite struct {
 	*require.Assertions
@@ -189,7 +298,8 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 	// hard-coded queue a hand poller uses, so an SDK poller never takes the hand
 	// poller's tasks.
 	const sdkQueue = "srv-sdk-tq"
-	allQueues := append(append([]string{}, queues...), sdkQueue)
+	// srv-tv-tq is the queue returned by testvars.New(t).TaskQueue().
+	allQueues := append(append([]string{}, queues...), sdkQueue, "srv-tv-tq")
 	e := newEnvWith(t, func(o *temporalcompat.Options) {
 		o.ShowInternalErrorDetails = true
 		for _, q := range allQueues {
@@ -246,6 +356,10 @@ func (s *srvSuite) FrontendClient() workflowservice.WorkflowServiceClient {
 
 func (s *srvSuite) Namespace() srvNamespace { return srvNamespace(temporalcompat.Namespace) }
 
+func (s *srvSuite) NamespaceID() srvNamespaceID {
+	return srvNamespaceID(googleuuid.NewSHA1(googleuuid.NameSpaceOID, []byte("romancy-temporalcompat:"+temporalcompat.Namespace)).String())
+}
+
 // ForeignNamespace has no second namespace behind it. Tests that need one are
 // skipped before they use it; this value only keeps the ported shape visible.
 func (s *srvSuite) ForeignNamespace() srvNamespace { return "foreign-namespace" }
@@ -253,6 +367,10 @@ func (s *srvSuite) ForeignNamespace() srvNamespace { return "foreign-namespace" 
 func (s *srvSuite) SdkClient() client.Client { return s.env.client }
 func (s *srvSuite) Worker() worker.Worker    { return s.worker }
 func (s *srvSuite) TaskQueue() string        { return s.taskQueue }
+
+// OverrideDynamicConfig is a placeholder for tests whose override has no
+// temporalcompat option. Such tests are skipped before relying on it.
+func (s *srvSuite) OverrideDynamicConfig(srvDynamicConfigSetting, any) func() { return func() {} }
 
 func (s *srvSuite) GetHistoryFunc(namespace string, execution *commonpb.WorkflowExecution) func() []*historypb.HistoryEvent {
 	return func() []*historypb.HistoryEvent {
@@ -347,6 +465,57 @@ func (s *srvSuite) EqualExportedValues(expected, actual any) {
 	require.EqualExportedValues(s.t, expected, actual)
 }
 
+func (s *srvSuite) PrintHistoryEvents(events []*historypb.HistoryEvent) {
+	s.t.Helper()
+	fmt.Print(s.history.formatHistoryEvents(events, false), "\n")
+}
+
+func (s *srvSuite) PrintHistoryEventsCompact(events []*historypb.HistoryEvent) {
+	s.t.Helper()
+	fmt.Print(s.history.formatHistoryEvents(events, true), "\n")
+}
+
+func (s *srvSuite) DurationNear(value, target, tolerance time.Duration) {
+	s.t.Helper()
+	s.Greater(value, target-tolerance)
+	s.Less(value, target+tolerance)
+}
+
+func (s *srvSuite) ProtoElementsMatch(expected, actual any) {
+	s.t.Helper()
+	ev := reflect.ValueOf(expected)
+	av := reflect.ValueOf(actual)
+	require.Equal(s.t, ev.Len(), av.Len(), "protobuf slice lengths differ")
+	used := make([]bool, av.Len())
+	for i := 0; i < ev.Len(); i++ {
+		ep, ok := ev.Index(i).Interface().(proto.Message)
+		require.True(s.t, ok, "expected element %d is not a proto message", i)
+		found := false
+		for j := 0; j < av.Len(); j++ {
+			if used[j] {
+				continue
+			}
+			ap, ok := av.Index(j).Interface().(proto.Message)
+			if ok && proto.Equal(ep, ap) {
+				used[j] = true
+				found = true
+				break
+			}
+		}
+		require.True(s.t, found, "no actual protobuf element matches expected element %d: %v", i, ep)
+	}
+}
+
+func (s *srvSuite) WaitForHistoryEvents(expected string, reader func() []*historypb.HistoryEvent, waitFor, tick time.Duration) {
+	s.t.Helper()
+	s.history.WaitForHistoryEvents(expected, reader, waitFor, tick)
+}
+
+func (s *srvSuite) WaitForHistoryEventsSuffix(expected string, reader func() []*historypb.HistoryEvent, waitFor, tick time.Duration) {
+	s.t.Helper()
+	s.history.WaitForHistoryEventsSuffix(expected, reader, waitFor, tick)
+}
+
 // --- testvars subset -----------------------------------------------------------
 
 type srvTestVars struct {
@@ -360,6 +529,18 @@ func newSrvTestVars(t *testing.T, taskQueue string) *srvTestVars {
 	return &srvTestVars{testName: strings.ReplaceAll(t.Name(), "/", "_"), taskQueue: taskQueue, values: map[string]any{}, numbers: map[string]int{}}
 }
 
+// testvars is the small part of go.temporal.io/server/common/testing/testvars
+// used by the ported tests. Its task queue is deliberately fixed: every test
+// runs in its own frontend, so the server harness's per-test uniqueness is not
+// needed for isolation, and the frontend must know every queue it serves.
+var testvars = srvTestvarsFactory{}
+
+type srvTestvarsFactory struct{}
+
+func (srvTestvarsFactory) New(t *testing.T) *srvTestVars {
+	return newSrvTestVars(t, "srv-tv-tq")
+}
+
 func (tv *srvTestVars) unique(key string) string { return tv.testName + "_" + key }
 
 func (tv *srvTestVars) stringValue(key string) string {
@@ -370,6 +551,18 @@ func (tv *srvTestVars) stringValue(key string) string {
 		return v.(string)
 	}
 	v := tv.unique(key)
+	tv.values[key] = v
+	return v
+}
+
+func (tv *srvTestVars) uuidValue(key string) string {
+	if v, ok := tv.values[key]; ok {
+		if n, ok := tv.numbers[key]; ok && n != 0 {
+			return fmt.Sprintf("%s_%d", v.(string), n)
+		}
+		return v.(string)
+	}
+	v := srvUUID()
 	tv.values[key] = v
 	return v
 }
@@ -387,7 +580,39 @@ func (tv *srvTestVars) clone() *srvTestVars {
 	return &out
 }
 
+func (tv *srvTestVars) cloneSetVal(key string, val any) *srvTestVars {
+	out := tv.clone()
+	out.values[key] = val
+	return out
+}
+
+func (tv *srvTestVars) cloneSetN(key string, n int) *srvTestVars {
+	out := tv.clone()
+	out.numbers[key] = n
+	return out
+}
+
 func (tv *srvTestVars) WorkflowID() string { return tv.stringValue("workflow_id") }
+func (tv *srvTestVars) WithWorkflowIDNumber(n int) *srvTestVars {
+	return tv.cloneSetN("workflow_id", n)
+}
+func (tv *srvTestVars) RunID() string {
+	if v, ok := tv.values["run_id"]; ok {
+		return v.(string)
+	}
+	return ""
+}
+func (tv *srvTestVars) WithRunID(runID string) *srvTestVars {
+	return tv.cloneSetVal("run_id", runID)
+}
+func (tv *srvTestVars) WorkflowExecution() *commonpb.WorkflowExecution {
+	return &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: tv.RunID()}
+}
+func (tv *srvTestVars) RequestID() string { return tv.uuidValue("request_id") }
+func (tv *srvTestVars) WithRequestID(requestID string) *srvTestVars {
+	return tv.cloneSetVal("request_id", requestID)
+}
+func (tv *srvTestVars) NamespaceName() string { return tv.stringValue("namespace_name") }
 func (tv *srvTestVars) WorkflowType() *commonpb.WorkflowType {
 	return &commonpb.WorkflowType{Name: tv.stringValue("workflow_type")}
 }
@@ -396,15 +621,52 @@ func (tv *srvTestVars) TaskQueue() *taskqueuepb.TaskQueue {
 	if v, ok := tv.values["task_queue"]; ok {
 		name = v.(string)
 	}
+	if n, ok := tv.numbers["task_queue"]; ok {
+		name = fmt.Sprintf("%s_%d", name, n)
+	}
 	return &taskqueuepb.TaskQueue{Name: name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 }
 func (tv *srvTestVars) WithTaskQueue(taskQueue string) *srvTestVars {
-	out := tv.clone()
-	out.values["task_queue"] = taskQueue
-	return out
+	return tv.cloneSetVal("task_queue", taskQueue)
 }
+func (tv *srvTestVars) WithTaskQueueNumber(n int) *srvTestVars {
+	return tv.cloneSetN("task_queue", n)
+}
+func (tv *srvTestVars) StickyTaskQueue() *taskqueuepb.TaskQueue {
+	return &taskqueuepb.TaskQueue{
+		Name:       tv.stringValue("sticky_task_queue"),
+		Kind:       enumspb.TASK_QUEUE_KIND_STICKY,
+		NormalName: tv.TaskQueue().Name,
+	}
+}
+func (tv *srvTestVars) StickyExecutionAttributes(timeout time.Duration) *taskqueuepb.StickyExecutionAttributes {
+	return &taskqueuepb.StickyExecutionAttributes{
+		WorkerTaskQueue:        tv.StickyTaskQueue(),
+		ScheduleToStartTimeout: durationpb.New(timeout),
+	}
+}
+func (tv *srvTestVars) ActivityID() string { return tv.stringValue("activity_id") }
+func (tv *srvTestVars) WithActivityIDNumber(n int) *srvTestVars {
+	return tv.cloneSetN("activity_id", n)
+}
+func (tv *srvTestVars) ActivityType() *commonpb.ActivityType {
+	return &commonpb.ActivityType{Name: tv.stringValue("activity_type")}
+}
+func (tv *srvTestVars) UpdateID() string { return tv.stringValue("update_id") }
+func (tv *srvTestVars) WithUpdateIDNumber(n int) *srvTestVars {
+	return tv.cloneSetN("update_id", n)
+}
+func (tv *srvTestVars) UpdateRef() *updatepb.UpdateRef {
+	return &updatepb.UpdateRef{UpdateId: tv.UpdateID(), WorkflowExecution: tv.WorkflowExecution()}
+}
+func (tv *srvTestVars) HandlerName() string    { return tv.stringValue("handler_name") }
+func (tv *srvTestVars) ClientIdentity() string { return tv.stringValue("client_identity") }
 func (tv *srvTestVars) WorkerIdentity() string { return tv.stringValue("worker_identity") }
-func (tv *srvTestVars) Any() srvAny            { return srvAny{} }
+func (tv *srvTestVars) QueryType() string      { return tv.stringValue("query_type") }
+func (tv *srvTestVars) Query() *querypb.WorkflowQuery {
+	return &querypb.WorkflowQuery{QueryType: tv.QueryType(), QueryArgs: tv.Any().Payloads()}
+}
+func (tv *srvTestVars) Any() srvAny { return srvAny{} }
 
 type srvAny struct{}
 
@@ -417,6 +679,7 @@ func (srvAny) Int() int                     { return 1 }
 type srvWorkflowTaskHandler func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error)
 type srvActivityTaskHandler func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error)
 type srvQueryHandler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*commonpb.Payloads, error)
+type srvMessageHandler func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error)
 
 type srvTaskPoller struct {
 	Client                       workflowservice.WorkflowServiceClient
@@ -428,6 +691,7 @@ type srvTaskPoller struct {
 	WorkflowTaskHandler          srvWorkflowTaskHandler
 	ActivityTaskHandler          srvActivityTaskHandler
 	QueryHandler                 srvQueryHandler
+	MessageHandler               srvMessageHandler
 	Logger                       srvLoggerShim
 	T                            *testing.T
 }
@@ -569,6 +833,21 @@ func (p *srvTaskPoller) PollAndProcessWorkflowTaskWithOptions(opts *srvPollWorkf
 			return srvPollWorkflowTaskResponse{IsQueryTask: true}, err
 		}
 
+		var workerToServerMessages []*protocolpb.Message
+		if p.MessageHandler != nil {
+			workerToServerMessages, err = p.MessageHandler(response)
+			if err != nil {
+				_, err = p.Client.RespondWorkflowTaskFailed(testcore.NewContext(), &workflowservice.RespondWorkflowTaskFailedRequest{
+					Namespace: p.Namespace,
+					TaskToken: response.TaskToken,
+					Cause:     enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+					Failure:   srvNewApplicationFailure(err, false, nil),
+					Identity:  p.Identity,
+				})
+				return srvPollWorkflowTaskResponse{}, err
+			}
+		}
+
 		var lastWorkflowTaskScheduleEvent *historypb.HistoryEvent
 		for _, e := range events {
 			if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
@@ -596,6 +875,7 @@ func (p *srvTaskPoller) PollAndProcessWorkflowTaskWithOptions(opts *srvPollWorkf
 			TaskToken:                  response.TaskToken,
 			Identity:                   p.Identity,
 			Commands:                   commands,
+			Messages:                   workerToServerMessages,
 			ReturnNewWorkflowTask:      true,
 			ForceCreateNewWorkflowTask: opts.ForceNewWorkflowTask,
 			QueryResults:               srvQueryResults(response.GetQueries(), opts.QueryResult),
@@ -629,6 +909,22 @@ func (p *srvTaskPoller) HandlePartialWorkflowTask(response *workflowservice.Poll
 		return nil, errors.New("history events are empty")
 	}
 
+	var workerToServerMessages []*protocolpb.Message
+	var err error
+	if p.MessageHandler != nil {
+		workerToServerMessages, err = p.MessageHandler(response)
+		if err != nil {
+			_, err = p.Client.RespondWorkflowTaskFailed(testcore.NewContext(), &workflowservice.RespondWorkflowTaskFailedRequest{
+				Namespace: p.Namespace,
+				TaskToken: response.TaskToken,
+				Cause:     enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+				Failure:   srvNewApplicationFailure(err, false, nil),
+				Identity:  p.Identity,
+			})
+			return nil, err
+		}
+	}
+
 	commands, err := p.WorkflowTaskHandler(response)
 	if err != nil {
 		_, err = p.Client.RespondWorkflowTaskFailed(testcore.NewContext(), &workflowservice.RespondWorkflowTaskFailedRequest{
@@ -646,6 +942,7 @@ func (p *srvTaskPoller) HandlePartialWorkflowTask(response *workflowservice.Poll
 		TaskToken: response.TaskToken,
 		Identity:  p.Identity,
 		Commands:  commands,
+		Messages:  workerToServerMessages,
 		StickyAttributes: &taskqueuepb.StickyExecutionAttributes{
 			WorkerTaskQueue:        p.StickyTaskQueue,
 			ScheduleToStartTimeout: durationpb.New(p.StickyScheduleToStartTimeout),
@@ -708,6 +1005,69 @@ func (p *srvTaskPoller) PollAndProcessActivityTask(dropTask bool) error {
 	return errSrvNoTasks
 }
 
+// PollAndProcessActivityTaskWithID is PollAndProcessActivityTask using the
+// RespondActivityTask...ById RPCs, as the server's testcore.TaskPoller does.
+func (p *srvTaskPoller) PollAndProcessActivityTaskWithID(dropTask bool) error {
+	for attempt := 1; attempt <= 5; attempt++ {
+		ctx, cancel := srvPollCtx()
+		response, err := p.Client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: p.Namespace,
+			TaskQueue: p.TaskQueue,
+			Identity:  p.Identity,
+		})
+		cancel()
+		if err != nil {
+			if srvIsPollTimeout(err) {
+				continue
+			}
+			return err
+		}
+		if response == nil || len(response.TaskToken) == 0 {
+			return nil
+		}
+		if response.GetActivityId() == "" {
+			return nil
+		}
+		if dropTask {
+			return nil
+		}
+
+		result, cancelActivity, err2 := p.ActivityTaskHandler(response)
+		if cancelActivity {
+			_, err := p.Client.RespondActivityTaskCanceledById(testcore.NewContext(), &workflowservice.RespondActivityTaskCanceledByIdRequest{
+				Namespace:  p.Namespace,
+				WorkflowId: response.WorkflowExecution.GetWorkflowId(),
+				RunId:      response.WorkflowExecution.GetRunId(),
+				ActivityId: response.GetActivityId(),
+				Details:    payloads.EncodeString("details"),
+				Identity:   p.Identity,
+			})
+			return err
+		}
+		if err2 != nil {
+			_, err := p.Client.RespondActivityTaskFailedById(testcore.NewContext(), &workflowservice.RespondActivityTaskFailedByIdRequest{
+				Namespace:  p.Namespace,
+				WorkflowId: response.WorkflowExecution.GetWorkflowId(),
+				RunId:      response.WorkflowExecution.GetRunId(),
+				ActivityId: response.GetActivityId(),
+				Failure:    srvNewApplicationFailure(err2, false, nil),
+				Identity:   p.Identity,
+			})
+			return err
+		}
+		_, err = p.Client.RespondActivityTaskCompletedById(testcore.NewContext(), &workflowservice.RespondActivityTaskCompletedByIdRequest{
+			Namespace:  p.Namespace,
+			WorkflowId: response.WorkflowExecution.GetWorkflowId(),
+			RunId:      response.WorkflowExecution.GetRunId(),
+			ActivityId: response.GetActivityId(),
+			Identity:   p.Identity,
+			Result:     result,
+		})
+		return err
+	}
+	return errSrvNoTasks
+}
+
 func srvQueryResults(queries map[string]*querypb.WorkflowQuery, queryResult *querypb.WorkflowQueryResult) map[string]*querypb.WorkflowQueryResult {
 	result := make(map[string]*querypb.WorkflowQueryResult)
 	for k := range queries {
@@ -739,6 +1099,63 @@ func srvErrorType(err error) string {
 	return typ.Name()
 }
 
+// --- small subset of common/testing/taskpoller -------------------------------
+
+var errSrvNoActivityTaskAvailable = errors.New("no activity task available")
+
+type srvModernTaskPoller struct {
+	t         *testing.T
+	client    workflowservice.WorkflowServiceClient
+	namespace string
+}
+
+func (s *srvSuite) TaskPoller() *srvModernTaskPoller {
+	return &srvModernTaskPoller{t: s.t, client: s.FrontendClient(), namespace: s.Namespace().String()}
+}
+
+func (p *srvModernTaskPoller) PollAndHandleActivityTask(
+	tv *srvTestVars,
+	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	p.t.Helper()
+	ctx, cancel := srvPollCtx()
+	defer cancel()
+	resp, err := p.client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: p.namespace,
+		TaskQueue: tv.TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || len(resp.TaskToken) == 0 {
+		return nil, errSrvNoActivityTaskAvailable
+	}
+	reply, handlerErr := handler(resp)
+	if handlerErr != nil {
+		_, err = p.client.RespondActivityTaskFailed(testcore.NewContext(), &workflowservice.RespondActivityTaskFailedRequest{
+			Namespace: p.namespace,
+			TaskToken: resp.TaskToken,
+			Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(handlerErr),
+			Identity:  tv.WorkerIdentity(),
+		})
+		return nil, err
+	}
+	if reply == nil {
+		return nil, errors.New("missing RespondActivityTaskCompletedRequest return")
+	}
+	if reply.Namespace == "" {
+		reply.Namespace = p.namespace
+	}
+	if len(reply.TaskToken) == 0 {
+		reply.TaskToken = resp.TaskToken
+	}
+	if reply.Identity == "" {
+		reply.Identity = tv.WorkerIdentity()
+	}
+	return p.client.RespondActivityTaskCompleted(testcore.NewContext(), reply)
+}
+
 // --- compact history assertions (adapted from go.temporal.io/server, MIT) ----
 
 type srvHistoryRequire struct {
@@ -752,6 +1169,43 @@ var (
 
 func newSrvHistoryRequire(t require.TestingT) srvHistoryRequire {
 	return srvHistoryRequire{t: t}
+}
+
+func (h srvHistoryRequire) WaitForHistoryEvents(expectedHistory string, actualHistoryEventsReader func() []*historypb.HistoryEvent, waitFor time.Duration, tick time.Duration) {
+	if th, ok := h.t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	expectedHistoryEvents, expectedEventsAttributes := h.parseHistory(expectedHistory)
+	var actualHistoryEvents []*historypb.HistoryEvent
+	require.EventuallyWithT(h.t, func(t *assert.CollectT) {
+		actualHistoryEvents = actualHistoryEventsReader()
+		require.Equalf(t, len(expectedHistoryEvents), len(actualHistoryEvents),
+			"Length of expected(%d) and actual(%d) histories is not equal - actual history: \n%v",
+			len(expectedHistoryEvents), len(actualHistoryEvents), h.formatHistoryEvents(actualHistoryEvents, true))
+	}, waitFor, tick)
+	h.equalHistoryEvents(expectedHistoryEvents, expectedEventsAttributes, actualHistoryEvents)
+}
+
+func (h srvHistoryRequire) WaitForHistoryEventsSuffix(expectedHistorySuffix string, actualHistoryEventsReader func() []*historypb.HistoryEvent, waitFor time.Duration, tick time.Duration) {
+	if th, ok := h.t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	expectedHistoryEvents, expectedEventsAttributes := h.parseHistory(expectedHistorySuffix)
+	expectedCompactHistory := h.formatHistoryEvents(expectedHistoryEvents, true)
+	var actualHistoryEvents []*historypb.HistoryEvent
+	require.EventuallyWithT(h.t, func(t *assert.CollectT) {
+		actualHistoryEvents = actualHistoryEventsReader()
+		require.GreaterOrEqualf(t, len(actualHistoryEvents), len(expectedHistoryEvents),
+			"Length of actual history(%d) must be greater or equal to the length of expected history suffix(%d) - actual history: \n%v",
+			len(actualHistoryEvents), len(expectedHistoryEvents), h.formatHistoryEvents(actualHistoryEvents, true))
+		actualHistoryEvents = actualHistoryEvents[len(actualHistoryEvents)-len(expectedHistoryEvents):]
+		actualHistoryEvents = h.sanitizeActualHistoryEventsForEquals(expectedHistoryEvents, actualHistoryEvents)
+		actualCompactHistory := h.formatHistoryEvents(actualHistoryEvents, true)
+		require.Equalf(t, expectedCompactHistory, actualCompactHistory,
+			"Expected history suffix is not found in actual history. Expected suffix:\n%s\nLast actual:\n%s",
+			expectedCompactHistory, actualCompactHistory)
+	}, waitFor, tick)
+	h.equalHistoryEventsAttributes(expectedEventsAttributes, actualHistoryEvents)
 }
 
 func (h srvHistoryRequire) EqualHistoryEvents(expectedHistory string, actualHistoryEvents []*historypb.HistoryEvent) {
