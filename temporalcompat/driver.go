@@ -309,6 +309,7 @@ type run struct {
 	inboxSeq    int64 // ID of the last inbox message taken
 	sinceRound  int   // of which after the last recorded round
 	skipDelay   bool  // SignalWithStart's signal came (InboxMessage.SkipDelay)
+	inBackoff   bool  // waiting for the first task's backoff, which skipDelay ends
 	// stickyTimeout is the sticky schedule-to-start timeout of the
 	// completion being recorded (record), lastStickyTimeout that of
 	// lastSticky.
@@ -468,9 +469,9 @@ func (r *run) execute() (Output, error) {
 		// (IsWorkflowPendingOnWorkflowTaskBackoff); SignalWithStart's signal
 		// to the run ends the wait (InboxMessage.SkipDelay), its own does not.
 		if b := r.attrs.GetFirstWorkflowTaskBackoff().AsDuration(); b > 0 {
-			r.skipDelay = false
+			r.skipDelay, r.inBackoff = false, true
 			inputs, err := r.collect(r.in.StartTime.Add(b), false)
-			r.skipDelay = false
+			r.skipDelay, r.inBackoff = false, false
 			r.carry = append(r.carry, inputs...)
 			if err != nil {
 				return r.endOn(err, nil)
@@ -1265,6 +1266,11 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	for {
 		select {
 		case tr := <-takeC:
+			// As on a Temporal server, no worker gets the task of a run
+			// that closed, even before this driver saw it close.
+			if err := r.checkRunning(); err != nil {
+				return wtResult{}, it, err
+			}
 			// A worker polled the task: what came meanwhile goes in first.
 			if err := r.lateInputs(it, b, partial); err != nil {
 				return wtResult{}, it, err
@@ -1292,11 +1298,14 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			}
 			armTimer()
 		case <-wakeC:
-			var err error
-			if takeC != nil {
-				err = r.lateInputs(it, b, partial)
-			} else {
-				err = unspeculate()
+			// A terminate pokes too.
+			err := r.checkRunning()
+			if err == nil {
+				if takeC != nil {
+					err = r.lateInputs(it, b, partial)
+				} else {
+					err = unspeculate()
+				}
 			}
 			if err != nil {
 				return wtResult{}, it, err
@@ -2072,7 +2081,7 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 			return inputs, errRunTimedOut
 		}
-		if (needInput && (len(inputs) > 0 || len(r.admitted) > 0)) || r.skipDelay {
+		if (needInput && (len(inputs) > 0 || len(r.admitted) > 0)) || (r.inBackoff && r.skipDelay) {
 			return inputs, nil
 		}
 		if !until.IsZero() && !time.Now().Before(until) {

@@ -196,3 +196,56 @@ func TestMaximumSignalsPerExecution(t *testing.T) {
 		t.Fatalf("continued run: %v", err)
 	}
 }
+
+// TestSignalWithStartToARunningRunAddsNoTask: SignalWithStart to a run that
+// waits for no backoff schedules the task its signal needs and no other.
+// (A bug left its skip-delay flag set after the task, and every wait for
+// input after it ended at once with a task of no input.)
+func TestSignalWithStartToARunningRunAddsNoTask(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "sws-running"
+	opts := client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}
+	run := startWorkflow(t, e, opts, "sws-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the first task: %v", err)
+	}
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	if _, err := e.client.SignalWithStartWorkflow(ctx, wfID, "s", nil, opts, "sws-workflow"); err != nil {
+		t.Fatalf("SignalWithStart: %v", err)
+	}
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the signal's task: %v", err)
+	}
+	h.pollNothing(idleTaskQueue, enumspb.TASK_QUEUE_KIND_NORMAL)
+	requireHistory(t, "after the signal's task", collectHistory(t, e.client, wfID, run.GetRunID()),
+		evStarted, evWTSched, evWTStarted, evWTDone, evSignaled, evWTSched, evWTStarted, evWTDone)
+}
+
+// TestNoTaskAfterTerminate: as on a Temporal server, once Terminate returns
+// no worker gets the task the run waited with.
+func TestNoTaskAfterTerminate(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "terminate-queued"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "terminate-workflow")
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the first task: %v", err)
+	}
+	if err := h.signal(wfID, "s"); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	waitForCondition(t, "the signal's task is queued", 5*time.Second, func() (bool, error) {
+		return len(collectHistory(t, e.client, wfID, run.GetRunID())) >= 6, nil
+	})
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	if err := e.client.TerminateWorkflow(ctx, wfID, run.GetRunID(), "done"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	h.pollNothing(idleTaskQueue, enumspb.TASK_QUEUE_KIND_NORMAL)
+}
