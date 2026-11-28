@@ -20,7 +20,6 @@ import (
 )
 
 func TestSrvChildWorkflowChildWorkflowExecution(t *testing.T) {
-	t.Skip("temporalcompat: child workflow start does not preserve search attribute type metadata")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2", "srv-tq-3")
 

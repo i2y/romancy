@@ -1271,7 +1271,6 @@ func TestSrvWorkflowWorkflowTaskAndActivityTaskTimeoutsWorkflow(t *testing.T) {
 }
 
 func TestSrvWorkflowWorkflowRetry(t *testing.T) {
-	t.Skip("temporalcompat: GetWorkflowExecutionHistory does not translate workflow retry failure to ContinuedAsNew for old SDKs")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 

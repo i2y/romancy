@@ -3,8 +3,13 @@ package temporalcompat
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"strings"
 
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"google.golang.org/grpc/metadata"
 )
 
 // historyToken is a page token of GetWorkflowExecutionHistory, as a
@@ -89,4 +94,45 @@ func historyPageSize(n int32) int {
 		return 256
 	}
 	return int(n)
+}
+
+// followsNextRunID reports whether the client says it follows the run after
+// a completed, failed or timed-out one: the "supported-features" header
+// names follows-next-run-id, as a Temporal server's version checker reads
+// it (ClientSupportsFeature). The Go SDK sends no such header.
+func followsNextRunID(ctx context.Context) bool {
+	v := metadata.ValueFromIncomingContext(ctx, "supported-features")
+	return len(v) > 0 && slices.Contains(strings.Split(v[0], ","), "follows-next-run-id")
+}
+
+// followEvent is a close event as a read of the close event only gives it
+// to a client that does not follow the next run (FixFollowEvents): a close
+// that names the next run is a continued-as-new event naming it, with the
+// close's result or failure.
+func followEvent(e *historypb.HistoryEvent) *historypb.HistoryEvent {
+	a := &historypb.WorkflowExecutionContinuedAsNewEventAttributes{}
+	switch e.GetEventType() {
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+		at := e.GetWorkflowExecutionCompletedEventAttributes()
+		a.NewExecutionRunId, a.LastCompletionResult = at.GetNewExecutionRunId(), at.GetResult()
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
+		at := e.GetWorkflowExecutionFailedEventAttributes()
+		a.NewExecutionRunId, a.Failure = at.GetNewExecutionRunId(), at.GetFailure() //nolint:staticcheck // the server's fake event carries it
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT:
+		a.NewExecutionRunId = e.GetWorkflowExecutionTimedOutEventAttributes().GetNewExecutionRunId()
+		a.Failure = &failurepb.Failure{ //nolint:staticcheck // as above
+			Message: "workflow timeout", Source: "Server",
+			FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
+				TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+			}},
+		}
+	}
+	if a.NewExecutionRunId == "" {
+		return e
+	}
+	return &historypb.HistoryEvent{
+		EventId: e.GetEventId(), EventTime: e.GetEventTime(), EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+		Version: e.GetVersion(), TaskId: e.GetTaskId(),
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{WorkflowExecutionContinuedAsNewEventAttributes: a},
+	}
 }

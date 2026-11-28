@@ -38,6 +38,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -140,7 +141,14 @@ func (srvRPCShim) NewContextWithTimeoutAndVersionHeaders(d time.Duration) (conte
 	if d > srvRPCTimeout {
 		d = srvRPCTimeout
 	}
-	return context.WithTimeout(context.Background(), d)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	return srvVersionHeaders(ctx), cancel
+}
+
+// srvVersionHeaders is the server's headers.SetVersions: the requests of
+// its tests name the features the server supports.
+func srvVersionHeaders(ctx context.Context) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "client-name", "temporal-server", "supported-features", "follows-next-run-id")
 }
 
 var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks}
@@ -151,7 +159,7 @@ type srvTestcoreShim struct {
 }
 
 func (srvTestcoreShim) NewContext() context.Context {
-	return srvContextWithTimeout(srvRPCTimeout)
+	return srvVersionHeaders(srvContextWithTimeout(srvRPCTimeout))
 }
 
 func (srvTestcoreShim) RandomizeStr(id string) string {
@@ -224,8 +232,13 @@ type srvHeadersShim struct {
 	SupportedServerVersions string
 }
 
-func (srvHeadersShim) SetVersionsForTests(ctx context.Context, _ string, _ string, _ string, _ string) context.Context {
-	return ctx
+// SetVersionsForTests is the server's: the request carries the client's
+// headers.
+func (srvHeadersShim) SetVersionsForTests(ctx context.Context, clientVersion, clientName, supportedServerVersions, supportedFeatures string) context.Context {
+	return metadata.NewOutgoingContext(ctx, metadata.New(map[string]string{
+		"client-name": clientName, "client-version": clientVersion,
+		"supported-server-versions": supportedServerVersions, "supported-features": supportedFeatures,
+	}))
 }
 
 var searchattribute = srvSearchAttributeShim{

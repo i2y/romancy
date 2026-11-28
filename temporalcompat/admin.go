@@ -245,6 +245,10 @@ func (s *service) GetWorkflowExecutionHistoryReverse(ctx context.Context, req *w
 		}
 		page = append(page, ev)
 	}
+	page, _, err = s.f.typedEvents(ctx, page)
+	if err != nil {
+		return nil, err
+	}
 	res := &workflowservice.GetWorkflowExecutionHistoryReverseResponse{History: &historypb.History{Events: page}}
 	if more && len(page) > 0 {
 		next, err := json.Marshal(reverseHistoryToken{RunID: runID, BelowEventID: page[len(page)-1].GetEventId()})

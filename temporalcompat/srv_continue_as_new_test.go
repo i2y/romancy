@@ -18,7 +18,6 @@ import (
 )
 
 func TestSrvContinueAsNewContinueAsNewWorkflow(t *testing.T) {
-	t.Skip("temporalcompat: continue-as-new does not preserve search attribute type metadata")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq")
 

@@ -53,7 +53,7 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 			return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
 		}
 		if s.f.handOver(ctx, it, req.GetIdentity(), tq) {
-			return it.resp, nil
+			return s.f.typedTask(ctx, it.resp), nil
 		}
 	}
 }
@@ -66,6 +66,9 @@ func (s *service) RespondWorkflowTaskCompleted(ctx context.Context, req *workflo
 	reply := &workflowservice.RespondWorkflowTaskCompletedResponse{}
 	if err := respond(ctx, it.result, it.gone, wtResult{completed: req, reply: reply, ack: make(chan error, 1)}, "workflow task"); err != nil {
 		return nil, s.gone(ctx, err, req.GetTaskToken(), msgWorkflowTaskNotFound, false)
+	}
+	if reply.WorkflowTask != nil {
+		reply.WorkflowTask = s.f.typedTask(ctx, reply.WorkflowTask)
 	}
 	return reply, nil
 }
@@ -921,6 +924,9 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 	if tok != nil {
 		resp.NextPageToken = tok.encode()
 	}
+	if resp.History.Events, _, err = s.f.typedEvents(ctx, resp.History.Events); err != nil {
+		return nil, err
+	}
 	return resp, nil
 }
 
@@ -935,7 +941,15 @@ func (s *service) closeEvent(ctx context.Context, wfID, runID string, longPoll b
 			return nil, err
 		}
 		if v.closed != nil {
-			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: []*historypb.HistoryEvent{v.closed}}}, nil
+			closed := v.closed
+			if !followsNextRunID(ctx) {
+				closed = followEvent(closed)
+			}
+			events, _, err := s.f.typedEvents(ctx, []*historypb.HistoryEvent{closed})
+			if err != nil {
+				return nil, err
+			}
+			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: events}}, nil
 		}
 		if !time.Now().Before(deadline) {
 			resp := &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{}}
@@ -975,6 +989,9 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	a := v.attrs
 	start := v.events[0]
 	searchAttrs, memo := attributesOf(v.events)
+	if searchAttrs, err = s.f.typedSearchAttributes(ctx, searchAttrs); err != nil {
+		return nil, err
+	}
 	// As a Temporal server's mutable state: the history counts the events
 	// of the task in flight that the server has persisted, and the cancel
 	// request shows as soon as it is taken, even while its event waits.

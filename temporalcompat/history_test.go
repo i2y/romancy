@@ -11,11 +11,14 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/i2y/romancy/temporalcompat"
 )
@@ -346,4 +349,54 @@ func TestHistoryTaskIDsOfLateInputsStay(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestHistoryCloseEventForAnOldClient: as on a Temporal server
+// (FixFollowEvents), a read of the close event only by a client whose
+// "supported-features" header does not name follows-next-run-id, as the Go
+// SDK's does not, gets a close that names the next run as a continued-as-new
+// event naming it, with the close's failure; a client that names the
+// feature, and a read of all events, get the close as it is.
+func TestHistoryCloseEventForAnOldClient(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "history-close-old-client"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue,
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Hour}}, "history-workflow")
+	terminateAtEnd(t, e, wfID, "")
+	fail := &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+		Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{
+			Failure: &failurepb.Failure{Message: "boom", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "boom"}}},
+		}},
+	}
+	if err := h.complete(h.poll(1), fail); err != nil {
+		t.Fatalf("fail the run: %v", err)
+	}
+	all := collectHistory(t, e.client, wfID, run.GetRunID())
+	closed := all[len(all)-1]
+	next := closed.GetWorkflowExecutionFailedEventAttributes().GetNewExecutionRunId()
+	if closed.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED || next == "" {
+		t.Fatalf("the run closed with %v, next run %q: want a failure with a retry", closed.GetEventType(), next)
+	}
+
+	old, err := h.readHistory(h.ctx, wfID, historyRead{runID: run.GetRunID(), closeOnly: true})
+	if err != nil {
+		t.Fatalf("close event read: %v", err)
+	}
+	requireHistory(t, "the close event for an old client", old.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+	fake := old.GetHistory().GetEvents()[0]
+	a := fake.GetWorkflowExecutionContinuedAsNewEventAttributes()
+	failure := a.GetFailure() //nolint:staticcheck // the server's fake event carries it
+	if fake.GetEventId() != closed.GetEventId() || fake.GetTaskId() != closed.GetTaskId() || a.GetNewExecutionRunId() != next || failure.GetMessage() != "boom" {
+		t.Fatalf("the continued-as-new event: %v", fake)
+	}
+
+	ctx := metadata.AppendToOutgoingContext(h.ctx, "supported-features", "follows-next-run-id")
+	follows, err := h.readHistory(ctx, wfID, historyRead{runID: run.GetRunID(), closeOnly: true})
+	if err != nil {
+		t.Fatalf("close event read: %v", err)
+	}
+	requireHistory(t, "the close event for a client that follows the next run", follows.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED)
 }
