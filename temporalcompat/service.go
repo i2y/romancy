@@ -40,12 +40,22 @@ func (s *service) store() storage.Storage { return s.f.app.Storage() }
 
 func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
 	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW, req.GetIdentity(), time.Now().UTC())
-	it, ok := s.f.wtQueue(req.GetTaskQueue().GetName()).pop(ctx, pollWait)
-	if !ok {
-		return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
+	// As on a Temporal server (tqid.NormalizeAndValidate), a poll that
+	// names no kind polls a normal queue.
+	tq := proto.Clone(req.GetTaskQueue()).(*taskqueuepb.TaskQueue)
+	if tq.GetKind() == enumspb.TASK_QUEUE_KIND_UNSPECIFIED {
+		tq.Kind = enumspb.TASK_QUEUE_KIND_NORMAL
 	}
-	s.f.takeWT(it, req.GetIdentity(), req.GetTaskQueue().GetName())
-	return it.resp, nil
+	deadline := time.Now().Add(pollWait)
+	for {
+		it, ok := s.f.wtQueue(tq.GetName()).pop(ctx, time.Until(deadline))
+		if !ok {
+			return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
+		}
+		if s.f.handOver(ctx, it, req.GetIdentity(), tq) {
+			return it.resp, nil
+		}
+	}
 }
 
 func (s *service) RespondWorkflowTaskCompleted(ctx context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {

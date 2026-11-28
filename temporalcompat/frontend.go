@@ -36,6 +36,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -472,10 +473,17 @@ type wtItem struct {
 	// task a heartbeat task continues, else the task's own.
 	origScheduled *timestamppb.Timestamp
 	polledFrom    string // the task queue the worker polled (takeWT, under f.mu)
-	taken         chan struct{}
-	once          sync.Once
-	result        chan wtResult // unbuffered: a send succeeds only while the driver waits
-	gone          chan struct{} // closed when the driver stops waiting
+	// takeReq is the handshake through which the run's driver hands the
+	// task to the worker that polled it (nil for a query task).
+	takeReq chan takeRequest
+	// speculative: the task's scheduled and started events are not in the
+	// history (under f.mu). A Temporal server keeps a speculative task in
+	// mutable state only until another event comes.
+	speculative bool
+	taken       chan struct{}
+	once        sync.Once
+	result      chan wtResult // unbuffered: a send succeeds only while the driver waits
+	gone        chan struct{} // closed when the driver stops waiting
 }
 
 // wtResult is the worker's response. The driver answers ack once the
@@ -490,14 +498,58 @@ type wtResult struct {
 	ack       chan error
 }
 
-// take marks the task taken by a worker. It holds f.mu, under which
-// inflightHistory copies the started event it writes.
+// takeRequest asks the driver of a workflow task's run for the task on
+// behalf of the worker that polled it; done closes once it has it.
+type takeRequest struct {
+	identity string
+	tq       *taskqueuepb.TaskQueue // the queue polled, of kind NORMAL when the poll named none
+	done     chan struct{}
+}
+
+// handOver gives a workflow task that a poll took off its queue to the
+// worker. The run's driver takes it (driver.go, takeTask) after it adds
+// the inputs that came while the task waited, which a Temporal server
+// writes before the task's started event. A task whose run stopped waiting
+// for it is gone (false).
+func (f *Frontend) handOver(ctx context.Context, it *wtItem, identity string, tq *taskqueuepb.TaskQueue) bool {
+	if it.takeReq == nil { // a query task
+		f.takeWT(it, identity, tq.GetName())
+		return true
+	}
+	done := make(chan struct{})
+	select {
+	case it.takeReq <- takeRequest{identity: identity, tq: tq, done: done}:
+	case <-it.gone:
+		return false
+	case <-ctx.Done():
+		f.wtQueue(tq.GetName()).push(it) // the next poll takes it
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-it.gone:
+		return false
+	}
+}
+
+// takeWT marks the task taken by a worker.
 func (f *Frontend) takeWT(it *wtItem, identity, queue string) {
+	f.takeAt(it, identity, queue, timestamppb.New(time.Now().UTC()))
+}
+
+// takeAt marks the task taken by a worker at now. It holds f.mu, under
+// which inflightHistory copies the started event it writes.
+func (f *Frontend) takeAt(it *wtItem, identity, queue string, now *timestamppb.Timestamp) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	it.takeLocked(identity, queue, now)
+}
+
+// takeLocked is takeAt for a caller that holds f.mu.
+func (it *wtItem) takeLocked(identity, queue string, now *timestamppb.Timestamp) {
 	it.once.Do(func() {
 		it.polledFrom = queue
-		now := timestamppb.New(time.Now().UTC())
 		if it.started != nil { // a query task has no events
 			it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
 			it.started.EventTime = now
@@ -723,9 +775,10 @@ func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 		return nil
 	}
 	last := len(it.full) - 1 // the started event
-	if it.resp.GetAttempt() > 1 {
-		// A later attempt's scheduled and started events are transient: a
-		// history read shows none of them, as on a Temporal server.
+	if it.resp.GetAttempt() > 1 || it.speculative {
+		// A later attempt's scheduled and started events are transient, and
+		// a speculative task's are not written yet: a history read shows
+		// none of them, as on a Temporal server.
 		return slices.Clone(it.full[:last-1])
 	}
 	select {
@@ -765,7 +818,7 @@ func (f *Frontend) pendingTask(runID string, afterID int64) (*workflowpb.Pending
 		persisted = it.full
 	default:
 	}
-	if info.Attempt > 1 {
+	if info.Attempt > 1 || it.speculative {
 		persisted = it.full[:len(it.full)-2]
 	}
 	var events []*historypb.HistoryEvent
@@ -937,4 +990,12 @@ func (f *Frontend) recheckSuspended(runID string) {
 			f.app.WakeResumption()
 		}
 	}()
+}
+
+// speculativeWT reports whether a workflow task's events are not in the
+// history yet (wtItem.speculative).
+func (f *Frontend) speculativeWT(it *wtItem) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return it.speculative
 }

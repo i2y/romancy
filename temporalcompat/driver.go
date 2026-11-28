@@ -467,8 +467,9 @@ func (r *run) execute() (Output, error) {
 		var err error
 		switch {
 		case r.k == 0 && r.wtAttempt == 1:
-			// The first task: what is there now (signals sent before it).
-			inputs, err = r.collect(time.Now(), false)
+			// The first task: a Temporal server schedules it when the run
+			// starts, so what came since goes into it after its scheduled
+			// event (dispatch).
 		case r.wtAttempt > 1 || r.forceTask:
 			// A retry goes out at once, as on a Temporal server (attempt 2
 			// right after the failure, attempt 3 right after attempt 2
@@ -650,11 +651,84 @@ func (r *run) shareTaskState() {
 
 func (r *run) wtTimeout() time.Duration { return r.attrs.GetWorkflowTaskTimeout().AsDuration() }
 
+// wtBuild is a workflow task's own events while it is out: the inputs it
+// carries, its scheduled event, the inputs that came before a worker took
+// it (late, which a Temporal server writes to the history as they come),
+// and its started event. layout numbers them.
+type wtBuild struct {
+	carry          []*historypb.HistoryEvent // numbered
+	late           []*historypb.HistoryEvent // not numbered
+	sched, started *historypb.HistoryEvent
+	// afterLate: the scheduled event comes after the late inputs. A
+	// transient attempt's scheduled event is not in the history: a worker
+	// that takes it after late inputs came gets a normal attempt 1 whose
+	// scheduled event the server writes when it starts.
+	afterLate bool
+	// speculative: a task that only delivers updates. Its events are not in
+	// the history until a late input converts it to a normal task, with its
+	// scheduled event first (convertSpeculativeWorkflowTaskToNormal).
+	speculative bool
+	events      []*historypb.HistoryEvent // the round in flight, numbered
+}
+
+// written reports whether the task's scheduled event is in the history
+// when the task starts.
+func (b *wtBuild) written() bool { return !b.afterLate && (!b.speculative || len(b.late) > 0) }
+
+// layout numbers the task's events from the run's next event ID on. The
+// started event carries the size of the history written before it and
+// suggests continue-as-new from a size or a length on, as on a Temporal
+// server (getHistorySizeInfo): a scheduled event that the start writes, or
+// that is not written, counts in neither.
+func (r *run) layout(b *wtBuild) {
+	id := r.nextID + int64(len(b.carry))
+	sched := proto.Clone(b.sched).(*historypb.HistoryEvent)
+	events := slices.Clone(b.carry)
+	if b.afterLate {
+		events = append(events, r.numbered(b.late, id)...)
+		id += int64(len(b.late))
+		sched.EventId = id
+		events = append(events, sched)
+	} else {
+		sched.EventId = id
+		events = append(events, sched)
+		events = append(events, r.numbered(b.late, id+1)...)
+		id += int64(len(b.late))
+	}
+	id++
+	size, count := r.histBytes, id
+	for _, e := range events {
+		size += eventBytes(e)
+	}
+	if !b.written() {
+		size, count = size-eventBytes(sched), sched.EventId
+	}
+	reasons := r.f.continueAsNewReasons(size, count)
+	started := proto.Clone(b.started).(*historypb.HistoryEvent)
+	started.EventId = id
+	a := started.GetWorkflowTaskStartedEventAttributes()
+	a.ScheduledEventId, a.HistorySizeBytes = sched.EventId, size
+	a.SuggestContinueAsNew, a.SuggestContinueAsNewReasons = len(reasons) > 0, reasons
+	events = append(events, started)
+	b.sched, b.started, b.events = sched, started, events
+}
+
+// full is the run's history with the round in flight.
+func (r *run) full(b *wtBuild) []*historypb.HistoryEvent {
+	full := make([]*historypb.HistoryEvent, 0, len(r.history)+len(b.events))
+	return append(append(full, r.history...), b.events...)
+}
+
 // workflowTask hands one workflow task to the worker and records the round.
 func (r *run) workflowTask() (err error) {
+	// As on a Temporal server (AddWorkflowTaskScheduledEvent), a task that
+	// carries new events is not transient: inputs that came while the last
+	// attempt ran make this one attempt 1.
+	if r.wtAttempt > 1 && len(r.carry) > 0 {
+		r.wtAttempt = 1
+		r.shareTaskState()
+	}
 	now := time.Now().UTC()
-	round := r.numbered(r.carry, r.nextID)
-	id := r.nextID + int64(len(round))
 	// The worker that ran the previous task gets this one on its sticky queue
 	// with a partial history. The event names the queue that worker asked
 	// for even when the task goes to the normal queue instead (a new owner
@@ -680,29 +754,16 @@ func (r *run) workflowTask() (err error) {
 		r.origScheduled = sched.EventTime
 	}
 	r.heartbeat = false
-	sched.EventId = id
-	id++
-	// As on a Temporal server, the started event carries the size of the
-	// history before it, and suggests continue-as-new from a size or a
-	// length on.
-	size := r.histBytes + eventBytes(sched)
-	for _, e := range round {
-		size += eventBytes(e)
-	}
-	reasons := r.f.continueAsNewReasons(size, id)
-	started := newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{
-		ScheduledEventId: sched.EventId, RequestId: uuid.NewString(),
-		SuggestContinueAsNew: len(reasons) > 0, SuggestContinueAsNewReasons: reasons, HistorySizeBytes: size,
-	})
-	started.EventId = id
-	id++
-	round = append(round, sched, started)
-	full := make([]*historypb.HistoryEvent, 0, len(r.history)+len(round))
-	full = append(append(full, r.history...), round...)
 	// A task that only delivers updates is speculative: a Temporal server
 	// keeps none of its events when the worker only rejects them.
 	speculative := len(r.admitted) > 0 && len(r.carry) == 0 && r.wtAttempt == 1 && !r.forceTask && r.lastStarted > 0
-	msgs, err := r.updateMessages(started.EventId)
+	b := &wtBuild{
+		carry: r.numbered(r.carry, r.nextID), sched: sched,
+		started:   newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{RequestId: uuid.NewString()}),
+		afterLate: r.wtAttempt > 1, speculative: speculative,
+	}
+	r.layout(b)
+	msgs, err := r.updateMessages(b.started.EventId)
 	if err != nil {
 		return err
 	}
@@ -713,7 +774,11 @@ func (r *run) workflowTask() (err error) {
 			return err
 		}
 	}
-	res, it, err := r.dispatch(full, started, stickyQ, msgs)
+	res, it, err := r.dispatch(b, stickyQ, msgs)
+	// Inputs that came before a worker took the task are in it now, and a
+	// speculative task with any is a normal one.
+	round, sched, started, id := b.events, b.sched, b.started, b.started.EventId+1
+	speculative = speculative && len(b.late) == 0
 	taken := r.f.queueTaken(it)
 	r.taskUnstuck = named != "" && taken != "" && taken != named
 	// The task ends when this function returns, after the worker's answer:
@@ -1030,36 +1095,33 @@ func (r *run) dropSpeculative(sticky string, u *roundUpdates, reply *workflowser
 
 // dispatch puts the task on the worker's sticky queue with the events it
 // has not seen when the worker of this process completed the previous
-// task, and on the normal queue with the full history otherwise.
-func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.HistoryEvent, stickyQ string, msgs []*protocolpb.Message) (wtResult, *wtItem, error) {
+// task, and on the normal queue with the full history otherwise. Until a
+// worker takes it, the inputs that come go into it, as a Temporal server
+// writes them before the task's started event (wtBuild).
+func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (wtResult, *wtItem, error) {
 	token := fmt.Sprintf(`{"k":"wt","wf":%q,"run":%q,"e":%d,"a":%d,"n":%q}`,
-		r.wfID, r.runID, started.EventId, r.wtAttempt, uuid.NewString()[:8])
+		r.wfID, r.runID, b.started.EventId, r.wtAttempt, uuid.NewString()[:8])
 	it := &wtItem{
-		token: token, runID: r.runID, started: started, full: full,
+		token: token, runID: r.runID, started: b.started, full: r.full(b),
 		taken: make(chan struct{}), result: make(chan wtResult), gone: make(chan struct{}),
-		origScheduled: r.origScheduled,
+		takeReq: make(chan takeRequest), origScheduled: r.origScheduled, speculative: b.speculative,
 		resp: &workflowservice.PollWorkflowTaskQueueResponse{
 			TaskToken:                  []byte(token),
 			WorkflowExecution:          &commonpb.WorkflowExecution{WorkflowId: r.wfID, RunId: r.runID},
 			WorkflowType:               r.attrs.GetWorkflowType(),
 			PreviousStartedEventId:     r.lastStarted,
-			StartedEventId:             started.EventId,
+			StartedEventId:             b.started.EventId,
 			Attempt:                    r.wtAttempt,
 			WorkflowExecutionTaskQueue: &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-			ScheduledTime:              started.EventTime,
+			ScheduledTime:              b.sched.GetEventTime(),
 			Messages:                   msgs,
 		},
 	}
-	q, kind, events := r.queue, "full", full
-	if stickyQ != "" {
+	q, kind, partial := r.queue, "full", stickyQ != ""
+	if partial {
 		q, kind = stickyQ, "partial"
-		for i, e := range full {
-			if e.EventId > r.lastStarted {
-				events = full[i:]
-				break
-			}
-		}
 	}
+	events := r.taskEvents(it.full, partial)
 	it.resp.History = &historypb.History{Events: events}
 	r.f.addWT(it)
 	// The task is out of flight once it has an outcome. Its gone stays
@@ -1070,20 +1132,45 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 	queue.push(it)
 	defer func() { queue.remove(it) }()
 	r.log.Info("workflow task", "k", r.k+1, "attempt", r.wtAttempt, "history", kind, "events", len(events),
-		"first", events[0].EventId, "previous_started", r.lastStarted, "started", started.EventId, "queue", q)
+		"first", events[0].EventId, "previous_started", r.lastStarted, "started", b.started.EventId, "queue", q)
 
 	var stickyC, timeoutC, deadlineC <-chan time.Time
-	if kind == "partial" {
-		t := time.NewTimer(stickyScheduleToStart)
-		defer t.Stop()
-		stickyC = t.C
+	var stickyTimer *time.Timer
+	if partial {
+		stickyTimer = time.NewTimer(stickyScheduleToStart)
+		defer stickyTimer.Stop()
+		stickyC = stickyTimer.C
 	}
 	if !r.deadline.IsZero() {
 		t := time.NewTimer(time.Until(r.deadline))
 		defer t.Stop()
 		deadlineC = t.C
 	}
-	taken := it.taken
+	// While no worker has the task, activity outcomes, timers and inbox
+	// messages go into it; once one has it, they wait for the next task.
+	taken, takeC, doneC := it.taken, it.takeReq, r.done
+	var wakeC <-chan struct{} // an inbox message was published in this process
+	if r.local != nil {
+		wakeC = r.local.wake
+	}
+	var timerC <-chan time.Time
+	var lateTimer *time.Timer
+	armTimer := func() {
+		if lateTimer != nil {
+			lateTimer.Stop()
+		}
+		timerC = nil
+		if at, ok := r.nextTimer(); ok && takeC != nil {
+			lateTimer = time.NewTimer(time.Until(at))
+			timerC = lateTimer.C
+		}
+	}
+	defer func() {
+		if lateTimer != nil {
+			lateTimer.Stop()
+		}
+	}()
+	armTimer()
 	tick := time.NewTicker(r.f.opts.PollInterval)
 	defer tick.Stop()
 	var timeoutTimer *time.Timer
@@ -1092,12 +1179,74 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 			timeoutTimer.Stop()
 		}
 	}()
+	onTaken := func() {
+		if timeoutTimer != nil {
+			return
+		}
+		taken, takeC, doneC, timerC, stickyC = nil, nil, nil, nil, nil
+		if !r.f.speculativeWT(it) {
+			wakeC = nil
+		}
+		timeoutTimer = time.NewTimer(r.wtTimeout())
+		timeoutC = timeoutTimer.C
+	}
+	// A speculative task that a worker has becomes a normal one when an
+	// input comes, which waits for the next task: a Temporal server writes
+	// the task's events then.
+	unspeculate := func() error {
+		if !r.f.speculativeWT(it) {
+			wakeC = nil
+			return nil
+		}
+		n, err := r.newInputs(false)
+		if err != nil || n == 0 {
+			return err
+		}
+		r.f.mu.Lock()
+		it.speculative = false
+		r.f.mu.Unlock()
+		wakeC = nil
+		return nil
+	}
 	for {
 		select {
+		case tr := <-takeC:
+			// A worker polled the task: what came meanwhile goes in first.
+			if err := r.lateInputs(it, b, partial); err != nil {
+				return wtResult{}, it, err
+			}
+			if err := r.takeTask(it, b, partial, tr); err != nil {
+				return wtResult{}, it, err
+			}
+			close(tr.done)
+			onTaken()
 		case <-taken:
-			taken, stickyC = nil, nil
-			timeoutTimer = time.NewTimer(r.wtTimeout())
-			timeoutC = timeoutTimer.C
+			onTaken()
+		case d := <-doneC:
+			in, err := r.onDone(d)
+			if err == nil && len(in) > 0 {
+				err = r.addLate(it, b, partial, in)
+			}
+			if err != nil {
+				return wtResult{}, it, err
+			}
+		case <-timerC:
+			if due := r.dueTimers(); len(due) > 0 {
+				if err := r.addLate(it, b, partial, due); err != nil {
+					return wtResult{}, it, err
+				}
+			}
+			armTimer()
+		case <-wakeC:
+			var err error
+			if takeC != nil {
+				err = r.lateInputs(it, b, partial)
+			} else {
+				err = unspeculate()
+			}
+			if err != nil {
+				return wtResult{}, it, err
+			}
 		case res := <-it.result:
 			return res, it, nil
 		case <-timeoutC:
@@ -1118,19 +1267,168 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 			// goes to the normal queue with the full history.
 			if queue.remove(it) {
 				r.f.forgetSticky(r.runID)
-				it.resp.History = &historypb.History{Events: full}
+				partial = false
+				r.f.mu.Lock()
+				it.resp.History = &historypb.History{Events: it.full}
+				r.f.mu.Unlock()
 				queue = r.f.wtQueue(r.queue)
 				queue.push(it)
 				r.log.Info("sticky queue not polled: full history to the normal queue", "queue", q)
+			} else if takeC != nil {
+				// A poll has it and may put it back (handOver): look again.
+				stickyTimer.Reset(time.Second)
 			}
 		case <-tick.C:
 			if err := r.checkRunning(); err != nil {
+				return wtResult{}, it, err
+			}
+			var err error
+			switch {
+			case takeC != nil:
+				err = r.lateInputs(it, b, partial)
+				armTimer()
+			case wakeC != nil:
+				err = unspeculate()
+			}
+			if err != nil {
 				return wtResult{}, it, err
 			}
 		case <-r.ctx.Done():
 			return wtResult{}, it, fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
 		}
 	}
+}
+
+// taskEvents is the history a task hands out: on the sticky queue, the
+// events after the started event of the last completed task.
+func (r *run) taskEvents(full []*historypb.HistoryEvent, partial bool) []*historypb.HistoryEvent {
+	if partial {
+		for i, e := range full {
+			if e.EventId > r.lastStarted {
+				return full[i:]
+			}
+		}
+	}
+	return full
+}
+
+// lateInputs puts the inputs there are now into the task, which no worker
+// has taken yet: updates admitted meanwhile go out with it too.
+func (r *run) lateInputs(it *wtItem, b *wtBuild, partial bool) error {
+	admitted := len(r.admitted)
+	inputs, err := r.inputsNow()
+	if len(inputs) > 0 || len(r.admitted) != admitted {
+		if lerr := r.addLate(it, b, partial, inputs); err == nil {
+			err = lerr
+		}
+	}
+	return err
+}
+
+// addLate adds inputs that came before a worker took the task (wtBuild).
+func (r *run) addLate(it *wtItem, b *wtBuild, partial bool, inputs []*historypb.HistoryEvent) error {
+	b.late = append(b.late, inputs...)
+	r.layout(b)
+	msgs, err := r.updateMessages(b.started.EventId)
+	if err != nil {
+		return err
+	}
+	full := r.full(b)
+	r.f.mu.Lock()
+	it.full, it.started, it.speculative = full, b.started, b.speculative && len(b.late) == 0
+	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
+	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
+	r.f.mu.Unlock()
+	if len(inputs) > 0 {
+		r.log.Info("inputs came before a worker took the task: it carries them", "inputs", len(inputs), "started", b.started.EventId)
+	}
+	return nil
+}
+
+// takeTask hands the task to the worker that polled it. As a Temporal
+// server does when the task starts (AddWorkflowTaskStartedEvent), a
+// transient attempt that late inputs reached becomes a normal attempt 1
+// whose scheduled event is written now, after them, and names the queue the
+// worker polled; the task keeps its scheduled time.
+func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) error {
+	now := timestamppb.New(time.Now().UTC())
+	if !b.afterLate || len(b.late) == 0 || r.wtAttempt == 1 {
+		r.f.takeAt(it, tr.identity, tr.tq.GetName(), now)
+		return nil
+	}
+	r.log.Info("inputs came while a retry waited: the worker gets attempt 1", "attempt", r.wtAttempt, "inputs", len(b.late))
+	r.wtAttempt = 1
+	r.shareTaskState()
+	sched := proto.Clone(b.sched).(*historypb.HistoryEvent)
+	sched.EventTime = now
+	a := sched.GetWorkflowTaskScheduledEventAttributes()
+	a.Attempt, a.TaskQueue = 1, tr.tq
+	b.sched = sched
+	r.layout(b)
+	msgs, err := r.updateMessages(b.started.EventId)
+	if err != nil {
+		return err
+	}
+	full := r.full(b)
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	it.full, it.started = full, b.started
+	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
+	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
+	it.resp.Attempt = 1
+	it.takeLocked(tr.identity, tr.tq.GetName(), now)
+	return nil
+}
+
+// inputsNow takes the inputs there are now: activity outcomes, timers that
+// are due, and the inbox's messages.
+func (r *run) inputsNow() ([]*historypb.HistoryEvent, error) {
+	var inputs []*historypb.HistoryEvent
+	// A Receive that completed while the run was suspended, or before the
+	// process stopped, comes first: it arrived before anything seen now.
+	for {
+		if _, ok := r.ctx.GetCachedResult(receiveID(r.receives + 1)); !ok {
+			break
+		}
+		msg, timedOut, err := r.receive()
+		if err != nil {
+			return inputs, err
+		}
+		if !timedOut {
+			in, err := r.take(*msg)
+			inputs = append(inputs, in...)
+			if err != nil {
+				return inputs, err
+			}
+		}
+	}
+	for more := true; more; {
+		select {
+		case d := <-r.done:
+			in, err := r.onDone(d)
+			if err != nil {
+				return inputs, err
+			}
+			inputs = append(inputs, in...)
+		default:
+			more = false
+		}
+	}
+	inputs = append(inputs, r.dueTimers()...)
+	in, err := r.drainInbox()
+	return append(inputs, in...), err
+}
+
+// nextTimer is when the first timer that has not fired fires.
+func (r *run) nextTimer() (time.Time, bool) {
+	var first time.Time
+	found := false
+	for _, t := range r.timers {
+		if !t.fired && (!found || t.deadline.Before(first)) {
+			first, found = t.deadline, true
+		}
+	}
+	return first, found
 }
 
 // rewait waits for another response to a task whose response the server
@@ -1718,38 +2016,8 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		return nil, err
 	}
 	for {
-		// A Receive that completed while the run was suspended, or before
-		// the process stopped, comes first: it arrived before anything
-		// seen now.
-		if _, ok := r.ctx.GetCachedResult(receiveID(r.receives + 1)); ok {
-			msg, timedOut, err := r.receive()
-			if err != nil {
-				return nil, err
-			}
-			if !timedOut {
-				in, err := r.take(*msg)
-				if err != nil {
-					return inputs, err
-				}
-				inputs = append(inputs, in...)
-			}
-			continue
-		}
 		// What is there now.
-		for more := true; more; {
-			select {
-			case d := <-r.done:
-				in, err := r.onDone(d)
-				if err != nil {
-					return nil, err
-				}
-				inputs = append(inputs, in...)
-			default:
-				more = false
-			}
-		}
-		inputs = append(inputs, r.dueTimers()...)
-		in, err := r.drainInbox()
+		in, err := r.inputsNow()
 		inputs = append(inputs, in...)
 		if err != nil {
 			return inputs, err
