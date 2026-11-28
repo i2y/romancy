@@ -15,6 +15,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/i2y/romancy"
 	"github.com/i2y/romancy/internal/storage"
@@ -760,15 +762,33 @@ type badCommand struct {
 	msg       string
 	terminate bool
 	// drop: the server refuses the task with msg alone and records
-	// nothing; the task times out (an invalid command sequence).
+	// nothing; the task stays started until it times out (an invalid
+	// command sequence, a wrapped validator error).
 	drop bool
 	// answer is what a dropped refusal answers with; nil is
 	// InvalidArgument msg. A namespace lookup failure answers NotFound,
-	// as the server returns namespaceRegistry.GetNamespace's error.
+	// as the server returns namespaceRegistry.GetNamespace's error, and a
+	// wrapped validator error answers Unknown (serverAnswer).
 	answer error
 }
 
 func (e *badCommand) Error() string { return e.msg }
+
+// serverAnswer is what a worker hears for an error a Temporal server's
+// history handler returns as it is: a service error keeps its code, and any
+// other error crosses the history service's gRPC boundary as Unknown with
+// its message (which the frontend then masks).
+func serverAnswer(err error) error {
+	if _, ok := err.(serviceerror.ServiceError); ok {
+		return err
+	}
+	return status.Error(codes.Unknown, err.Error())
+}
+
+// taskAnswer is a refusal the worker hears as it is.
+type taskAnswer struct{ err error }
+
+func (a taskAnswer) Error() string { return a.err.Error() }
 
 func badCommandf(cause enumspb.WorkflowTaskFailedCause, format string, a ...any) error {
 	return &badCommand{cause: cause, msg: fmt.Sprintf(format, a...)}

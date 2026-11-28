@@ -669,7 +669,10 @@ func (r *run) workflowTask() (err error) {
 			return err
 		}
 	}
-	res, err := r.dispatch(full, started, stickyQ, msgs)
+	res, it, err := r.dispatch(full, started, stickyQ, msgs)
+	// The task ends when this function returns, after the worker's answer:
+	// a response for it then finds nothing.
+	defer r.f.endWT(it)
 	if err != nil {
 		if errors.Is(err, errRunTimedOut) {
 			// The run timed out while the worker had the task: the task's
@@ -716,92 +719,113 @@ func (r *run) workflowTask() (err error) {
 		retryLater()
 		return nil
 	}
-	switch {
-	case res.completed != nil:
-		c := res.completed
-		done := newEvent(time.Now(), &historypb.WorkflowTaskCompletedEventAttributes{
-			ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
-			Identity: c.GetIdentity(),
-			// Deprecated in the API, but the SDK sends it and the server records it.
-			BinaryChecksum: c.GetBinaryChecksum(), //nolint:staticcheck
-			SdkMetadata:    c.GetSdkMetadata(), MeteringMetadata: c.GetMeteringMetadata(),
-		})
-		done.EventId = id
-		tm := r.taskMessages(c.GetMessages())
-		cmdEvents, closing, err := r.commandEvents(c, tm, done.EventId, done.EventTime.AsTime(), id+1)
-		if err != nil {
-			if errors.Is(err, romancy.ErrRunAborted) {
-				return err
-			}
-			var rerr error
-			refused, rerr = r.refuseTask(err, c, round, sched, started, id, answer, failTask, retryLater)
-			return rerr
-		}
-		sticky := ""
-		if !r.f.opts.NoSticky && closing == nil {
-			sticky = c.GetStickyAttributes().GetWorkerTaskQueue().GetName()
-		}
-		if speculative && len(c.GetCommands()) == 0 && len(cmdEvents) == 0 && !c.GetForceCreateNewWorkflowTask() {
-			n, err := r.newInputs(false)
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return r.dropSpeculative(sticky, &tm.out, res.reply)
-			}
-		}
-		unhandled := func() []*historypb.HistoryEvent {
-			ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
+	for {
+		switch {
+		case res.completed != nil:
+			c := res.completed
+			done := newEvent(time.Now(), &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
-				Cause:    enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
-				Failure:  serverFailure(refusal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, nil), false),
 				Identity: c.GetIdentity(),
+				// Deprecated in the API, but the SDK sends it and the server records it.
+				BinaryChecksum: c.GetBinaryChecksum(), //nolint:staticcheck
+				SdkMetadata:    c.GetSdkMetadata(), MeteringMetadata: c.GetMeteringMetadata(),
 			})
-			ev.EventId = id
-			return append(slices.Clone(round), ev)
-		}
-		var alt []*historypb.HistoryEvent
-		if closing != nil {
-			alt = unhandled()
-			n, err := r.newInputs(true)
+			done.EventId = id
+			tm := r.taskMessages(c.GetMessages())
+			cmdEvents, closing, err := r.commandEvents(c, tm, done.EventId, done.EventTime.AsTime(), id+1)
+			if err != nil {
+				if errors.Is(err, romancy.ErrRunAborted) {
+					return err
+				}
+				var dropped bool
+				var rerr error
+				refused, dropped, rerr = r.refuseTask(err, c, round, sched, started, id, failTask)
+				if !dropped {
+					return rerr
+				}
+				// The server dropped the response: the task stays started
+				// until it times out, and a response sent again (the SDK
+				// retries an Unknown answer) is handled again. The task
+				// takes responses again before the worker hears this one's
+				// answer.
+				r.f.rearmWT(it)
+				answer(refused)
+				refused = nil
+				if res, err = r.rewait(it, started.GetEventTime().AsTime()); err != nil {
+					if errors.Is(err, errRunTimedOut) {
+						_, err = r.endOn(err, round)
+					}
+					return err
+				}
+				ack = res.ack
+				continue
+			}
+			sticky := ""
+			if !r.f.opts.NoSticky && closing == nil {
+				sticky = c.GetStickyAttributes().GetWorkerTaskQueue().GetName()
+			}
+			if speculative && len(c.GetCommands()) == 0 && len(cmdEvents) == 0 && !c.GetForceCreateNewWorkflowTask() {
+				n, err := r.newInputs(false)
+				if err != nil {
+					return err
+				}
+				if n == 0 {
+					return r.dropSpeculative(sticky, &tm.out, res.reply)
+				}
+			}
+			unhandled := func() []*historypb.HistoryEvent {
+				ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
+					ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
+					Cause:    enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
+					Failure:  serverFailure(refusal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, nil), false),
+					Identity: c.GetIdentity(),
+				})
+				ev.EventId = id
+				return append(slices.Clone(round), ev)
+			}
+			var alt []*historypb.HistoryEvent
+			if closing != nil {
+				alt = unhandled()
+				n, err := r.newInputs(true)
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					// The server's rule: a task that closes the workflow while
+					// new events wait fails, and a new task delivers them.
+					r.log.Info("workflow task closed the workflow while new events waited: UNHANDLED_COMMAND", "new_inputs", n)
+					r.f.forgetSticky(r.runID)
+					refused = unhandledRefusal()
+					_, err := r.record(alt, "", nil, nil, nil)
+					return err
+				}
+			}
+			round = append(round, done)
+			round = append(round, cmdEvents...)
+			closed, err := r.record(round, sticky, closing, alt, &tm.out)
 			if err != nil {
 				return err
 			}
-			if n > 0 {
-				// The server's rule: a task that closes the workflow while
-				// new events wait fails, and a new task delivers them.
-				r.log.Info("workflow task closed the workflow while new events waited: UNHANDLED_COMMAND", "new_inputs", n)
+			if closing != nil && !closed {
+				// A message reached the inbox before the round was recorded.
 				r.f.forgetSticky(r.runID)
 				refused = unhandledRefusal()
-				_, err := r.record(alt, "", nil, nil, nil)
-				return err
+				return nil
 			}
+			if sticky != "" {
+				r.f.setSticky(r.runID, sticky, started.EventId)
+			}
+			r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask()
+			r.effects()
+		case res.failed != nil:
+			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
+				"failure", res.failed.GetFailure().GetMessage())
+			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity())
+		case res.timedOut:
+			return r.taskTimedOut(round, sched, started, id, retryLater)
 		}
-		round = append(round, done)
-		round = append(round, cmdEvents...)
-		closed, err := r.record(round, sticky, closing, alt, &tm.out)
-		if err != nil {
-			return err
-		}
-		if closing != nil && !closed {
-			// A message reached the inbox before the round was recorded.
-			r.f.forgetSticky(r.runID)
-			refused = unhandledRefusal()
-			return nil
-		}
-		if sticky != "" {
-			r.f.setSticky(r.runID, sticky, started.EventId)
-		}
-		r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask()
-		r.effects()
-	case res.failed != nil:
-		r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
-			"failure", res.failed.GetFailure().GetMessage())
-		return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity())
-	case res.timedOut:
-		return r.taskTimedOut(round, sched, started, id, retryLater)
+		return nil
 	}
-	return nil
 }
 
 // taskTimedOut records a workflow task that timed out: the first attempt's
@@ -825,14 +849,14 @@ func (r *run) taskTimedOut(round []*historypb.HistoryEvent, sched, started *hist
 // refuseTask handles a completed workflow task whose commands the server
 // refuses, as a Temporal server's RespondWorkflowTaskCompleted does: the
 // worker hears InvalidArgument. The first attempt fails with a server
-// failure, and a command over a size limit terminates the workflow too; a
+// failure, and a command over a size limit terminates the workflow too. A
 // later attempt, and a task the server refuses outright (an invalid
-// command sequence), records nothing and times out. It returns what the
-// worker hears.
+// command sequence, a wrapped validator error), records nothing: dropped,
+// the task stays started. It returns what the worker hears.
 func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskCompletedRequest, round []*historypb.HistoryEvent,
-	sched, started *historypb.HistoryEvent, id int64, answer func(error),
-	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string) error, retryLater func(),
-) (refused, _ error) {
+	sched, started *historypb.HistoryEvent, id int64,
+	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string) error,
+) (refused error, dropped bool, _ error) {
 	cause, terminate, drop, reason := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false, false, err
 	var bad *badCommand
 	if errors.As(err, &bad) {
@@ -848,20 +872,15 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	r.log.Warn("workflow task completed with a command that is refused", "attempt", r.wtAttempt, "error", msg, "terminate", terminate)
 	refused = serviceerror.NewInvalidArgument(msg)
 	if bad != nil && bad.answer != nil {
-		refused = bad.answer
+		refused = taskAnswer{bad.answer}
 	}
+	// The server's "drop this workflow task if it keeps failing" for a
+	// later attempt, before it fails or terminates anything.
 	if drop || (r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND) {
-		answer(refused)
-		if err := r.holdTask(started.GetEventTime().AsTime()); err != nil {
-			if errors.Is(err, errRunTimedOut) {
-				_, err = r.endOn(err, round)
-			}
-			return refused, err
-		}
-		return refused, r.taskTimedOut(round, sched, started, id, retryLater)
+		return refused, true, nil
 	}
 	if !terminate {
-		return refused, failTask(cause, serverFailure(msg, false), c.GetIdentity())
+		return refused, false, failTask(cause, serverFailure(msg, false), c.GetIdentity())
 	}
 	failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 		ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
@@ -872,7 +891,7 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	// server flushes its buffered events before it terminates.
 	inputs, err := r.collect(time.Now(), false)
 	if err != nil && !errors.Is(err, errRunTimedOut) {
-		return refused, err
+		return refused, false, err
 	}
 	events := append(append(round, failed), r.numbered(inputs, id+1)...)
 	term := newEvent(failed.GetEventTime().AsTime(), &historypb.WorkflowExecutionTerminatedEventAttributes{
@@ -881,7 +900,7 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	term.EventId = id + 1 + int64(len(inputs))
 	r.f.forgetSticky(r.runID)
 	_, err = r.record(append(events, term), "", &closeSpec{Status: statusTerminated}, nil, nil)
-	return refused, err
+	return refused, false, err
 }
 
 // unhandledRefusal is what the worker hears when its task closed the
@@ -961,7 +980,7 @@ func (r *run) dropSpeculative(sticky string, u *roundUpdates, reply *workflowser
 // dispatch puts the task on the worker's sticky queue with the events it
 // has not seen when the worker of this process completed the previous
 // task, and on the normal queue with the full history otherwise.
-func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.HistoryEvent, stickyQ string, msgs []*protocolpb.Message) (wtResult, error) {
+func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.HistoryEvent, stickyQ string, msgs []*protocolpb.Message) (wtResult, *wtItem, error) {
 	token := fmt.Sprintf(`{"k":"wt","wf":%q,"run":%q,"e":%d,"a":%d,"n":%q}`,
 		r.wfID, r.runID, started.EventId, r.wtAttempt, uuid.NewString()[:8])
 	it := &wtItem{
@@ -991,8 +1010,10 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 	}
 	it.resp.History = &historypb.History{Events: events}
 	r.f.addWT(it)
+	// The task is out of flight once it has an outcome. Its gone stays
+	// open: the caller ends the task (endWT), after it may have taken it
+	// back for another response (rearmWT, rewait).
 	defer r.f.dropWT(it)
-	defer close(it.gone)
 	queue := r.f.wtQueue(q)
 	queue.push(it)
 	defer func() { queue.remove(it) }()
@@ -1026,20 +1047,20 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 			timeoutTimer = time.NewTimer(r.wtTimeout())
 			timeoutC = timeoutTimer.C
 		case res := <-it.result:
-			return res, nil
+			return res, it, nil
 		case <-timeoutC:
 			if r.f.claimWT(it.resp.TaskToken) == nil {
 				// A response claimed the task just now: take it.
 				timeoutC = nil
 				continue
 			}
-			return wtResult{timedOut: true}, nil // a late response finds nothing
+			return wtResult{timedOut: true}, it, nil // a late response finds nothing
 		case <-deadlineC:
 			if r.f.claimWT(it.resp.TaskToken) == nil {
 				deadlineC = nil // a response claimed the task just now: take it
 				continue
 			}
-			return wtResult{}, errRunTimedOut
+			return wtResult{}, it, errRunTimedOut
 		case <-stickyC:
 			// Nobody polls the sticky queue: its worker is gone. The task
 			// goes to the normal queue with the full history.
@@ -1052,20 +1073,23 @@ func (r *run) dispatch(full []*historypb.HistoryEvent, started *historypb.Histor
 			}
 		case <-tick.C:
 			if err := r.checkRunning(); err != nil {
-				return wtResult{}, err
+				return wtResult{}, it, err
 			}
 		case <-r.ctx.Done():
-			return wtResult{}, fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
+			return wtResult{}, it, fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
 		}
 	}
 }
 
-// holdTask keeps a task whose response the server dropped (a refused
-// command on a later attempt) until it times out, as a Temporal server
-// does: the next attempt goes out then.
-func (r *run) holdTask(startedAt time.Time) error {
+// rewait waits for another response to a task whose response the server
+// dropped (rearmWT took it back): the task stays started, as on a Temporal
+// server, until it times out (startedAt plus the task timeout) or the run's
+// deadline passes.
+func (r *run) rewait(it *wtItem, startedAt time.Time) (wtResult, error) {
+	defer r.f.dropWT(it)
 	timeout := time.NewTimer(time.Until(startedAt.Add(r.wtTimeout())))
 	defer timeout.Stop()
+	timeoutC := timeout.C
 	var deadlineC <-chan time.Time
 	if !r.deadline.IsZero() {
 		t := time.NewTimer(time.Until(r.deadline))
@@ -1076,16 +1100,26 @@ func (r *run) holdTask(startedAt time.Time) error {
 	defer tick.Stop()
 	for {
 		select {
-		case <-timeout.C:
-			return nil
+		case res := <-it.result:
+			return res, nil
+		case <-timeoutC:
+			if r.f.claimWT(it.resp.TaskToken) == nil {
+				timeoutC = nil // a response claimed the task just now: take it
+				continue
+			}
+			return wtResult{timedOut: true}, nil
 		case <-deadlineC:
-			return errRunTimedOut
+			if r.f.claimWT(it.resp.TaskToken) == nil {
+				deadlineC = nil // a response claimed the task just now: take it
+				continue
+			}
+			return wtResult{}, errRunTimedOut
 		case <-tick.C:
 			if err := r.checkRunning(); err != nil {
-				return err
+				return wtResult{}, err
 			}
 		case <-r.ctx.Done():
-			return fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
+			return wtResult{}, fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
 		}
 	}
 }

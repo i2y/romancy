@@ -8,15 +8,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/i2y/romancy/temporalcompat"
@@ -346,12 +350,13 @@ func TestRefusedCommands(t *testing.T) {
 // answers the namespace lookup's NotFound the same way.
 func TestDroppedRefusals(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t, func(worker.Registry) {})
+	// The wrapped errors' texts, unmasked (TestDroppedRefusalIsMasked).
+	e := newEnvWith(t, func(o *temporalcompat.Options) { o.ShowInternalErrorDetails = true }, worker.Options{}, func(worker.Registry) {})
 	h := newHandWorker(t, e)
 
 	// wrapped: the validator's fmt.Errorf-wrapped error is no
-	// *serviceerror.InvalidArgument, so the server records nothing and
-	// the task times out.
+	// *serviceerror.InvalidArgument, so the server records nothing, the
+	// task times out, and the worker hears Unknown with its text.
 	wrapped := func(t *testing.T, id string, bad *commandpb.Command, want string) {
 		t.Helper()
 		run := startWorkflow(t, e, client.StartWorkflowOptions{
@@ -360,9 +365,8 @@ func TestDroppedRefusals(t *testing.T) {
 		first := h.poll(1)
 		polledAt := time.Now()
 		err := h.complete(first, bad)
-		var invalid *serviceerror.InvalidArgument
-		if !errors.As(err, &invalid) || !strings.HasPrefix(invalid.Message, want) {
-			t.Fatalf("%s: %v (%T), want InvalidArgument %q...", id, err, err, want)
+		if _, ok := err.(serviceerror.ServiceError); ok || status.Code(err) != codes.Unknown || !strings.HasPrefix(err.Error(), want) {
+			t.Fatalf("%s: %v (%T), want Unknown %q...", id, err, err, want)
 		}
 		second := h.poll(2)
 		if waited := time.Since(polledAt); waited < 900*time.Millisecond {
@@ -384,10 +388,7 @@ func TestDroppedRefusals(t *testing.T) {
 	}
 
 	t.Run("wrapped task queue error", func(t *testing.T) {
-		bad := scheduleActivityCommand("a1", nil)
-		bad.GetScheduleActivityTaskCommandAttributes().TaskQueue = &taskqueuepb.TaskQueue{Name: "/_sys/reserved"}
-		wrapped(t, "dropped-task-queue", bad,
-			"invalid TaskQueue on ScheduleActivityTaskCommand: task queue name cannot start with reserved prefix /_sys/. ActivityId=a1 ActivityType=hand-activity")
+		wrapped(t, "dropped-task-queue", reservedQueueCommand(), reservedQueueRefusal)
 	})
 
 	t.Run("wrapped search attribute error on a child", func(t *testing.T) {
@@ -748,6 +749,82 @@ func timerEvents(t *testing.T, e *env, wfID, runID string) (startedID, canceledS
 		}
 	}
 	return startedID, canceledStartedID, fired
+}
+
+// requireUnknownMessage: an Unknown gRPC status, which the SDK's client
+// turns into a plain error with the status message.
+func requireUnknownMessage(t *testing.T, what string, err error, want string) {
+	t.Helper()
+	if _, ok := err.(serviceerror.ServiceError); ok || err == nil || status.Code(err) != codes.Unknown || err.Error() != want {
+		t.Fatalf("%s: %v (%T), want Unknown %q", what, err, err, want)
+	}
+}
+
+const reservedQueueRefusal = "invalid TaskQueue on ScheduleActivityTaskCommand: task queue name cannot start with reserved prefix /_sys/. ActivityId=a1 ActivityType=hand-activity"
+
+func reservedQueueCommand() *commandpb.Command {
+	bad := scheduleActivityCommand("a1", nil)
+	bad.GetScheduleActivityTaskCommandAttributes().TaskQueue = &taskqueuepb.TaskQueue{Name: "/_sys/reserved"}
+	return bad
+}
+
+// TestDroppedRefusalIsMasked: a Temporal server's frontend masks the
+// Unknown answer of a dropped refusal (frontend.maskInternalErrorDetails is
+// on by default), with the hash of the original message.
+func TestDroppedRefusalIsMasked(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "dropped-masked", TaskQueue: idleTaskQueue}, "dropped-row-workflow")
+	want := fmt.Sprintf("something went wrong, please retry (%08x)", farm.Fingerprint32([]byte(reservedQueueRefusal)))
+	requireUnknownMessage(t, "masked refusal", h.complete(h.poll(1), reservedQueueCommand()), want)
+	if err := e.client.TerminateWorkflow(h.ctx, run.GetID(), "", "done"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+}
+
+// TestDroppedTaskStaysStarted: a task whose response the server dropped
+// stays started until it times out, as on a Temporal server: a response
+// sent again is handled again (and refused again), a history read ends with
+// the task's started event, and a failure the worker reports fails the
+// task at once.
+func TestDroppedTaskStaysStarted(t *testing.T) {
+	t.Parallel()
+	e := newEnvWith(t, func(o *temporalcompat.Options) { o.ShowInternalErrorDetails = true }, worker.Options{}, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	run := startWorkflow(t, e, client.StartWorkflowOptions{
+		ID: "dropped-stays-started", TaskQueue: idleTaskQueue, WorkflowTaskTimeout: 10 * time.Second,
+	}, "dropped-row-workflow")
+	wt := h.poll(1)
+	for i := range 3 { // the response, and the same response sent twice more
+		requireUnknownMessage(t, fmt.Sprintf("response %d", i+1), h.complete(wt, reservedQueueCommand()), reservedQueueRefusal)
+	}
+	events := collectHistory(t, e.client, run.GetID(), run.GetRunID())
+	if last := events[len(events)-1]; last.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+		t.Fatalf("history ends with %v, want the dropped task's WorkflowTaskStarted", last.GetEventType())
+	}
+	if _, err := h.ws.RespondWorkflowTaskFailed(h.ctx, &workflowservice.RespondWorkflowTaskFailedRequest{
+		Namespace: temporalcompat.Namespace, TaskToken: wt.GetTaskToken(), Identity: handIdentity,
+		Cause:   enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+		Failure: &failurepb.Failure{Message: "gave up"},
+	}); err != nil {
+		t.Fatalf("fail the dropped task: %v", err)
+	}
+	failedAt := time.Now()
+	second := h.poll(2)
+	if waited := time.Since(failedAt); waited > 5*time.Second {
+		t.Fatalf("attempt 2 went out %v after the failure, want at once (the task timeout is 10s)", waited)
+	}
+	if cause := lastTaskFailedCause(t, e, run.GetID(), run.GetRunID()); cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE {
+		t.Fatalf("workflow task failed with %v, want WORKFLOW_WORKER_UNHANDLED_FAILURE", cause)
+	}
+	requireNotFoundMessage(t, "the failed task's token", h.complete(wt, completeCommand(nil)), "")
+	if err := h.complete(second, completeCommand(nil)); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if err := getWorkflowResult(t, run, nil); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
 }
 
 // TestCancelTimerDueWhileTaskRan: a timer that came due while the workflow

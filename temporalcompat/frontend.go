@@ -21,6 +21,7 @@ package temporalcompat
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"slices"
@@ -28,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -36,8 +38,10 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -122,6 +126,12 @@ type Options struct {
 	// InvalidArgument, and a workflow's signal command fails with
 	// SIGNAL_COUNT_LIMIT_EXCEEDED.
 	MaximumSignalsPerExecution int
+	// ShowInternalErrorDetails returns Unknown and Internal errors as they
+	// are. A Temporal server's frontend.maskInternalErrorDetails is on by
+	// default: such an error of a request that names a namespace reaches
+	// the client as "something went wrong, please retry (<hash>)", and the
+	// frontend logs the original with the same hash.
+	ShowInternalErrorDetails bool
 }
 
 // Frontend is the in-process WorkflowService.
@@ -299,10 +309,10 @@ func (f *Frontend) Start() {
 	f.lis = bufconn.Listen(8 << 20)
 	// Handlers return serviceerror values; the SDK reads their gRPC status
 	// (NotFound, AlreadyStarted, ...), as a Temporal server sends it.
-	f.srv = grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	f.srv = grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		resp, err := h(ctx, req)
 		if err != nil {
-			return nil, serviceerror.ToStatus(err).Err()
+			return nil, f.maskError(req, info.FullMethod, err)
 		}
 		return resp, nil
 	}))
@@ -313,6 +323,29 @@ func (f *Frontend) Start() {
 	healthcheck.SetServingStatus("temporal.api.workflowservice.v1.WorkflowService", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(f.srv, healthcheck)
 	go func() { _ = f.srv.Serve(f.lis) }()
+}
+
+// errorFrontendMasked is the server's errorFrontendMasked.
+const errorFrontendMasked = "something went wrong, please retry"
+
+// maskError is a handler's error as the client hears it: its gRPC status,
+// and for an Unknown or Internal error of a request that names a namespace
+// the server's MaskInternalErrorDetailsInterceptor: a neutral message with
+// the hash of the original (common.ErrorHash of the message the frontend
+// got), which is logged.
+func (f *Frontend) maskError(req any, method string, err error) error {
+	st := serviceerror.ToStatus(err)
+	if f.opts.ShowInternalErrorDetails || (st.Code() != codes.Unknown && st.Code() != codes.Internal) {
+		return st.Err()
+	}
+	named, ok := req.(interface{ GetNamespace() string })
+	if !ok || named.GetNamespace() == "" {
+		return st.Err()
+	}
+	hash := fmt.Sprintf("%08x", farm.Fingerprint32([]byte(st.Message())))
+	f.log.Error("masked service failures", "operation", method, "namespace", named.GetNamespace(),
+		"hash", hash, "grpc_code", st.Code().String(), "error", st.Message())
+	return status.New(st.Code(), fmt.Sprintf("%s (%s)", errorFrontendMasked, hash)).Err()
 }
 
 // Serve serves the frontend's gRPC services on lis (for example a TCP
@@ -550,6 +583,21 @@ func (f *Frontend) dropWT(it *wtItem) {
 	if f.inflight[it.runID] == it {
 		delete(f.inflight, it.runID)
 	}
+	f.mu.Unlock()
+}
+
+// endWT ends a task: a response for it finds nothing from now on.
+func (f *Frontend) endWT(it *wtItem) {
+	f.dropWT(it)
+	close(it.gone)
+}
+
+// rearmWT puts back a task whose response the server dropped: it takes
+// another response, and it is in flight again for history reads.
+func (f *Frontend) rearmWT(it *wtItem) {
+	f.mu.Lock()
+	f.wts[it.token] = it
+	f.inflight[it.runID] = it
 	f.mu.Unlock()
 }
 

@@ -227,11 +227,9 @@ func respond[T acked](ctx context.Context, ch chan<- T, gone <-chan struct{}, re
 		if errors.As(err, &refused) {
 			return refused // the server refused the response: a workflow task's command
 		}
-		var nsNotFound *serviceerror.NamespaceNotFound
-		if errors.As(err, &nsNotFound) {
-			// The server answers a dropped refusal with the namespace
-			// lookup's error as it is (namespaceRegistry.GetNamespace).
-			return nsNotFound
+		var answered taskAnswer
+		if errors.As(err, &answered) {
+			return answered.err // a dropped refusal's own answer (badCommand.answer)
 		}
 		if err != nil {
 			return serviceerror.NewNotFound(what + " not recorded: " + err.Error())

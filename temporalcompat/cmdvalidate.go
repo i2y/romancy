@@ -23,7 +23,8 @@ import (
 // validateCommandAttr is the server's failWorkflowTaskOnInvalidArgument:
 // only an error whose dynamic type is *serviceerror.InvalidArgument fails
 // the workflow task. A fmt.Errorf-wrapped error is returned from the
-// server's command handling as it is, so nothing is recorded here either.
+// server's command handling as it is, so nothing is recorded here either,
+// and the worker hears it as the server answers it (serverAnswer).
 func validateCommandAttr(cause enumspb.WorkflowTaskFailedCause, err error) error {
 	if err == nil {
 		return nil
@@ -31,7 +32,7 @@ func validateCommandAttr(cause enumspb.WorkflowTaskFailedCause, err error) error
 	if invalid, ok := err.(*serviceerror.InvalidArgument); ok {
 		return &badCommand{cause: cause, msg: invalid.Error()}
 	}
-	return &badCommand{drop: true, msg: err.Error()}
+	return &badCommand{drop: true, msg: err.Error(), answer: serverAnswer(err)}
 }
 
 // mutableStateCallerError is the server's MutableStateImpl.createCallerError
