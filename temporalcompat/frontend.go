@@ -122,6 +122,10 @@ type Frontend struct {
 	parentCloseAct *romancy.Activity[parentCloseIn, struct{}]
 	// The step of a schedule's instance (schedules.go).
 	schedStepAct *romancy.Activity[schedStepIn, schedStepOut]
+	// The step of a batch job's instance (batch.go). Unlike the other
+	// kernel activities it is not transactional: every operation it applies
+	// has its own transaction through the operation's RPC handler.
+	batchStepAct *romancy.Activity[batchStepIn, batchStepOut]
 
 	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
 }
@@ -215,11 +219,15 @@ func New(app *romancy.App, opts Options) *Frontend {
 		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry))
 	f.schedStepAct = romancy.DefineActivity("temporal_schedule_step", f.scheduleStep,
 		romancy.WithRetryPolicy[schedStepIn, schedStepOut](kernelRetry))
+	f.batchStepAct = romancy.DefineActivity("temporal_batch_step", f.batchStep,
+		romancy.WithRetryPolicy[batchStepIn, batchStepOut](kernelRetry),
+		romancy.WithTransactional[batchStepIn, batchStepOut](false))
 	for _, q := range opts.TaskQueues {
 		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
 	}
-	// Every process runs schedules, whatever its task queues.
+	// Every process runs schedules and batch jobs, whatever its task queues.
 	romancy.RegisterWorkflow(app, romancy.DefineWorkflow(scheduleWorkflowName, f.runSchedule))
+	romancy.RegisterWorkflow(app, romancy.DefineWorkflow(batchWorkflowName, f.runBatch))
 	return f
 }
 
