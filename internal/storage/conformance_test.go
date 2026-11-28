@@ -516,7 +516,7 @@ func TestStorage_FencedAppendOrdersSteal(t *testing.T) {
 // working after the cursor message is gone.
 func TestStorage_CursorReads(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, ctx context.Context, s *testDB) {
-		var ids []int64
+		ids := make([]int64, 0, 3)
 		for _, v := range []string{`"a"`, `"b"`, `"c"`} {
 			id, err := s.PublishToChannel(ctx, "cur", []byte(v), nil)
 			if err != nil {

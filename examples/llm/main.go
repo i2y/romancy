@@ -96,11 +96,12 @@ var recommendBookWorkflow = romancy.DefineWorkflow("recommend_book",
 // conversationWorkflow demonstrates multi-turn conversations.
 var conversationWorkflow = romancy.DefineWorkflow("conversation",
 	func(ctx *romancy.WorkflowContext, topic string) (string, error) {
-		// Build a multi-turn conversation
-		messages := []llm.Message{
+		// Build a multi-turn conversation (two turns: four messages)
+		messages := make([]llm.Message, 0, 4)
+		messages = append(messages,
 			llm.SystemMessage("You are a helpful assistant."),
 			llm.UserMessage(fmt.Sprintf("What is %s?", topic)),
-		}
+		)
 
 		// First turn
 		response1, err := llm.CallMessages(ctx, messages)

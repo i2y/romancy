@@ -276,7 +276,7 @@ func (a *DurableAgent[T]) continueWithToolResults(
 	}
 
 	// Build messages: existing history + assistant message with tool calls + tool results
-	messages := make([]Message, len(agentCtx.Messages))
+	messages := make([]Message, len(agentCtx.Messages), len(agentCtx.Messages)+1+len(toolMessages))
 	copy(messages, agentCtx.Messages)
 
 	// Add assistant message with tool calls

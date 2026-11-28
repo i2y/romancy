@@ -743,7 +743,8 @@ func (s *SQLiteStorage) ClaimResumableWorkflows(ctx context.Context, workerID st
 	expiresStr := now.Add(time.Duration(leaseSec) * time.Second).Format("2006-01-02 15:04:05")
 
 	filter, filterArgs := versionFilter(versions, questionMarks)
-	args := []any{workerID, nowStr, expiresStr, nowStr}
+	args := make([]any, 0, 4+len(filterArgs)+1)
+	args = append(args, workerID, nowStr, expiresStr, nowStr)
 	args = append(args, filterArgs...)
 	args = append(args, limit)
 
