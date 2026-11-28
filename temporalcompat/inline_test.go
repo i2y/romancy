@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	commandpb "go.temporal.io/api/command/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -77,4 +78,35 @@ func TestCompletionReturnsTheNextTask(t *testing.T) {
 	if len(started) != 3 || started[2].GetWorkflowTaskStartedEventAttributes().GetRequestId() == "request-from-RespondWorkflowTaskCompleted" {
 		t.Fatalf("started events %v: the polled task has its poll's request ID", started)
 	}
+}
+
+// TestCancelingAnUnstartedActivitySchedulesATask: as on a Temporal server
+// (activityNotStartedCancelled), a cancel request that cancels an activity
+// no worker started schedules the next task at once, which the completion
+// returns when asked.
+func TestCancelingAnUnstartedActivitySchedulesATask(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "cancel-unstarted-activity"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "inline-workflow")
+	if err := h.complete(h.poll(1), scheduleActivityCommand("a", nil)); err != nil {
+		t.Fatalf("schedule the activity: %v", err)
+	}
+	if err := h.signal(wfID, "s"); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	cancel := &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+		Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+			RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: 5},
+		},
+	}
+	next := h.completeReturning(h.poll(1), cancel).GetWorkflowTask()
+	if next == nil {
+		t.Fatal("no task in the response to a completion that canceled an activity no worker started")
+	}
+	requireHistory(t, "after the cancel", collectHistory(t, e.client, wfID, run.GetRunID()),
+		evStarted, evWTSched, evWTStarted, evWTDone, evATSched, evSignaled, evWTSched, evWTStarted, evWTDone,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED, enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, evWTSched, evWTStarted)
 }

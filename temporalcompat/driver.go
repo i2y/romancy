@@ -1017,7 +1017,13 @@ func (r *run) workflowTask() (err error) {
 			if sticky != "" {
 				r.f.setSticky(r.runID, sticky, started.EventId)
 			}
-			r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask()
+			r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask() ||
+				// As on a Temporal server (activityNotStartedCancelled), a
+				// cancel request that canceled an activity no worker had
+				// started schedules the next task, which delivers it.
+				slices.ContainsFunc(cmdEvents, func(e *historypb.HistoryEvent) bool {
+					return e.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED
+				})
 			r.heartbeat = c.GetForceCreateNewWorkflowTask()
 			r.effects()
 			if c.GetReturnNewWorkflowTask() && closing == nil {
