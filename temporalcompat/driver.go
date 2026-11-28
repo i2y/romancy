@@ -79,6 +79,10 @@ type Round struct {
 	// event. A round with no events is a speculative task the worker
 	// answered with rejections only.
 	Rejected []string `json:"rejected,omitempty"`
+	// Attempt is the next workflow task's attempt when the round's events
+	// do not make it: the inputs a transient task's force close wrote
+	// (forceCloseBuffered).
+	Attempt int32 `json:"attempt,omitempty"`
 }
 
 // InboxMessage is what the per-execution inbox (a direct channel) carries.
@@ -310,12 +314,16 @@ type run struct {
 	// pokesSeen and outcomesSeen are the pokes and the counted activity
 	// outcomes the driver has taken in (localRun, awaitSettled).
 	pokesSeen, outcomesSeen int64
-	// held are inputs a terminate that did not happen took while it held
-	// the driver (hold): the next look at the inputs takes them first.
-	held       []*historypb.HistoryEvent
-	sinceRound int  // of which after the last recorded round
-	skipDelay  bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
-	inBackoff  bool // waiting for the first task's backoff, which skipDelay ends
+	// held are inputs taken that wait for the next look at the inputs,
+	// which takes them first: those a terminate that did not happen took
+	// while it held the driver (hold), and the activity outcomes and timers
+	// that came while a worker has the workflow task (bufferFull).
+	held []*historypb.HistoryEvent
+	// roundAttempt is the next round's Round.Attempt (record).
+	roundAttempt int32
+	sinceRound   int  // of which after the last recorded round
+	skipDelay    bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
+	inBackoff    bool // waiting for the first task's backoff, which skipDelay ends
 	// stickyTimeout is the sticky schedule-to-start timeout of the
 	// completion being recorded (record), lastStickyTimeout that of
 	// lastSticky.
@@ -444,6 +452,9 @@ func (r *run) execute() (Output, error) {
 			return Output{}, err
 		}
 		r.apply(events, rec.Unstuck)
+		if rec.Attempt > 0 {
+			r.wtAttempt = rec.Attempt
+		}
 		r.rejectUpdates(rec.Rejected)
 		r.k, r.lastSticky, r.lastStickyTimeout = k, rec.Sticky, rec.StickyTimeout
 	}
@@ -656,9 +667,9 @@ func (r *run) apply(events []*historypb.HistoryEvent, unstuck bool) {
 			r.timers[t.GetTimerId()] = &timerState{id: t.GetTimerId(), startedID: e.EventId,
 				deadline: e.EventTime.AsTime().Add(t.GetStartToFireTimeout().AsDuration())}
 		case *historypb.HistoryEvent_TimerFiredEventAttributes:
-			delete(r.timers, a.TimerFiredEventAttributes.GetTimerId())
+			r.timerEnded(a.TimerFiredEventAttributes.GetTimerId(), a.TimerFiredEventAttributes.GetStartedEventId(), false)
 		case *historypb.HistoryEvent_TimerCanceledEventAttributes:
-			delete(r.timers, a.TimerCanceledEventAttributes.GetTimerId())
+			r.timerEnded(a.TimerCanceledEventAttributes.GetTimerId(), a.TimerCanceledEventAttributes.GetStartedEventId(), true)
 		}
 		r.applyChildEvent(e)
 		r.applyUpdateEvent(e)
@@ -897,6 +908,9 @@ func (r *run) workflowTask() (err error) {
 		}
 		retryLater()
 		return nil
+	}
+	if res.forceClosed {
+		return r.forceCloseBuffered(b, retryLater)
 	}
 	for {
 		switch {
@@ -1380,6 +1394,47 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	if r.local != nil {
 		wakeC, freezeC = r.local.wake, r.local.freeze
 	}
+	// Once a worker has the task (and it is not speculative), the inputs
+	// that come for the next one are counted (bufferFull) on the inbox
+	// pokes and at each tick, and the requests that poke wait for the
+	// count (localRun.tallying).
+	var bufC <-chan struct{}
+	var tally *bufferTally
+	forcing := false // the task is force closed: forceCloseBuffered stops tallying
+	buffering := func() {
+		wakeC = nil
+		tally = &bufferTally{after: r.inboxSeq}
+		if r.local != nil {
+			bufC = r.local.wake
+			r.local.tallying.Store(true)
+		}
+	}
+	stopTallying := func() {
+		bufC, tally = nil, nil
+		if r.local != nil {
+			r.local.tallying.Store(false)
+		}
+	}
+	defer func() {
+		if !forcing {
+			stopTallying()
+		}
+	}()
+	// overBuffer reports whether more waits for the next task than a
+	// Temporal server buffers, once the driver took the task back from its
+	// worker for that; a response that claimed the task first goes on.
+	overBuffer := func() (bool, error) {
+		full, err := r.bufferFull(tally)
+		if err != nil || !full {
+			return false, err
+		}
+		if r.f.claimWT(it.resp.TaskToken) == nil {
+			stopTallying()
+			return false, nil
+		}
+		forcing = true
+		return true, nil
+	}
 	var timerC <-chan time.Time
 	var lateTimer *time.Timer
 	armTimer := func() {
@@ -1412,7 +1467,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		}
 		taken, takeC, doneC, timerC, s2sC = nil, nil, nil, nil, nil
 		if !r.f.speculativeWT(it) {
-			wakeC = nil
+			buffering()
 		}
 		timeoutTimer = time.NewTimer(r.wtTimeout())
 		timeoutC = timeoutTimer.C
@@ -1422,7 +1477,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	// the task's events then.
 	unspeculate := func() error {
 		if !r.f.speculativeWT(it) {
-			wakeC = nil
+			buffering()
 			return nil
 		}
 		r.pokesTaken() // newInputs peeks at the inbox
@@ -1433,7 +1488,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		r.f.mu.Lock()
 		it.speculative = false
 		r.f.mu.Unlock()
-		wakeC = nil
+		buffering()
 		return nil
 	}
 	if inline != nil {
@@ -1506,6 +1561,18 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			if err != nil {
 				return wtResult{}, it, err
 			}
+		case <-bufC:
+			err := r.checkRunning()
+			over := false
+			if err == nil {
+				over, err = overBuffer()
+			}
+			if err != nil {
+				return wtResult{}, it, err
+			}
+			if over {
+				return wtResult{forceClosed: true}, it, nil
+			}
 		case res := <-it.result:
 			return res, it, nil
 		case fr := <-freezeC:
@@ -1518,6 +1585,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			}
 			if err != nil {
 				return wtResult{}, it, err
+			}
+			if tally != nil {
+				tally = &bufferTally{after: r.inboxSeq} // the inputs it took are held (bufferFull counts them)
 			}
 		case <-timeoutC:
 			if r.f.claimWT(it.resp.TaskToken) == nil {
@@ -1542,15 +1612,21 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 				return wtResult{}, it, err
 			}
 			var err error
+			over := false
 			switch {
 			case takeC != nil:
 				err = r.lateInputs(it, b, partial)
 				armTimer()
 			case wakeC != nil:
 				err = unspeculate()
+			case tally != nil:
+				over, err = overBuffer()
 			}
 			if err != nil {
 				return wtResult{}, it, err
+			}
+			if over {
+				return wtResult{forceClosed: true}, it, nil
 			}
 		case <-r.ctx.Done():
 			return wtResult{}, it, fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
@@ -2098,14 +2174,14 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 // task did to updates; the unhandled round does nothing to them.
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
-	unstuck, stickyTimeout := r.taskUnstuck, r.stickyTimeout
-	r.taskUnstuck, r.stickyTimeout = false, 0
+	unstuck, stickyTimeout, attempt := r.taskUnstuck, r.stickyTimeout, r.roundAttempt
+	r.taskUnstuck, r.stickyTimeout, r.roundAttempt = false, 0, 0
 	if sticky == "" {
 		stickyTimeout = 0
 	}
 	in := roundInput{
 		Round: Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}),
-			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq},
+			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq, Attempt: attempt},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
 	if u != nil {
@@ -2134,6 +2210,10 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	}
 	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout = k, 0, nil, sticky, stickyTimeout
 	r.apply(events, unstuck)
+	if attempt > 0 {
+		r.wtAttempt = attempt
+		r.shareTaskState()
+	}
 	if u != nil {
 		r.rejectUpdates(u.rejected)
 	}
@@ -2399,25 +2479,31 @@ func (r *run) waitInProcess(until time.Time, pending []*historypb.HistoryEvent) 
 // drainInbox receives the inbox messages already there; Receive finds them
 // pending and does not suspend.
 func (r *run) drainInbox() ([]*historypb.HistoryEvent, error) {
-	pending, err := r.s.GetPendingChannelMessagesForInstance(r.ctx.Context(), r.runID, inboxChannel(r.runID))
-	if err != nil {
-		return nil, fmt.Errorf("peek inbox: %v: %w", err, romancy.ErrRunAborted)
-	}
 	var inputs []*historypb.HistoryEvent
-	for range pending {
-		msg, timedOut, err := r.receive()
+	for {
+		// The storage hands the pending messages out a page at a time; as
+		// on a Temporal server, what waits is all taken at once.
+		pending, err := r.s.GetPendingChannelMessagesForInstance(r.ctx.Context(), r.runID, inboxChannel(r.runID))
 		if err != nil {
-			return inputs, err
+			return inputs, fmt.Errorf("peek inbox: %v: %w", err, romancy.ErrRunAborted)
 		}
-		if !timedOut {
-			in, err := r.take(*msg)
+		if len(pending) == 0 {
+			return inputs, nil
+		}
+		for range pending {
+			msg, timedOut, err := r.receive()
 			if err != nil {
 				return inputs, err
 			}
-			inputs = append(inputs, in...)
+			if !timedOut {
+				in, err := r.take(*msg)
+				if err != nil {
+					return inputs, err
+				}
+				inputs = append(inputs, in...)
+			}
 		}
 	}
-	return inputs, nil
 }
 
 // take turns an inbox message into the run's inputs. A "terminated"
@@ -2443,20 +2529,30 @@ func (r *run) inboxEvent(m InboxMessage) []*historypb.HistoryEvent {
 			return nil
 		}
 		r.cancelRequested = true
-		return []*historypb.HistoryEvent{newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{
-			Cause: m.Reason, Identity: m.Identity, ExternalInitiatedEventId: m.ExternalInitiated, ExternalWorkflowExecution: m.External.proto(),
-		})}
+		return []*historypb.HistoryEvent{cancelRequestedEvent(m)}
 	case "child":
 		return r.childEvent(m)
 	}
+	return []*historypb.HistoryEvent{signalEvent(m)}
+}
+
+// signalEvent is the event of a signal (inboxEvent).
+func signalEvent(m InboxMessage) *historypb.HistoryEvent {
 	header := &commonpb.Header{}
 	if len(m.Header) == 0 || decodeInto(m.Header, header) != nil {
 		header = nil
 	}
-	return []*historypb.HistoryEvent{newEvent(time.Now(), &historypb.WorkflowExecutionSignaledEventAttributes{
+	return newEvent(time.Now(), &historypb.WorkflowExecutionSignaledEventAttributes{
 		SignalName: m.Name, Input: payloads(m.Input), Identity: m.Identity, Header: header,
 		ExternalWorkflowExecution: m.External.proto(),
-	})}
+	})
+}
+
+// cancelRequestedEvent is the event of a first cancel request (inboxEvent).
+func cancelRequestedEvent(m InboxMessage) *historypb.HistoryEvent {
+	return newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{
+		Cause: m.Reason, Identity: m.Identity, ExternalInitiatedEventId: m.ExternalInitiated, ExternalWorkflowExecution: m.External.proto(),
+	})
 }
 
 // nextDeadline is the earliest of the timers and the run's deadline.
@@ -2471,6 +2567,23 @@ func (r *run) nextDeadline() (time.Time, bool) {
 		}
 	}
 	return first, found
+}
+
+// timerEnded takes the timer that TimerStarted startedID started off the
+// run's timers: a fire that waited in run.held (bufferFull) for a timer
+// whose ID a later TimerStarted took again ends the old timer only. A
+// cancel removes the timer's fire that waits there, as the server's
+// AddTimerCanceledEvent removes a buffered TimerFired.
+func (r *run) timerEnded(id string, startedID int64, canceled bool) {
+	if t := r.timers[id]; t != nil && (startedID == 0 || t.startedID == startedID) {
+		delete(r.timers, id)
+	}
+	if canceled {
+		r.held = slices.DeleteFunc(r.held, func(e *historypb.HistoryEvent) bool {
+			f := e.GetTimerFiredEventAttributes()
+			return f != nil && f.GetTimerId() == id && f.GetStartedEventId() == startedID
+		})
+	}
 }
 
 func (r *run) dueTimers() []*historypb.HistoryEvent {

@@ -603,7 +603,9 @@ func identifyProtocolMessage(m *protocolpb.Message) (protoType, msgType string, 
 // while commands are applied: pending activities and timers, and children
 // initiated earlier in the same task. The task's inputs (r.carry) are in its
 // history: an activity they end or a timer they fire is no longer pending.
-// What arrived while the task ran is not taken yet; the server buffers it.
+// What arrived while the task ran waits for the next task, as the server
+// buffers it: the inbox's messages, and the activity outcomes and timer
+// fires in run.held (bufferFull).
 // Nothing here changes the run, since a refused task records none of it.
 type commandValidation struct {
 	r *run
@@ -718,17 +720,18 @@ func (v *commandValidation) noteTimerStarted(id string, eventID int64) {
 // cancelTimerTarget is the server's AddTimerCanceledEvent: the timer is
 // pending, or started earlier in this task, and TimerCanceled names its
 // started event. A timer whose fire came due while the task ran is pending
-// here; the server takes its cancel too, removing the buffered TimerFired
-// (GetAndRemoveTimerFireEvent), and the fire is never taken here since the
-// recorded TimerCanceled ends the timer. A timer this task's history fired
-// is not pending, and its fire cannot be removed: the timer is unknown.
+// here, fired or not: the server takes its cancel too, removing the
+// buffered TimerFired (GetAndRemoveTimerFireEvent), and the recorded
+// TimerCanceled removes a fire that waits in run.held (timerEnded). A timer
+// this task's history fired is not pending, and its fire cannot be removed:
+// the timer is unknown.
 func (v *commandValidation) cancelTimerTarget(id string) (int64, error) {
 	if !v.timerCanceled[id] {
 		if startedID := v.timerStarted[id]; startedID != 0 {
 			v.timerCanceled[id] = true
 			return startedID, nil
 		}
-		if t := v.r.timers[id]; t != nil && !t.fired && !v.timerFired[id] {
+		if t := v.r.timers[id]; t != nil && !v.timerFired[id] {
 			v.timerCanceled[id] = true
 			return t.startedID, nil
 		}

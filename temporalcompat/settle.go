@@ -87,6 +87,32 @@ func (f *Frontend) awaitSettled(ctx context.Context, runID string) {
 	}
 }
 
+// awaitTallied waits, for at most settleWait, until the driver of runID in
+// this process has counted the inbox messages that came while a worker has
+// the run's workflow task (bufferFull), or force closed the task for them:
+// a Temporal server fails the task in the transaction that buffers one
+// event too many, before the request that brought it returns.
+func (f *Frontend) awaitTallied(ctx context.Context, runID string) {
+	lr := f.local(runID)
+	if lr == nil {
+		return
+	}
+	want := lr.pokes.Load()
+	deadline := time.Now().Add(settleWait)
+	for {
+		if s := lr.rest.Load(); !lr.tallying.Load() || s == nil || s.final || s.pokes >= want || f.local(runID) != lr {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			f.log.Info("the run's driver did not count the inputs for the next task in time", "run", runID)
+			return
+		}
+		if sleepCtx(ctx, time.Millisecond) != nil {
+			return
+		}
+	}
+}
+
 // startingHere reports whether a run that has no driver in this process is
 // about to get one: its romancy instance is running and not locked by
 // another process, and this process runs its task queue.

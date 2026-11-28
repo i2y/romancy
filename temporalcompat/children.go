@@ -592,6 +592,18 @@ func (r *run) closeSteps() error {
 // childEvent is the event of a child's close message, or nil when the run
 // has no such open child.
 func (r *run) childEvent(m InboxMessage) []*historypb.HistoryEvent {
+	ev := r.childClosedEvent(m)
+	if ev == nil {
+		return nil
+	}
+	r.children[m.Initiated].closing = true
+	return []*historypb.HistoryEvent{ev}
+}
+
+// childClosedEvent is the event of a child's close (InboxMessage Kind
+// child), nil for one the run does not wait for; childEvent marks the
+// child closing.
+func (r *run) childClosedEvent(m InboxMessage) *historypb.HistoryEvent {
 	c := r.children[m.Initiated]
 	if c == nil || c.closing || m.Child == nil || m.Child.WorkflowID != c.attrs.GetWorkflowId() {
 		return nil
@@ -634,8 +646,7 @@ func (r *run) childEvent(m InboxMessage) []*historypb.HistoryEvent {
 	default:
 		return nil
 	}
-	c.closing = true
-	return []*historypb.HistoryEvent{ev}
+	return ev
 }
 
 // applyChildEvent keeps the state of children and external requests up to

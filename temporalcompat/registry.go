@@ -386,4 +386,5 @@ func (f *Frontend) wakeRun(ctx context.Context, runID string, msgID int64, data 
 		}
 	}
 	f.app.WakeResumption()
+	f.awaitTallied(ctx, runID)
 }

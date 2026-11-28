@@ -151,6 +151,16 @@ type Options struct {
 	// as its cron schedule's next waits before its first task until the
 	// interval has passed since the run's execution time.
 	WorkflowIDReuseMinimalInterval time.Duration
+	// MaximumBufferedEventsBatch and MaximumBufferedEventsSizeInBytes bound
+	// what may wait for the next workflow task while a worker has the
+	// current one: 100 events, and 2 MiB of them (a Temporal server's
+	// history.maximumBufferedEventsBatch and
+	// history.maximumBufferedEventsSizeInBytes). Past either, the task fails
+	// with FORCE_CLOSE_COMMAND, what waited is written at once, and the
+	// next task is scheduled. Zero is the default; a negative value has no
+	// bound.
+	MaximumBufferedEventsBatch       int
+	MaximumBufferedEventsSizeInBytes int
 	// ShowInternalErrorDetails returns Unknown and Internal errors as they
 	// are. A Temporal server's frontend.maskInternalErrorDetails is on by
 	// default: such an error of a request that names a namespace reaches
@@ -305,6 +315,12 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.WorkflowIDReuseMinimalInterval == 0 {
 		opts.WorkflowIDReuseMinimalInterval = time.Second
+	}
+	if opts.MaximumBufferedEventsBatch == 0 {
+		opts.MaximumBufferedEventsBatch = 100
+	}
+	if opts.MaximumBufferedEventsSizeInBytes == 0 {
+		opts.MaximumBufferedEventsSizeInBytes = 2 * 1024 * 1024
 	}
 	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
 		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {
@@ -548,7 +564,10 @@ type wtResult struct {
 	// schedTimedOut: no worker started the task in its schedule-to-start
 	// timeout.
 	schedTimedOut bool
-	ack           chan error
+	// forceClosed: more waits for the next task than a Temporal server
+	// buffers (bufferFull).
+	forceClosed bool
+	ack         chan error
 }
 
 // takeRequest asks the driver of a workflow task's run for the task on
@@ -977,6 +996,10 @@ type localRun struct {
 	// what the driver had taken in when it last waited.
 	pokes, answers, outcomes atomic.Int64
 	rest                     atomic.Pointer[restState]
+	// tallying is set while the driver counts what waits for the next
+	// workflow task (bufferFull), which a request that pokes waits for
+	// (awaitTallied).
+	tallying atomic.Bool
 	// freeze takes a terminate's request to hold the driver still
 	// (freezeRun); gone closes when the run stops running in this process.
 	freeze chan freezeReq

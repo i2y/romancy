@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ type env struct {
 	frontend *temporalcompat.Frontend
 	client   client.Client
 	worker   worker.Worker
+	stop     func() // stops the process; the test's cleanup does too
 }
 
 func testLogger() *slog.Logger {
@@ -55,7 +57,13 @@ func newEnvWithWorkerOptions(t *testing.T, opts worker.Options, register func(wo
 // by adjust.
 func newEnvWith(t *testing.T, adjust func(*temporalcompat.Options), opts worker.Options, register func(worker.Registry)) *env {
 	t.Helper()
-	dir := t.TempDir()
+	return newEnvIn(t, t.TempDir(), adjust, opts, register)
+}
+
+// newEnvIn is newEnvWith on the database in dir: an env on the database of
+// one that stopped (env.stop) is that process restarted.
+func newEnvIn(t *testing.T, dir string, adjust func(*temporalcompat.Options), opts worker.Options, register func(worker.Registry)) *env {
+	t.Helper()
 	app := romancy.NewApp(
 		romancy.WithDatabase(filepath.Join(dir, "t.db")),
 		romancy.WithWorkerID("w1"),
@@ -91,13 +99,16 @@ func newEnvWith(t *testing.T, adjust func(*temporalcompat.Options), opts worker.
 		_ = app.Shutdown(context.Background())
 		t.Fatalf("start temporal worker: %v", err)
 	}
-	e := &env{app: app, frontend: fe, client: c, worker: w}
-	t.Cleanup(func() {
-		w.Stop()
-		c.Close()
-		fe.Stop()
-		_ = app.Shutdown(context.Background())
-	})
+	var once sync.Once
+	e := &env{app: app, frontend: fe, client: c, worker: w, stop: func() {
+		once.Do(func() {
+			w.Stop()
+			c.Close()
+			fe.Stop()
+			_ = app.Shutdown(context.Background())
+		})
+	}}
+	t.Cleanup(e.stop)
 	return e
 }
 

@@ -14,7 +14,6 @@ import (
 )
 
 func TestSrvMaxBufferedEventMaxBufferedEventsLimit(t *testing.T) {
-	t.Skip("temporalcompat: the 101st buffered signal does not force-close the workflow task")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -108,7 +107,6 @@ func TestSrvMaxBufferedEventMaxBufferedEventsLimit(t *testing.T) {
 }
 
 func TestSrvMaxBufferedEventBufferedEventsMutableStateSizeLimit(t *testing.T) {
-	t.Skip("temporalcompat: the 101st buffered signal does not force-close the workflow task")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
