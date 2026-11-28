@@ -1030,7 +1030,6 @@ func TestWorkflowIDReuseAfterCompletion(t *testing.T) {
 
 func TestQueries(t *testing.T) {
 	t.Parallel()
-	skipUnsupported(t, "queries: QueryWorkflow is not implemented")
 	const wfName = "query-workflow"
 
 	wf := func(ctx workflow.Context) (string, error) {

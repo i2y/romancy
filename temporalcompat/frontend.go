@@ -25,6 +25,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -88,11 +89,11 @@ type Frontend struct {
 	mu       sync.Mutex
 	wtq      map[string]*queue[*wtItem]
 	atq      map[string]*queue[*atItem]
-	wts      map[string]*wtItem       // workflow tasks waiting for a response, by token
-	ats      map[string]*atItem       // activity tasks waiting for a response, by token
-	sticky   map[string]stickyInfo    // by run ID
-	inflight map[string]*wtItem       // the workflow task in flight, by run ID
-	runs     map[string]chan struct{} // runs this process is running, by run ID
+	wts      map[string]*wtItem    // workflow tasks waiting for a response, by token
+	ats      map[string]*atItem    // activity tasks waiting for a response, by token
+	sticky   map[string]stickyInfo // by run ID
+	inflight map[string]*wtItem    // the workflow task in flight, by run ID
+	runs     map[string]*localRun  // runs this process is running, by run ID
 
 	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
 }
@@ -124,7 +125,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 		app: app, opts: opts, log: opts.Logger,
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
-		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]chan struct{}{},
+		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
 	}
 	for _, q := range opts.TaskQueues {
 		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
@@ -264,6 +265,7 @@ type wtItem struct {
 type wtResult struct {
 	completed *workflowservice.RespondWorkflowTaskCompletedRequest
 	failed    *workflowservice.RespondWorkflowTaskFailedRequest
+	query     *workflowservice.RespondQueryTaskCompletedRequest
 	timedOut  bool
 	ack       chan error
 }
@@ -271,8 +273,10 @@ type wtResult struct {
 func (it *wtItem) take(identity string) {
 	it.once.Do(func() {
 		now := timestamppb.New(time.Now().UTC())
-		it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
-		it.started.EventTime = now
+		if it.started != nil { // a query task has no events
+			it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
+			it.started.EventTime = now
+		}
 		it.resp.StartedTime = now
 		close(it.taken)
 	})
@@ -338,7 +342,9 @@ func (it *atItem) snapshot() (identity string, lastBeat time.Time, details *comm
 func (f *Frontend) addWT(it *wtItem) {
 	f.mu.Lock()
 	f.wts[it.token] = it
-	f.inflight[it.runID] = it
+	if it.started != nil {
+		f.inflight[it.runID] = it
+	}
 	f.mu.Unlock()
 }
 
@@ -432,29 +438,40 @@ func (f *Frontend) forgetStickyQueue(q string) {
 
 // --- runs of this process -----------------------------------------------------
 
+// localRun is a run this process is running.
+type localRun struct {
+	wake chan struct{} // an inbox message was published in this process
+	// idle is set while the run waits for inputs with none taken: no
+	// workflow task is in flight and none is due. A query waits for it.
+	idle atomic.Bool
+}
+
 // register marks a run as running in this process until release.
-func (f *Frontend) register(runID string) (wake <-chan struct{}, release func()) {
-	ch := make(chan struct{}, 1)
+func (f *Frontend) register(runID string) (lr *localRun, release func()) {
+	lr = &localRun{wake: make(chan struct{}, 1)}
 	f.mu.Lock()
-	f.runs[runID] = ch
+	f.runs[runID] = lr
 	f.mu.Unlock()
-	return ch, func() {
+	return lr, func() {
 		f.mu.Lock()
-		if f.runs[runID] == ch {
+		if f.runs[runID] == lr {
 			delete(f.runs, runID)
 		}
 		f.mu.Unlock()
 	}
 }
 
+func (f *Frontend) local(runID string) *localRun {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs[runID]
+}
+
 // poke tells a run of this process that its inbox has a new message.
 func (f *Frontend) poke(runID string) {
-	f.mu.Lock()
-	ch, ok := f.runs[runID]
-	f.mu.Unlock()
-	if ok {
+	if lr := f.local(runID); lr != nil {
 		select {
-		case ch <- struct{}{}:
+		case lr.wake <- struct{}{}:
 		default:
 		}
 	}

@@ -57,6 +57,8 @@ type Round struct {
 	// WorkflowTaskScheduled names it even when this process cannot reach the
 	// queue, as on a Temporal server.
 	Sticky string `json:"sticky,omitempty"`
+	// Inbox is the ID of the last inbox message the run had taken.
+	Inbox int64 `json:"inbox,omitempty"`
 }
 
 // InboxMessage is what the per-execution inbox (a direct channel) carries.
@@ -129,7 +131,7 @@ func recordRound(ctx context.Context, in roundInput) (Round, error) {
 			return Round{}, abort(err)
 		}
 		if len(pending) > 0 {
-			return *in.Unhandled, nil
+			return *in.Unhandled, writeInbox(ctx, st, path, rec, version, in.Unhandled.Inbox)
 		}
 	}
 	events, err := decodeEvents(in.Round.History)
@@ -151,15 +153,29 @@ func recordRound(ctx context.Context, in roundInput) (Round, error) {
 			if err := createRun(ctx, st, newRun{in: *c.Next, attrs: attrs}); err != nil {
 				return Round{}, abort(err)
 			}
-			rec.RunID, rec.Open, rec.Status, rec.RequestID = c.Next.RunID, true, statusRunning, ""
+			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox = c.Next.RunID, true, statusRunning, "", 0
 		} else {
 			rec.Open, rec.Status = false, c.Status
 		}
 		if err := writeRecord(ctx, st, path, rec, version); err != nil {
 			return Round{}, abort(err)
 		}
+		return in.Round, nil
+	}
+	if err := writeInbox(ctx, st, path, rec, version, in.Round.Inbox); err != nil {
+		return Round{}, abort(err)
 	}
 	return in.Round, nil
+}
+
+// writeInbox advances the workflow ID record's last recorded inbox message
+// (wfRecord.Inbox), in the transaction that holds its lock.
+func writeInbox(tx context.Context, st storage.Storage, path string, rec *wfRecord, version, inbox int64) error {
+	if inbox <= rec.Inbox {
+		return nil
+	}
+	rec.Inbox = inbox
+	return writeRecord(tx, st, path, rec, version)
 }
 
 // wtRetry records that attempt 2 or later of a workflow task was handed
@@ -229,7 +245,7 @@ type run struct {
 	wfID  string
 	runID string
 	queue string
-	wake  <-chan struct{} // an inbox message was published in this process
+	local *localRun // this process's entry for the run
 
 	// deadline is when the run times out (zero: never). expires reports
 	// whether it is the execution timeout, after which nothing retries.
@@ -241,6 +257,7 @@ type run struct {
 	lastStarted int64 // started event ID of the last completed workflow task
 	k           int   // rounds recorded
 	receives    int   // Receive calls on the inbox in this run
+	inboxSeq    int64 // ID of the last inbox message taken
 	sinceRound  int   // of which after the last recorded round
 
 	carry           []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
@@ -278,9 +295,9 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 		closedCh:  make(chan struct{}),
 	}
 	r.deadline, r.expires = runDeadline(in, attrs)
-	wake, release := f.register(r.runID)
+	local, release := f.register(r.runID)
 	defer release()
-	r.wake = wake
+	r.local = local
 	out, err := r.execute()
 	if err != nil && (replay.AsSuspendSignal(err) != nil || errors.Is(err, romancy.ErrRunAborted) || errors.Is(err, storage.ErrLockNotHeld)) {
 		// No outcome: stop activity attempts through the run's context so
@@ -938,7 +955,7 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent) (closed bool, err error) {
 	k := r.k + 1
 	in := roundInput{
-		Round:     Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}), Sticky: sticky},
+		Round:     Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}), Sticky: sticky, Inbox: r.inboxSeq},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
 	if cl != nil {
@@ -946,7 +963,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		cl.At, cl.HistoryLength = last.GetEventTime().AsTime(), last.GetEventId()
 		in.Close = cl
 		if unhandled != nil {
-			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true}
+			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Inbox: r.inboxSeq}
 		}
 	}
 	if in.Unhandled != nil && r.f.beforeCloseRound != nil {
@@ -1073,6 +1090,7 @@ func (r *run) receive(opts ...romancy.ReceiveOption) (*InboxMessage, bool, error
 		}
 		return nil, false, err
 	}
+	r.inboxSeq = max(r.inboxSeq, msg.ID)
 	m := msg.Data
 	return &m, false, nil
 }
@@ -1133,8 +1151,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		if !until.IsZero() && (!has || until.Before(deadline)) {
 			deadline, has = until, true
 		}
+		idle := len(inputs) == 0 && len(r.carry) == 0 && needInput
 		if len(r.live) > 0 || (has && time.Until(deadline) <= r.f.opts.WaitInProcess) {
+			r.local.idle.Store(idle)
 			d, err := r.waitInProcess(until)
+			r.local.idle.Store(false)
 			if err != nil {
 				return nil, err
 			}
@@ -1156,7 +1177,9 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		}
 		r.log.Info("wait: Receive on the inbox (the run suspends)", "timeout", time.Until(deadline).Round(time.Millisecond).String(),
 			"has_timeout", has, "receive_id", receiveID(r.receives+1))
+		r.local.idle.Store(idle)
 		msg, timedOut, err := r.receive(opts...)
+		r.local.idle.Store(false)
 		if err != nil {
 			return nil, err
 		}
@@ -1185,7 +1208,7 @@ func (r *run) waitInProcess(until time.Time) (*actDone, error) {
 	case d := <-r.done:
 		return &d, nil
 	case <-timerC:
-	case <-r.wake:
+	case <-r.local.wake:
 	case <-tick.C:
 		return nil, r.checkRunning()
 	case <-r.ctx.Done():

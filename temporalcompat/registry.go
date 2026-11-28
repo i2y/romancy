@@ -44,6 +44,9 @@ type wfRecord struct {
 	Open       bool   `json:"open"`
 	Status     string `json:"status"`               // of the current run
 	RequestID  string `json:"request_id,omitempty"` // the start request that created the current run
+	// Inbox is the ID of the last inbox message of the current run that a
+	// recorded round took: a later one is not in the history yet.
+	Inbox int64 `json:"inbox,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read
