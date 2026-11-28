@@ -523,6 +523,22 @@ func (s *service) CreateSchedule(ctx context.Context, req *workflowservice.Creat
 	if err != nil {
 		return nil, serviceerror.NewInvalidArgument(err.Error())
 	}
+	// This approximates the size check the server's history ValidateStart
+	// makes on the scheduler workflow input: one payload of the internal
+	// StartScheduleArgs proto. The memo check is the memo part of that same
+	// ValidateStart.
+	scheduleSize, err := approximateSchedulePayloadsSize(req.GetSchedule())
+	if err != nil {
+		return nil, err
+	}
+	if err := f.checkBlobSize(scheduleSize, f.opts.BlobSizeLimitWarn, f.opts.BlobSizeLimitError,
+		"CreateSchedule", schedulerWorkflowIDPrefix+id, ""); err != nil {
+		return nil, err
+	}
+	if err := f.checkBlobSize(protoSize(req.GetMemo()), f.opts.MemoSizeLimitWarn, f.opts.MemoSizeLimitError,
+		"CreateSchedule", schedulerWorkflowIDPrefix+id, ""); err != nil {
+		return nil, serviceerror.NewInvalidArgument("Memo size exceeds limit.")
+	}
 	rec := &schedRecord{Namespace: f.opts.Namespace, ScheduleID: id, InstanceID: uuid.NewString(), RequestID: req.GetRequestId(), State: state}
 	if m := req.GetMemo(); len(m.GetFields()) > 0 {
 		rec.Memo = pj(m)
@@ -639,7 +655,26 @@ func (f *Frontend) changeSchedule(ctx context.Context, ns, id, requestID string,
 // UpdateSchedule has answered.
 func (s *service) UpdateSchedule(ctx context.Context, req *workflowservice.UpdateScheduleRequest) (*workflowservice.UpdateScheduleResponse, error) {
 	f := s.f
-	err := f.changeSchedule(ctx, req.GetNamespace(), req.GetScheduleId(), req.GetRequestId(), func(rec *schedRecord, now time.Time) error {
+	if err := f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
+	// The server's UpdateSchedule validates the replacement before it
+	// measures the update input.
+	if err := schedule.Validate(req.GetSchedule()); err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	// This approximates the server's measurement of its internal
+	// FullUpdateRequest proto, as the server's UpdateSchedule does before
+	// signaling the scheduler workflow.
+	scheduleSize, err := approximateSchedulePayloadsSize(req.GetSchedule())
+	if err != nil {
+		return nil, err
+	}
+	if err := f.checkBlobSize(scheduleSize, f.opts.BlobSizeLimitWarn, f.opts.BlobSizeLimitError,
+		"UpdateSchedule", schedulerWorkflowIDPrefix+req.GetScheduleId(), ""); err != nil {
+		return nil, err
+	}
+	err = f.changeSchedule(ctx, req.GetNamespace(), req.GetScheduleId(), req.GetRequestId(), func(rec *schedRecord, now time.Time) error {
 		err := rec.State.Update(req.GetSchedule(), schedule.DecodeConflictToken(req.GetConflictToken()), now)
 		if errors.Is(err, schedule.ErrConflict) {
 			f.log.Warn("schedule: an update conflicted with a concurrent change and is dropped", "schedule", rec.ScheduleID)

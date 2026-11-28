@@ -61,6 +61,15 @@ func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowse
 	if it == nil {
 		return nil, serviceerror.NewNotFound("workflow task not found")
 	}
+	// As the server's RespondWorkflowTaskFailed: an oversized failure is
+	// replaced by a server failure whose cause is the truncated original.
+	wfID, runID := tokenWorkflowIDs(req.GetTaskToken())
+	if err := s.f.checkBlobSize(protoSize(req.GetFailure()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondWorkflowTaskFailed", wfID, runID); err != nil {
+		replacement := serverFailure(failureReasonFailureExceedsLimit, true)
+		replacement.Cause = truncateFailure(req.GetFailure(), s.f.opts.BlobSizeLimitWarn)
+		req.Failure = replacement
+	}
 	if err := respond(ctx, it.result, it.gone, wtResult{failed: req, ack: make(chan error, 1)}, "workflow task"); err != nil {
 		return nil, err
 	}
@@ -77,7 +86,26 @@ func (s *service) PollActivityTaskQueue(ctx context.Context, req *workflowservic
 	return it.resp, nil
 }
 
-func (s *service) RecordActivityTaskHeartbeat(_ context.Context, req *workflowservice.RecordActivityTaskHeartbeatRequest) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
+func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflowservice.RecordActivityTaskHeartbeatRequest) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
+	// As the server's RecordActivityTaskHeartbeat: oversized details fail
+	// the attempt at once, record no heartbeat, and report cancellation.
+	wfID, runID := tokenWorkflowIDs(req.GetTaskToken())
+	if err := s.f.checkBlobSize(protoSize(req.GetDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RecordActivityTaskHeartbeat", wfID, runID); err != nil {
+		it := s.f.claimAT(req.GetTaskToken())
+		if it == nil {
+			return nil, serviceerror.NewNotFound("activity task not found")
+		}
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: req.GetTaskToken(),
+			Failure:   serverFailure(failureReasonHeartbeatExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, it, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true}, nil
+	}
 	it := s.f.lookupAT(req.GetTaskToken())
 	if it == nil {
 		// The execution closed or was terminated: the SDK cancels the
@@ -92,6 +120,21 @@ func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflo
 	if it == nil {
 		return nil, serviceerror.NewNotFound("activity task not found")
 	}
+	// As the server's RespondActivityTaskCompleted: an oversized result is
+	// recorded as a non-retryable server failure of the attempt.
+	wfID, runID := tokenWorkflowIDs(req.GetTaskToken())
+	if err := s.f.checkBlobSize(protoSize(req.GetResult()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskCompleted", wfID, runID); err != nil {
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: req.GetTaskToken(),
+			Failure:   serverFailure(failureReasonCompleteResultExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, it, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RespondActivityTaskCompletedResponse{}, nil
+	}
 	if err := respond(ctx, it.result, it.gone, atResult{completed: req, ack: make(chan error, 1)}, "activity task"); err != nil {
 		return nil, err
 	}
@@ -103,10 +146,29 @@ func (s *service) RespondActivityTaskFailed(ctx context.Context, req *workflowse
 	if it == nil {
 		return nil, serviceerror.NewNotFound("activity task not found")
 	}
+	// As the server's RespondActivityTaskFailed: oversized heartbeat
+	// details are dropped and reported, and an oversized failure is
+	// replaced by a server failure with the truncated original as its cause.
+	resp := &workflowservice.RespondActivityTaskFailedResponse{}
+	wfID, runID := tokenWorkflowIDs(req.GetTaskToken())
+	if req.GetLastHeartbeatDetails() != nil {
+		if err := s.f.checkBlobSize(protoSize(req.GetLastHeartbeatDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+			"RespondActivityTaskFailed", wfID, runID); err != nil {
+			resp.Failures = append(resp.Failures, serverFailure(failureReasonHeartbeatExceedsLimit, true))
+			req.LastHeartbeatDetails = nil
+		}
+	}
+	if err := s.f.checkBlobSize(protoSize(req.GetFailure()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskFailed", wfID, runID); err != nil {
+		replacement := serverFailure(failureReasonFailureExceedsLimit, true)
+		replacement.Cause = truncateFailure(req.GetFailure(), s.f.opts.BlobSizeLimitWarn)
+		req.Failure = replacement
+		resp.Failures = append(resp.Failures, replacement)
+	}
 	if err := respond(ctx, it.result, it.gone, atResult{failed: req, ack: make(chan error, 1)}, "activity task"); err != nil {
 		return nil, err
 	}
-	return &workflowservice.RespondActivityTaskFailedResponse{}, nil
+	return resp, nil
 }
 
 func (s *service) RespondActivityTaskCanceled(ctx context.Context, req *workflowservice.RespondActivityTaskCanceledRequest) (*workflowservice.RespondActivityTaskCanceledResponse, error) {
@@ -114,10 +176,31 @@ func (s *service) RespondActivityTaskCanceled(ctx context.Context, req *workflow
 	if it == nil {
 		return nil, serviceerror.NewNotFound("activity task not found")
 	}
+	// As the server's RespondActivityTaskCanceled: oversized cancel details
+	// are recorded as a non-retryable server failure of the attempt.
+	wfID, runID := tokenWorkflowIDs(req.GetTaskToken())
+	if err := s.f.checkBlobSize(protoSize(req.GetDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskCanceled", wfID, runID); err != nil {
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: req.GetTaskToken(),
+			Failure:   serverFailure(failureReasonCancelDetailsExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, it, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RespondActivityTaskCanceledResponse{}, nil
+	}
 	if err := respond(ctx, it.result, it.gone, atResult{canceled: req, ack: make(chan error, 1)}, "activity task"); err != nil {
 		return nil, err
 	}
 	return &workflowservice.RespondActivityTaskCanceledResponse{}, nil
+}
+
+// failActivityAttempt hands a server-generated failure to the attempt's
+// waiter exactly as a worker's RespondActivityTaskFailed does.
+func failActivityAttempt(ctx context.Context, it *atItem, req *workflowservice.RespondActivityTaskFailedRequest) error {
+	return respond(ctx, it.result, it.gone, atResult{failed: req, ack: make(chan error, 1)}, "activity task")
 }
 
 type acked interface{ ackChan() chan error }
@@ -191,6 +274,11 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	// As the server's history ValidateStart, called at the end of start
+	// validation by ValidateStartWorkflowExecutionRequest.
+	if err := s.f.checkStartSizes(req.GetInput(), req.GetMemo(), req.GetWorkflowId(), "StartWorkflowExecution"); err != nil {
+		return nil, err
+	}
 	var res startResult
 	err := s.f.inTx(ctx, func(tx context.Context) (err error) {
 		res, err = s.f.startIn(tx, req, nil, nil, "")
@@ -211,6 +299,16 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		return nil, err
 	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
+	// As the server's history ValidateStart for SignalWithStartWorkflowExecution.
+	if err := s.f.checkStartSizes(req.GetInput(), req.GetMemo(), req.GetWorkflowId(), "SignalWithStartWorkflowExecution"); err != nil {
+		return nil, err
+	}
+	// As the server's history ValidateSignal: only its payload-size check
+	// is in scope here, not its signal-count or closing checks.
+	if err := s.f.checkBlobSize(protoSize(req.GetSignalInput()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"SignalWithStartWorkflowExecution", req.GetWorkflowId(), ""); err != nil {
 		return nil, err
 	}
 	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
@@ -442,6 +540,12 @@ func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowserv
 		return nil, serviceerror.NewInvalidArgument("RequestId length exceeds limit.")
 	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
+		return nil, err
+	}
+	// As the server's SignalWorkflowExecution: reject oversized signal
+	// input before anything is sent.
+	if err := s.f.checkBlobSize(protoSize(req.GetInput()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"SignalWorkflowExecution", req.GetWorkflowExecution().GetWorkflowId(), req.GetWorkflowExecution().GetRunId()); err != nil {
 		return nil, err
 	}
 	m := InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}

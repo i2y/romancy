@@ -63,6 +63,20 @@ func (s *service) RespondActivityTaskCompletedById(ctx context.Context, req *wor
 	if err != nil {
 		return nil, err
 	}
+	// As the server's RespondActivityTaskCompletedById: an oversized result
+	// is recorded as a non-retryable server failure of the attempt.
+	if err := s.f.checkBlobSize(protoSize(req.GetResult()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskCompletedById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: []byte(it.token),
+			Failure:   serverFailure(failureReasonCompleteResultExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, it, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RespondActivityTaskCompletedByIdResponse{}, nil
+	}
 	completed := &workflowservice.RespondActivityTaskCompletedRequest{
 		TaskToken:  []byte(it.token),
 		Namespace:  req.GetNamespace(),
@@ -81,6 +95,24 @@ func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workfl
 	if err != nil {
 		return nil, err
 	}
+	// As the server's RespondActivityTaskFailedById: oversized heartbeat
+	// details are dropped and reported, and an oversized failure is replaced
+	// by a server failure with the truncated original as its cause.
+	resp := &workflowservice.RespondActivityTaskFailedByIdResponse{}
+	if req.GetLastHeartbeatDetails() != nil {
+		if err := s.f.checkBlobSize(protoSize(req.GetLastHeartbeatDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+			"RespondActivityTaskFailedById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+			resp.Failures = append(resp.Failures, serverFailure(failureReasonHeartbeatExceedsLimit, true))
+			req.LastHeartbeatDetails = nil
+		}
+	}
+	if err := s.f.checkBlobSize(protoSize(req.GetFailure()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskFailedById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+		replacement := serverFailure(failureReasonFailureExceedsLimit, true)
+		replacement.Cause = truncateFailure(req.GetFailure(), s.f.opts.BlobSizeLimitWarn)
+		req.Failure = replacement
+		resp.Failures = append(resp.Failures, replacement)
+	}
 	failed := &workflowservice.RespondActivityTaskFailedRequest{
 		TaskToken:            []byte(it.token),
 		Namespace:            req.GetNamespace(),
@@ -93,13 +125,27 @@ func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workfl
 	if err := respond(ctx, it.result, it.gone, atResult{failed: failed, ack: make(chan error, 1)}, "activity task"); err != nil {
 		return nil, err
 	}
-	return &workflowservice.RespondActivityTaskFailedByIdResponse{}, nil
+	return resp, nil
 }
 
 func (s *service) RespondActivityTaskCanceledById(ctx context.Context, req *workflowservice.RespondActivityTaskCanceledByIdRequest) (*workflowservice.RespondActivityTaskCanceledByIdResponse, error) {
 	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
 	if err != nil {
 		return nil, err
+	}
+	// As the server's RespondActivityTaskCanceledById: oversized cancel
+	// details are recorded as a non-retryable server failure of the attempt.
+	if err := s.f.checkBlobSize(protoSize(req.GetDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskCanceledById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: []byte(it.token),
+			Failure:   serverFailure(failureReasonCancelDetailsExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, it, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RespondActivityTaskCanceledByIdResponse{}, nil
 	}
 	canceled := &workflowservice.RespondActivityTaskCanceledRequest{
 		TaskToken:         []byte(it.token),
@@ -119,6 +165,24 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 	it, err := s.activityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
 	if err != nil {
 		return nil, err
+	}
+	// As the server's RecordActivityTaskHeartbeatById: oversized details
+	// fail the attempt at once, record no heartbeat, and report cancellation.
+	if err := s.f.checkBlobSize(protoSize(req.GetDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RecordActivityTaskHeartbeatById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+		claimed, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+		if err != nil {
+			return nil, err
+		}
+		failed := &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: []byte(claimed.token),
+			Failure:   serverFailure(failureReasonHeartbeatExceedsLimit, true),
+			Identity:  req.GetIdentity(),
+		}
+		if err := failActivityAttempt(ctx, claimed, failed); err != nil {
+			return nil, err
+		}
+		return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: true}, nil
 	}
 	return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: it.beat(req.GetDetails())}, nil
 }

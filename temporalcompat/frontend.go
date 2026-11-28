@@ -87,6 +87,16 @@ type Options struct {
 	// limit.historyCount.suggestContinueAsNew.
 	HistorySizeSuggestContinueAsNew  int64
 	HistoryCountSuggestContinueAsNew int64
+	// BlobSizeLimitError and BlobSizeLimitWarn are the per-event blob size
+	// limits in bytes (2 MiB and 512 KiB): a Temporal server's
+	// limit.blobSize.error and limit.blobSize.warn.
+	BlobSizeLimitError int
+	BlobSizeLimitWarn  int
+	// MemoSizeLimitError and MemoSizeLimitWarn are the per-workflow memo
+	// size limits in bytes (2 MiB and 2 KiB): a Temporal server's
+	// limit.memoSize.error and limit.memoSize.warn.
+	MemoSizeLimitError int
+	MemoSizeLimitWarn  int
 }
 
 // Frontend is the in-process WorkflowService.
@@ -203,6 +213,18 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.HistoryCountSuggestContinueAsNew == 0 {
 		opts.HistoryCountSuggestContinueAsNew = 4 * 1024
+	}
+	if opts.BlobSizeLimitError == 0 {
+		opts.BlobSizeLimitError = 2 * 1024 * 1024
+	}
+	if opts.BlobSizeLimitWarn == 0 {
+		opts.BlobSizeLimitWarn = 512 * 1024
+	}
+	if opts.MemoSizeLimitError == 0 {
+		opts.MemoSizeLimitError = 2 * 1024 * 1024
+	}
+	if opts.MemoSizeLimitWarn == 0 {
+		opts.MemoSizeLimitWarn = 2 * 1024
 	}
 	f := &Frontend{
 		app: app, opts: opts, log: opts.Logger,

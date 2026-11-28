@@ -54,6 +54,12 @@ func (s *service) QueryWorkflow(ctx context.Context, req *workflowservice.QueryW
 	if err := f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
+	// As the server's QueryWorkflow: oversized query args are rejected
+	// before the query is sent.
+	if err := f.checkBlobSize(protoSize(req.GetQuery().GetQueryArgs()), f.opts.BlobSizeLimitWarn, f.opts.BlobSizeLimitError,
+		"QueryWorkflow", req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId()); err != nil {
+		return nil, err
+	}
 	wfID, runID := req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId()
 	if runID == "" {
 		var err error
@@ -238,6 +244,17 @@ func (f *Frontend) dispatchQuery(ctx context.Context, v *execView, last int64, q
 }
 
 func (s *service) RespondQueryTaskCompleted(ctx context.Context, req *workflowservice.RespondQueryTaskCompletedRequest) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
+	// As the server's RespondQueryTaskCompleted: an oversized result becomes
+	// a failed query answer with no result and the size error as its message.
+	if err := s.f.checkBlobSize(protoSize(req.GetQueryResult()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondQueryTaskCompleted", "", ""); err != nil {
+		req = &workflowservice.RespondQueryTaskCompletedRequest{
+			TaskToken:     req.GetTaskToken(),
+			CompletedType: enumspb.QUERY_RESULT_TYPE_FAILED,
+			QueryResult:   nil,
+			ErrorMessage:  err.Error(),
+		}
+	}
 	it := s.f.claimWT(req.GetTaskToken())
 	if it == nil || it.resp.GetQuery() == nil {
 		return nil, serviceerror.NewNotFound("query task not found")

@@ -59,7 +59,7 @@ func (s *service) ExecuteMultiOperation(ctx context.Context, req *workflowservic
 	}
 	start := proto.Clone(ops[0].GetStartWorkflow()).(*workflowservice.StartWorkflowExecutionRequest)
 	upd := proto.Clone(ops[1].GetUpdateWorkflow()).(*workflowservice.UpdateWorkflowExecutionRequest)
-	if err := checkUpdateWithStart(start, upd); err != nil {
+	if err := checkUpdateWithStart(f, start, upd); err != nil {
 		return nil, err
 	}
 	resp, started, err := f.updateWithStart(ctx, start, upd)
@@ -83,8 +83,8 @@ func (s *service) ExecuteMultiOperation(ctx context.Context, req *workflowservic
 // checkUpdateWithStart checks the operations as a Temporal server's
 // frontend does, and fills in what it fills in: the start's request ID, the
 // update's ID and wait stage.
-func checkUpdateWithStart(start *workflowservice.StartWorkflowExecutionRequest, upd *workflowservice.UpdateWorkflowExecutionRequest) error {
-	errs := []error{checkStartOp(start), checkUpdateOp(upd)}
+func checkUpdateWithStart(f *Frontend, start *workflowservice.StartWorkflowExecutionRequest, upd *workflowservice.UpdateWorkflowExecutionRequest) error {
+	errs := []error{checkStartOp(f, start), checkUpdateOp(upd)}
 	if errs[0] == nil && errs[1] == nil {
 		if start.GetWorkflowId() == upd.GetWorkflowExecution().GetWorkflowId() {
 			return nil
@@ -99,7 +99,7 @@ func checkUpdateWithStart(start *workflowservice.StartWorkflowExecutionRequest, 
 	return serviceerror.NewMultiOperationExecution(multiOpMessage, errs)
 }
 
-func checkStartOp(req *workflowservice.StartWorkflowExecutionRequest) error {
+func checkStartOp(f *Frontend, req *workflowservice.StartWorkflowExecutionRequest) error {
 	if err := validateStart(req); err != nil {
 		return err
 	}
@@ -111,7 +111,9 @@ func checkStartOp(req *workflowservice.StartWorkflowExecutionRequest) error {
 	case req.GetWorkflowStartDelay().AsDuration() > 0:
 		return serviceerror.NewInvalidArgument("WorkflowStartDelay is not supported.")
 	}
-	return nil
+	// The history's ValidateStart, after the frontend's checks: its error
+	// is the start operation's, and the update is aborted.
+	return f.checkStartSizes(req.GetInput(), req.GetMemo(), req.GetWorkflowId(), "ExecuteMultiOperation")
 }
 
 func checkUpdateOp(req *workflowservice.UpdateWorkflowExecutionRequest) error {

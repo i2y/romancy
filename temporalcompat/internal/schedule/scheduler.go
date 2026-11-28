@@ -160,6 +160,12 @@ func normalizeScheduleCopy(sched *schedulepb.Schedule, compiled *Spec) *schedule
 // New validates sched and creates the state of a new schedule at now, then
 // applies initialPatch (which may be nil). namespaceID and id seed the
 // jitter, as the namespace's ID and the schedule ID do on a server.
+// Validate checks a schedule as New and Update do.
+func Validate(sched *schedulepb.Schedule) error {
+	_, err := validateSchedule(sched)
+	return err
+}
+
 func New(namespace, namespaceID, id string, sched *schedulepb.Schedule, initialPatch *schedulepb.SchedulePatch, now time.Time) (*Scheduler, error) {
 	compiled, err := validateSchedule(sched)
 	if err != nil {

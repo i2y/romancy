@@ -49,13 +49,19 @@ func (s *service) GetClusterInfo(context.Context, *workflowservice.GetClusterInf
 	}, nil
 }
 
-func namespaceDescription(ns string) *workflowservice.DescribeNamespaceResponse {
+func namespaceDescription(ns string, opts Options) *workflowservice.DescribeNamespaceResponse {
 	return &workflowservice.DescribeNamespaceResponse{
 		NamespaceInfo: &namespacepb.NamespaceInfo{
 			Name: ns, State: enumspb.NAMESPACE_STATE_REGISTERED, Id: namespaceID(ns),
 			// Updates are served. Capabilities that change how the SDK
 			// behaves (polls completing on shutdown) stay off.
 			Capabilities: &namespacepb.NamespaceInfo_Capabilities{SyncUpdate: true, AsyncUpdate: true},
+			// Later servers report these limits; the SDK's worker then
+			// checks its own payloads against them.
+			Limits: &namespacepb.NamespaceInfo_Limits{
+				BlobSizeLimitError: int64(opts.BlobSizeLimitError),
+				MemoSizeLimitError: int64(opts.MemoSizeLimitError),
+			},
 		},
 		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(72 * time.Hour)},
 		ReplicationConfig: &replicationpb.NamespaceReplicationConfig{
@@ -73,12 +79,12 @@ func (s *service) DescribeNamespace(_ context.Context, req *workflowservice.Desc
 	if id := req.GetId(); id != "" && id != namespaceID(ns) {
 		return nil, serviceerror.NewNamespaceNotFound(id)
 	}
-	return namespaceDescription(ns), nil
+	return namespaceDescription(ns, s.f.opts), nil
 }
 
 func (s *service) ListNamespaces(context.Context, *workflowservice.ListNamespacesRequest) (*workflowservice.ListNamespacesResponse, error) {
 	return &workflowservice.ListNamespacesResponse{
-		Namespaces:    []*workflowservice.DescribeNamespaceResponse{namespaceDescription(s.f.opts.Namespace)},
+		Namespaces:    []*workflowservice.DescribeNamespaceResponse{namespaceDescription(s.f.opts.Namespace, s.f.opts)},
 		NextPageToken: []byte{},
 	}, nil
 }
