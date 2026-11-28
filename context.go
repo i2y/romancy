@@ -144,6 +144,21 @@ func (c *WorkflowContext) Context() context.Context {
 	return c.ctx
 }
 
+// Detach tells romancy that the run is about to wait a long time in its
+// process, as an integration that runs an event loop of its own inside a
+// workflow does (temporalcompat): the background loop that resumed the run
+// stops counting it against its limit (WithMaxConcurrentResumptions,
+// WithMaxConcurrentTimers) and does not wait for it before its next round,
+// so a long run does not hold back the others. The run keeps its lock and
+// goes on; Shutdown still waits for it. Detach does nothing in a run that no
+// background loop resumed (such as the first run StartWorkflow starts in
+// this process), or when it is called again.
+func (c *WorkflowContext) Detach() {
+	if s, ok := c.ctx.Value(runSlotKey{}).(*runSlot); ok {
+		s.detach()
+	}
+}
+
 // WithContext returns a copy of the WorkflowContext with a new underlying context.
 // This is useful for passing transaction contexts to storage operations.
 func (c *WorkflowContext) WithContext(ctx context.Context) *WorkflowContext {

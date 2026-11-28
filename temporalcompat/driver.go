@@ -314,6 +314,11 @@ type run struct {
 }
 
 func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, error) {
+	// A run waits in its process while a workflow task or an activity is
+	// out, which can take long (a task queue no worker polls, an hour-long
+	// activity): the romancy loop that resumed it must not wait for it, nor
+	// count it against its limit, or it holds back every other run.
+	ctx.Detach()
 	attrs := &historypb.WorkflowExecutionStartedEventAttributes{}
 	if err := decodeInto(in.Attrs, attrs); err != nil {
 		return Output{}, fmt.Errorf("decode start attributes: %w", err)

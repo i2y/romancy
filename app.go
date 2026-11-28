@@ -745,11 +745,11 @@ func (a *App) cleanupStaleLocks() error {
 		}
 
 		wg.Add(1)
+		ctx, slot := a.newRunSlot(func() { a.resumptionSem.Release(1); wg.Done() })
 		go func(info storage.StaleWorkflowInfo) {
-			defer wg.Done()
-			defer a.resumptionSem.Release(1)
+			defer slot.end()
 
-			if err := a.resumeWorkflow(a.ctx, info.InstanceID); err != nil {
+			if err := a.resumeWorkflow(ctx, info.InstanceID); err != nil {
 				a.logLoopError("error resuming workflow", err, "instance_id", info.InstanceID)
 			}
 		}(info)
@@ -800,11 +800,11 @@ func (a *App) checkExpiredTimers() error {
 		}
 
 		wg.Add(1)
+		ctx, slot := a.newRunSlot(func() { a.timerSem.Release(1); wg.Done() })
 		go func(timer *storage.TimerSubscription) {
-			defer wg.Done()
-			defer a.timerSem.Release(1)
+			defer slot.end()
 
-			if err := a.handleExpiredTimer(timer); err != nil {
+			if err := a.handleExpiredTimer(ctx, timer); err != nil {
 				a.logLoopError("error handling timer", err, "timer_id", timer.TimerID)
 			}
 		}(timer)
@@ -815,7 +815,8 @@ func (a *App) checkExpiredTimers() error {
 }
 
 // handleExpiredTimer handles a single expired timer.
-func (a *App) handleExpiredTimer(timer *storage.TimerSubscription) error {
+// The run it resumes gets ctx (a.ctx with the loop's run slot).
+func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscription) error {
 	// Get instance to find workflow name
 	instance, err := a.storage.GetInstance(a.ctx, timer.InstanceID)
 	if err != nil {
@@ -890,7 +891,7 @@ func (a *App) handleExpiredTimer(timer *storage.TimerSubscription) error {
 
 	// Resume under this epoch: the engine re-acquires the lock as the same
 	// holder, so no other run can slip in between.
-	return a.resumeWorkflowWithLockID(a.ctx, timer.InstanceID, lockID)
+	return a.resumeWorkflowWithLockID(ctx, timer.InstanceID, lockID)
 }
 
 // errTimerNotAwaited reports a timer fireTimer removed without firing it,
@@ -2146,11 +2147,11 @@ func (a *App) checkRecurredWorkflows() error {
 		}
 
 		wg.Add(1)
+		ctx, slot := a.newRunSlot(func() { a.resumptionSem.Release(1); wg.Done() })
 		go func(instance *storage.WorkflowInstance) {
-			defer wg.Done()
-			defer a.resumptionSem.Release(1)
+			defer slot.end()
 
-			if err := a.handleRecurredWorkflow(instance); err != nil {
+			if err := a.handleRecurredWorkflow(ctx, instance); err != nil {
 				a.logLoopError("error handling recurred workflow", err, "instance_id", instance.InstanceID)
 			}
 		}(instance)
@@ -2161,7 +2162,8 @@ func (a *App) checkRecurredWorkflows() error {
 }
 
 // handleRecurredWorkflow restarts a recurred workflow.
-func (a *App) handleRecurredWorkflow(instance *storage.WorkflowInstance) error {
+// The run it resumes gets ctx (a.ctx with the loop's run slot).
+func (a *App) handleRecurredWorkflow(ctx context.Context, instance *storage.WorkflowInstance) error {
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
 	acquired, err := a.storage.TryAcquireLock(
@@ -2185,7 +2187,7 @@ func (a *App) handleRecurredWorkflow(instance *storage.WorkflowInstance) error {
 
 	// Resume the workflow (it will replay from the recur event and continue)
 	_ = storage.ReleaseLockDetached(a.ctx, a.storage, instance.InstanceID, lockID)
-	return a.resumeWorkflow(a.ctx, instance.InstanceID)
+	return a.resumeWorkflow(ctx, instance.InstanceID)
 }
 
 // ========================================
@@ -2265,6 +2267,62 @@ func (a *App) logLoopError(msg string, err error, args ...any) {
 	slog.Error(msg, attrs...)
 }
 
+// runSlot is the share of a background loop's concurrency that a run the
+// loop resumes holds: a unit of the loop's semaphore, and a place in the
+// batch the loop waits for before its next round. A run that is about to
+// wait a long time in its process gives both back (WorkflowContext.Detach)
+// and goes on outside the batch, so it does not hold back the runs after
+// it; Shutdown waits for it as for the loops.
+type runSlot struct {
+	app      *App
+	mu       sync.Mutex
+	free     func() // gives back the unit and the place
+	detached bool
+	ended    bool
+}
+
+type runSlotKey struct{}
+
+// newRunSlot is the slot of a run a loop resumes: the run gets the returned
+// context, and the loop's goroutine calls end when the run returns.
+func (a *App) newRunSlot(free func()) (context.Context, *runSlot) {
+	s := &runSlot{app: a, free: free}
+	return context.WithValue(a.ctx, runSlotKey{}, s), s
+}
+
+func (s *runSlot) detach() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.detached || s.ended {
+		return
+	}
+	s.detached = true
+	// The loop goroutine that waits for the batch is one of the app's, so
+	// the counter is above zero and Add may race with Shutdown's Wait.
+	s.app.wg.Add(1)
+	s.free()
+}
+
+func (s *runSlot) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	s.ended = true
+	if s.detached {
+		// The loop polled on and backed off while the run went on; a loop
+		// that waits for its batch polls again soon after the batch ends.
+		// Do the same, or an instance made resumable by another process
+		// (a signal right after the run suspends, say) waits out the
+		// backoff.
+		s.app.WakeResumption()
+		s.app.wg.Done()
+		return
+	}
+	s.free()
+}
+
 // resumeResumableWorkflows finds and resumes workflows that are ready.
 // Returns the number of workflows found and any error that occurred.
 func (a *App) resumeResumableWorkflows() (int, error) {
@@ -2302,14 +2360,14 @@ func (a *App) resumeResumableWorkflows() (int, error) {
 		}
 
 		wg.Add(1)
+		ctx, slot := a.newRunSlot(func() { a.resumptionSem.Release(1); wg.Done() })
 		go func(wf *storage.ResumableWorkflow) {
-			defer wg.Done()
-			defer a.resumptionSem.Release(1)
+			defer slot.end()
 
 			// The claim is already ours. When this worker cannot run the
 			// instance (another code version, say), resumeWorkflowWithLockID
 			// frees the lease for a worker that can.
-			if err := a.resumeWorkflowWithLockID(a.ctx, wf.InstanceID, claimEpoch); err != nil &&
+			if err := a.resumeWorkflowWithLockID(ctx, wf.InstanceID, claimEpoch); err != nil &&
 				!errors.Is(err, ErrSourceHashMismatch) {
 				slog.Debug("resume failed", "instance_id", wf.InstanceID, "error", err)
 			}
