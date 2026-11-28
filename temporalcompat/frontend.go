@@ -59,6 +59,12 @@ const (
 	pollWait                   = 20 * time.Second
 	defaultWorkflowTaskTimeout = 10 * time.Second
 	stickyScheduleToStart      = 5 * time.Second
+	// speculativeScheduleToStart is a Temporal server's
+	// SpeculativeWorkflowTaskScheduleToStartTimeout.
+	speculativeScheduleToStart = 5 * time.Second
+	// stickyPollerWindow is how long after its last poll a sticky worker
+	// counts as there (matching's stickyPollerUnavailableWindow).
+	stickyPollerWindow = 10 * time.Second
 )
 
 // WorkflowName is the romancy workflow name of the executions of a task
@@ -389,9 +395,10 @@ func (f *Frontend) ClientOptions(o client.Options) client.Options {
 // queue is a task queue: pollers long-poll it, the driver pushes tasks and
 // may take back one nobody picked up yet.
 type queue[T comparable] struct {
-	mu    sync.Mutex
-	items []T
-	wake  chan struct{}
+	mu      sync.Mutex
+	items   []T
+	wake    chan struct{}
+	waiting int // polls waiting for a task
 }
 
 func newQueue[T comparable]() *queue[T] { return &queue[T]{wake: make(chan struct{})} }
@@ -407,6 +414,14 @@ func (q *queue[T]) push(it T) {
 func (q *queue[T]) pop(ctx context.Context, wait time.Duration) (T, bool) {
 	t := time.NewTimer(wait)
 	defer t.Stop()
+	q.mu.Lock()
+	q.waiting++
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.waiting--
+		q.mu.Unlock()
+	}()
 	for {
 		q.mu.Lock()
 		if len(q.items) > 0 {
@@ -426,6 +441,13 @@ func (q *queue[T]) pop(ctx context.Context, wait time.Duration) (T, bool) {
 			return zero, false
 		}
 	}
+}
+
+// polled reports whether a poll waits on the queue now.
+func (q *queue[T]) polled() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.waiting > 0
 }
 
 // remove takes back a task that is still queued.
@@ -495,7 +517,10 @@ type wtResult struct {
 	failed    *workflowservice.RespondWorkflowTaskFailedRequest
 	query     *workflowservice.RespondQueryTaskCompletedRequest
 	timedOut  bool
-	ack       chan error
+	// schedTimedOut: no worker started the task in its schedule-to-start
+	// timeout.
+	schedTimedOut bool
+	ack           chan error
 }
 
 // takeRequest asks the driver of a workflow task's run for the task on
@@ -850,6 +875,15 @@ func (f *Frontend) cancelPending(ctx context.Context, runID string) (bool, error
 		}
 	}
 	return false, nil
+}
+
+// stickyWorkerAvailable reports whether a worker polls a sticky queue, as
+// matching's check before it takes a task for one: a poll waits on it, or
+// one came in the last 10s. A task for a sticky queue nobody polls goes to
+// the normal queue at once.
+func (f *Frontend) stickyWorkerAvailable(q string) bool {
+	return f.wtQueue(q).polled() ||
+		len(f.pollers.list(q, enumspb.TASK_QUEUE_TYPE_WORKFLOW, time.Now().UTC().Add(-stickyPollerWindow))) > 0
 }
 
 func (f *Frontend) stickyFor(runID string) (stickyInfo, bool) {

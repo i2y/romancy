@@ -65,6 +65,10 @@ type Round struct {
 	// WorkflowTaskScheduled names it even when this process cannot reach the
 	// queue, as on a Temporal server.
 	Sticky string `json:"sticky,omitempty"`
+	// StickyTimeout is the schedule-to-start timeout the worker asked for
+	// with Sticky: a task on the sticky queue that no worker starts in it
+	// times out (TaskQueueScheduleToStartTimeout).
+	StickyTimeout time.Duration `json:"sticky_timeout,omitempty"`
 	// Unstuck: the task named a sticky queue and a worker took it from
 	// another queue, which made the run not sticky any more, as on a
 	// Temporal server (RecordWorkflowTaskStarted).
@@ -305,6 +309,10 @@ type run struct {
 	inboxSeq    int64 // ID of the last inbox message taken
 	sinceRound  int   // of which after the last recorded round
 	skipDelay   bool  // SignalWithStart's signal came (InboxMessage.SkipDelay)
+	// stickyTimeout is the sticky schedule-to-start timeout of the
+	// completion being recorded (record), lastStickyTimeout that of
+	// lastSticky.
+	stickyTimeout, lastStickyTimeout time.Duration
 
 	carry           []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
 	wtAttempt       int32
@@ -426,7 +434,7 @@ func (r *run) execute() (Output, error) {
 		}
 		r.apply(events, rec.Unstuck)
 		r.rejectUpdates(rec.Rejected)
-		r.k, r.lastSticky = k, rec.Sticky
+		r.k, r.lastSticky, r.lastStickyTimeout = k, rec.Sticky, rec.StickyTimeout
 	}
 	for r.wtAttempt > 1 {
 		raw, ok := r.ctx.GetCachedResultRaw(wtRetryID(r.k+1, r.wtAttempt))
@@ -608,9 +616,11 @@ func (r *run) apply(events []*historypb.HistoryEvent, unstuck bool) {
 			r.wtAttempt = r.schedAtt + 1
 		case *historypb.HistoryEvent_WorkflowTaskTimedOutEventAttributes:
 			r.closeAttempted = false
-			if r.schedSticky {
-				// A task on a sticky queue that timed out: the next one goes
-				// to the normal queue as attempt 1 (the CLI's dev server, s3d).
+			if r.schedSticky || a.WorkflowTaskTimedOutEventAttributes.GetTimeoutType() == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START {
+				// A task on a sticky queue that timed out, and one that no
+				// worker started in time, are not attempts (failWorkflowTask):
+				// the next one goes to the normal queue as attempt 1 (the
+				// CLI's dev server, s3d).
 				r.wtAttempt, r.forceTask = 1, true
 				break
 			}
@@ -675,7 +685,10 @@ type wtBuild struct {
 	// the history until a late input converts it to a normal task, with its
 	// scheduled event first (convertSpeculativeWorkflowTaskToNormal).
 	speculative bool
-	events      []*historypb.HistoryEvent // the round in flight, numbered
+	// s2sAt is when the task times out if no worker started it (zero:
+	// never).
+	s2sAt  time.Time
+	events []*historypb.HistoryEvent // the round in flight, numbered
 }
 
 // written reports whether the task's scheduled event is in the history
@@ -742,9 +755,14 @@ func (r *run) workflowTask() (err error) {
 	// after a takeover, a worker that shut down): Temporal names it too and
 	// hands the task to the normal queue at once when the sticky worker is
 	// gone (12ms after the activity completed in s2 on the CLI's dev server).
+	// As on a Temporal server (stickyWorkerAvailable), the task waits on
+	// the sticky queue only while its worker polls it.
 	stickyQ, named := "", r.lastSticky
 	if si, ok := r.f.stickyFor(r.runID); ok && r.lastStarted > 0 && si.lastStarted == r.lastStarted {
-		stickyQ, named = si.queue, si.queue
+		named = si.queue
+		if r.f.stickyWorkerAvailable(si.queue) {
+			stickyQ = si.queue
+		}
 	}
 	tq := &taskqueuepb.TaskQueue{Name: r.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 	if named != "" {
@@ -768,6 +786,16 @@ func (r *run) workflowTask() (err error) {
 		carry: r.numbered(r.carry, r.nextID), sched: sched,
 		started:   newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{RequestId: uuid.NewString()}),
 		afterLate: r.wtAttempt > 1, speculative: speculative,
+	}
+	// As on a Temporal server (TaskQueueScheduleToStartTimeout), a task
+	// scheduled while the run is sticky times out if no worker starts it in
+	// the sticky schedule-to-start timeout, from either queue, and so does a
+	// speculative one in 5s, also once an input made it a normal task.
+	switch {
+	case named != "":
+		b.s2sAt = sched.EventTime.AsTime().Add(r.lastStickyTimeout)
+	case speculative:
+		b.s2sAt = sched.EventTime.AsTime().Add(speculativeScheduleToStart)
 	}
 	r.layout(b)
 	msgs, err := r.updateMessages(b.started.EventId)
@@ -799,6 +827,9 @@ func (r *run) workflowTask() (err error) {
 			_, err = r.endOn(err, round)
 		}
 		return err
+	}
+	if res.schedTimedOut {
+		return r.scheduleToStartTimedOut(round[:len(round)-1], sched, started.EventId)
 	}
 	// The worker's RPC returns once its response is handled: with the
 	// error that stopped the run, or with refused when the server refused
@@ -885,6 +916,7 @@ func (r *run) workflowTask() (err error) {
 			sticky := ""
 			if !r.f.opts.NoSticky && closing == nil {
 				sticky = c.GetStickyAttributes().GetWorkerTaskQueue().GetName()
+				r.stickyTimeout = c.GetStickyAttributes().GetScheduleToStartTimeout().AsDuration()
 			}
 			if speculative && len(c.GetCommands()) == 0 && len(cmdEvents) == 0 && !c.GetForceCreateNewWorkflowTask() {
 				n, err := r.newInputs(false)
@@ -949,6 +981,22 @@ func (r *run) workflowTask() (err error) {
 		}
 		return nil
 	}
+}
+
+// scheduleToStartTimedOut records a workflow task that no worker started in
+// its schedule-to-start timeout (wtBuild.s2sAt), as a Temporal server does
+// (AddWorkflowTaskScheduleToStartTimeoutEvent): the task's events but the
+// started one, and the timeout in its place. The run is not sticky any more,
+// and a new task goes to the normal queue at once, as attempt 1.
+func (r *run) scheduleToStartTimedOut(round []*historypb.HistoryEvent, sched *historypb.HistoryEvent, id int64) error {
+	r.log.Warn("workflow task not started in its schedule-to-start timeout", "queue", sched.GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName())
+	ev := newEvent(time.Now(), &historypb.WorkflowTaskTimedOutEventAttributes{
+		ScheduledEventId: sched.EventId, TimeoutType: enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START,
+	})
+	ev.EventId = id
+	r.f.forgetSticky(r.runID)
+	_, err := r.record(append(round, ev), "", nil, nil, nil)
+	return err
 }
 
 // taskTimedOut records a workflow task that timed out: the first attempt's
@@ -1141,12 +1189,11 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	r.log.Info("workflow task", "k", r.k+1, "attempt", r.wtAttempt, "history", kind, "events", len(events),
 		"first", events[0].EventId, "previous_started", r.lastStarted, "started", b.started.EventId, "queue", q)
 
-	var stickyC, timeoutC, deadlineC <-chan time.Time
-	var stickyTimer *time.Timer
-	if partial {
-		stickyTimer = time.NewTimer(stickyScheduleToStart)
-		defer stickyTimer.Stop()
-		stickyC = stickyTimer.C
+	var s2sC, timeoutC, deadlineC <-chan time.Time
+	if !b.s2sAt.IsZero() {
+		t := time.NewTimer(time.Until(b.s2sAt))
+		defer t.Stop()
+		s2sC = t.C
 	}
 	if !r.deadline.IsZero() {
 		t := time.NewTimer(time.Until(r.deadline))
@@ -1190,7 +1237,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		if timeoutTimer != nil {
 			return
 		}
-		taken, takeC, doneC, timerC, stickyC = nil, nil, nil, nil, nil
+		taken, takeC, doneC, timerC, s2sC = nil, nil, nil, nil, nil
 		if !r.f.speculativeWT(it) {
 			wakeC = nil
 		}
@@ -1269,22 +1316,11 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 				continue
 			}
 			return wtResult{}, it, errRunTimedOut
-		case <-stickyC:
-			// Nobody polls the sticky queue: its worker is gone. The task
-			// goes to the normal queue with the full history.
-			if queue.remove(it) {
-				r.f.forgetSticky(r.runID)
-				partial = false
-				r.f.mu.Lock()
-				it.resp.History = &historypb.History{Events: it.full}
-				r.f.mu.Unlock()
-				queue = r.f.wtQueue(r.queue)
-				queue.push(it)
-				r.log.Info("sticky queue not polled: full history to the normal queue", "queue", q)
-			} else if takeC != nil {
-				// A poll has it and may put it back (handOver): look again.
-				stickyTimer.Reset(time.Second)
-			}
+		case <-s2sC:
+			// No worker started the task in time. A poll that has it now
+			// finds it gone (handOver).
+			queue.remove(it)
+			return wtResult{schedTimedOut: true}, it, nil
 		case <-tick.C:
 			if err := r.checkRunning(); err != nil {
 				return wtResult{}, it, err
@@ -1834,10 +1870,14 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 // task did to updates; the unhandled round does nothing to them.
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
-	unstuck := r.taskUnstuck
-	r.taskUnstuck = false
+	unstuck, stickyTimeout := r.taskUnstuck, r.stickyTimeout
+	r.taskUnstuck, r.stickyTimeout = false, 0
+	if sticky == "" {
+		stickyTimeout = 0
+	}
 	in := roundInput{
-		Round:     Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}), Sticky: sticky, Unstuck: unstuck, Inbox: r.inboxSeq},
+		Round: Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}),
+			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
 	if u != nil {
@@ -1862,9 +1902,9 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	closed = cl != nil
 	if got.Unhandled {
 		r.log.Info("a message reached the inbox while the task closed the workflow: UNHANDLED_COMMAND")
-		events, sticky, closed, u = unhandled, "", false, nil
+		events, sticky, stickyTimeout, closed, u = unhandled, "", 0, false, nil
 	}
-	r.k, r.sinceRound, r.carry, r.lastSticky = k, 0, nil, sticky
+	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout = k, 0, nil, sticky, stickyTimeout
 	r.apply(events, unstuck)
 	if u != nil {
 		r.rejectUpdates(u.rejected)
