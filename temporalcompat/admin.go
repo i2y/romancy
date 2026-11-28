@@ -213,6 +213,7 @@ func (s *service) GetWorkflowExecutionHistoryReverse(ctx context.Context, req *w
 			return nil, err
 		}
 	}
+	s.f.awaitSettled(ctx, runID)
 	v, err := s.f.view(ctx, exec.GetWorkflowId(), runID)
 	if err != nil {
 		return nil, err

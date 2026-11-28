@@ -789,23 +789,27 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 		exec = &commonpb.WorkflowExecution{WorkflowId: exec.GetWorkflowId(), RunId: runID}
 	}
 	closeOnly := req.GetHistoryEventFilterType() == enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT
+	if !closeOnly {
+		// As on a Temporal server, the history has what the requests that
+		// returned before this one wrote.
+		s.f.awaitSettled(ctx, exec.GetRunId())
+	}
 	deadline := time.Now().Add(pollWait)
 	for {
-		// The worker of this process asks while it handles a workflow task
-		// (a sticky cache miss): the task's history includes the events of
-		// the round in flight.
-		if !closeOnly {
-			if full := s.f.inflightHistory(exec.GetRunId()); full != nil {
-				s.f.log.Info("history served to the worker (sticky cache miss)", "wf", exec.GetWorkflowId(), "events", len(full))
-				return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: full}}, nil
-			}
-		}
 		v, err := s.f.view(ctx, exec.GetWorkflowId(), exec.GetRunId())
 		if err != nil {
 			return nil, err
 		}
 		switch {
 		case !closeOnly:
+			// The history of an open run has the events of the workflow
+			// task in flight. The worker of this process asks for them
+			// while it handles the task (a sticky cache miss).
+			if v.closed == nil {
+				if full := s.f.inflightHistory(exec.GetRunId()); full != nil {
+					return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: full}}, nil
+				}
+			}
 			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: v.events}}, nil
 		case v.closed != nil:
 			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: &historypb.History{Events: []*historypb.HistoryEvent{v.closed}}}, nil
@@ -826,6 +830,11 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	}
 	if err := validateExecution(req.GetExecution()); err != nil {
 		return nil, err
+	}
+	if runID := req.GetExecution().GetRunId(); runID != "" {
+		s.f.awaitSettled(ctx, runID)
+	} else if runID, err := s.f.currentRun(ctx, req.GetExecution().GetWorkflowId()); err == nil {
+		s.f.awaitSettled(ctx, runID)
 	}
 	v, err := s.f.view(ctx, req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId())
 	if err != nil {

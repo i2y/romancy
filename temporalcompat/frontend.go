@@ -944,6 +944,12 @@ type localRun struct {
 	// its signal and update checks read (workflowClosing, updateBlocked).
 	wtAttempt      atomic.Int32
 	closeAttempted atomic.Bool
+	// What a history read waits for the driver to take in (awaitSettled):
+	// pokes counts f.poke's calls, answers the RPCs the driver answered,
+	// outcomes the activity outcomes a worker was told are recorded. rest is
+	// what the driver had taken in when it last waited.
+	pokes, answers, outcomes atomic.Int64
+	rest                     atomic.Pointer[restState]
 }
 
 // workflowClosing is a Temporal server's IsWorkflowCloseAttempted() &&
@@ -1018,6 +1024,7 @@ func (f *Frontend) local(runID string) *localRun {
 // poke tells a run of this process that its inbox has a new message.
 func (f *Frontend) poke(runID string) {
 	if lr := f.local(runID); lr != nil {
+		lr.pokes.Add(1) // before the wake: the driver reads the count once it woke (awaitSettled)
 		select {
 		case lr.wake <- struct{}{}:
 		default:

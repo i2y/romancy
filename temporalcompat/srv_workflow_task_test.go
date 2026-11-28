@@ -14,7 +14,7 @@ import (
 )
 
 func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithEmptyResult(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: RespondWorkflowTaskCompleted does not return a new workflow task (ReturnNewWorkflowTask)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -172,7 +172,7 @@ func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithEmptyResult(t *testing.T) {
 }
 
 func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithLocalActivitiesResult(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: RespondWorkflowTaskCompleted does not return a new workflow task (ReturnNewWorkflowTask)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -323,7 +323,7 @@ func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithLocalActivitiesResult(t *tes
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalBeforeRegularWorkflowTaskStarted(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -407,7 +407,7 @@ func TestSrvWorkflowTaskWorkflowTerminationSignalBeforeRegularWorkflowTaskStarte
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalAfterRegularWorkflowTaskStarted(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -491,7 +491,7 @@ func TestSrvWorkflowTaskWorkflowTerminationSignalAfterRegularWorkflowTaskStarted
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalAfterRegularWorkflowTaskStartedAndFailWorkflowTask(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -593,7 +593,7 @@ func TestSrvWorkflowTaskWorkflowTerminationSignalAfterRegularWorkflowTaskStarted
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalBeforeTransientWorkflowTaskStarted(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -717,7 +717,7 @@ func TestSrvWorkflowTaskWorkflowTerminationSignalBeforeTransientWorkflowTaskStar
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalAfterTransientWorkflowTaskStarted(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -834,7 +834,7 @@ func TestSrvWorkflowTaskWorkflowTerminationSignalAfterTransientWorkflowTaskStart
 }
 
 func TestSrvWorkflowTaskWorkflowTerminationSignalAfterTransientWorkflowTaskStartedAndFailWorkflowTask(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
+	t.Skip("temporalcompat: a terminate does not write the workflow task in flight and the inputs it buffered")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

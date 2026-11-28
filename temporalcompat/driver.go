@@ -307,9 +307,12 @@ type run struct {
 	k           int   // rounds recorded
 	receives    int   // Receive calls on the inbox in this run
 	inboxSeq    int64 // ID of the last inbox message taken
-	sinceRound  int   // of which after the last recorded round
-	skipDelay   bool  // SignalWithStart's signal came (InboxMessage.SkipDelay)
-	inBackoff   bool  // waiting for the first task's backoff, which skipDelay ends
+	// pokesSeen and outcomesSeen are the pokes and the counted activity
+	// outcomes the driver has taken in (localRun, awaitSettled).
+	pokesSeen, outcomesSeen int64
+	sinceRound              int  // of which after the last recorded round
+	skipDelay               bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
+	inBackoff               bool // waiting for the first task's backoff, which skipDelay ends
 	// stickyTimeout is the sticky schedule-to-start timeout of the
 	// completion being recorded (record), lastStickyTimeout that of
 	// lastSticky.
@@ -516,6 +519,7 @@ var errTerminated = errors.New("temporalcompat: the run was terminated")
 // terminated ends the romancy instance of a run that a terminate closed:
 // the run applies its parent close policy first (closeSteps).
 func (r *run) terminated() (Output, error) {
+	r.restedFinal()
 	r.closeEvent = newEvent(time.Now(), &historypb.WorkflowExecutionTerminatedEventAttributes{})
 	if err := r.closeSteps(); err != nil {
 		return Output{}, err
@@ -843,6 +847,7 @@ func (r *run) workflowTask() (err error) {
 	var refused error
 	answer := func(err error) {
 		if ack != nil {
+			r.answered()
 			ack <- err
 			ack = nil
 		}
@@ -1295,6 +1300,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			wakeC = nil
 			return nil
 		}
+		r.pokesTaken() // newInputs peeks at the inbox
 		n, err := r.newInputs(false)
 		if err != nil || n == 0 {
 			return err
@@ -1306,6 +1312,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		return nil
 	}
 	for {
+		// Once a worker has the task (and it is not speculative), what
+		// comes waits for the next one, out of the history.
+		r.rested(takeC == nil && wakeC == nil)
 		select {
 		case tr := <-takeC:
 			// As on a Temporal server, no worker gets the task of a run
@@ -1320,6 +1329,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			if err := r.takeTask(it, b, partial, tr); err != nil {
 				return wtResult{}, it, err
 			}
+			r.answered()
 			close(tr.done)
 			onTaken()
 		case <-taken:
@@ -1477,6 +1487,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 // inputsNow takes the inputs there are now: activity outcomes, timers that
 // are due, and the inbox's messages.
 func (r *run) inputsNow() ([]*historypb.HistoryEvent, error) {
+	r.pokesTaken() // drainInbox reads the inbox after this
 	var inputs []*historypb.HistoryEvent
 	// A Receive that completed while the run was suspended, or before the
 	// process stopped, comes first: it arrived before anything seen now.
@@ -1543,6 +1554,7 @@ func (r *run) rewait(it *wtItem, startedAt time.Time) (wtResult, error) {
 	tick := time.NewTicker(r.f.opts.PollInterval)
 	defer tick.Stop()
 	for {
+		r.rested(true)
 		select {
 		case res := <-it.result:
 			return res, nil
@@ -1960,7 +1972,11 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	if u != nil {
 		r.rejectUpdates(u.rejected)
 	}
+	if closed {
+		r.restedFinal() // a history read finds the close event from now on
+	}
 	if closed || (u != nil && len(u.changes) > 0) {
+		r.answered()
 		r.f.upd.notify() // update RPCs waiting in this process look again
 	}
 	r.log.Info("round recorded", "k", k, "events", describeAll(events))
@@ -2012,6 +2028,7 @@ func isTerminal(s storage.WorkflowStatus) bool {
 // finish ends the romancy instance of a closed run. The Temporal status is
 // the close event's; romancy's is completed, failed or cancelled.
 func (r *run) finish() (Output, error) {
+	r.restedFinal()
 	if err := r.closeSteps(); err != nil {
 		return Output{}, err
 	}
@@ -2192,6 +2209,7 @@ func (r *run) waitInProcess(until time.Time) (*actDone, error) {
 	}
 	tick := time.NewTicker(r.f.opts.PollInterval)
 	defer tick.Stop()
+	r.rested(false)
 	select {
 	case d := <-r.done:
 		return &d, nil
@@ -2303,6 +2321,9 @@ func (r *run) dueTimers() []*historypb.HistoryEvent {
 func (r *run) onDone(d actDone) ([]*historypb.HistoryEvent, error) {
 	d.a.running = false
 	delete(r.live, d.a)
+	if d.fin.counted {
+		r.outcomesSeen++
+	}
 	if d.err != nil {
 		return nil, d.err
 	}

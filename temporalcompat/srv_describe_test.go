@@ -16,7 +16,6 @@ import (
 )
 
 func TestSrvDescribeDescribeWorkflowExecution(t *testing.T) {
-	t.Skip("temporalcompat: WorkflowTaskScheduled reaches history only when the task closes")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

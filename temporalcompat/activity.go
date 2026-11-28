@@ -74,6 +74,9 @@ type finalOutcome struct {
 	lastFailure *failurepb.Failure // the previous attempt's failure (ActivityTaskStarted.last_failure)
 	failure     *failurepb.Failure
 	retryState  enumspb.RetryState
+	// counted: the worker's response was counted in localRun.outcomes
+	// before it was answered (answerAttempt).
+	counted bool
 }
 
 var startMarker = romancy.DefineActivity("temporal_activity_start",
@@ -159,13 +162,16 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 		heartbeat = res.heartbeat(heartbeat)
 		switch res.Kind {
 		case "completed", "canceled":
-			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure}, nil
+			counted := r.answerAttempt(res, true)
+			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure, counted: counted}, nil
 		case "not_started":
+			r.answerAttempt(res, false)
 			a.mu.Lock()
 			a.notStarted = true
 			a.mu.Unlock()
 			return finalOutcome{}, nil
 		case "abandoned":
+			r.answerAttempt(res, false)
 			return finalOutcome{}, nil
 		}
 		fail := res.failure(heartbeat)
@@ -179,8 +185,10 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 				}
 				fail.Cause = prevFailure
 			}
-			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure, failure: fail, retryState: state}, nil
+			counted := r.answerAttempt(res, true)
+			return finalOutcome{kind: res.Kind, attempt: n, last: res, lastFailure: prevFailure, failure: fail, retryState: state, counted: counted}, nil
 		}
+		r.answerAttempt(res, false) // a retry: the history does not change
 		next := res.EndedAt.Add(wait)
 		r.log.Info("activity attempt failed: retrying", "activity", a.attrs.GetActivityType().GetName(), "attempt", n,
 			"kind", res.Kind, "lost", res.Lost, "failure", fail.GetMessage(), "retry_in", time.Until(next).Round(time.Millisecond).String())
@@ -282,13 +290,31 @@ func (r *run) attempt(a *actState, n int32, heartbeat *commonpb.Payloads, pre *a
 		romancy.WithTransactional[string, attemptResult](false),
 		romancy.WithRetryPolicy[string, attemptResult](&retry.Policy{MaxAttempts: 1}))
 	res, err := act.Execute(r.ctx, a.attrs.GetActivityType().GetName(), romancy.WithActivityID(actID))
-	if ack != nil {
-		ack <- err // the worker's Respond RPC returns now
-	}
 	if err != nil {
+		if ack != nil {
+			ack <- err // the worker's Respond RPC returns now
+		}
 		return attemptResult{}, err
 	}
+	res.ack = ack // attempts answers it (answerAttempt)
 	return res, nil
+}
+
+// answerAttempt answers the worker's response that ended an attempt, which
+// is recorded now. When the outcome closes the activity, a Temporal server
+// has written its events before it answers: the outcome is counted first
+// (localRun.outcomes), and a history read that starts once the worker's
+// RPC returned waits for the driver to take it in (awaitSettled).
+func (r *run) answerAttempt(res attemptResult, closes bool) (counted bool) {
+	if res.ack == nil {
+		return false
+	}
+	if closes && r.local != nil {
+		r.local.outcomes.Add(1)
+		counted = true
+	}
+	res.ack <- nil // the worker's Respond RPC returns now
+	return counted
 }
 
 // lostAttempt waits for the deadline at which a Temporal server would time

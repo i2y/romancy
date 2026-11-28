@@ -22,7 +22,6 @@ import (
 )
 
 func TestSrvWorkflowStartWorkflowExecution(t *testing.T) {
-	t.Skip("temporalcompat: history shows writes late")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 
