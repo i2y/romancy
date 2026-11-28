@@ -61,6 +61,10 @@ type App struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	// Incoming events being stored or waking the workflows that wait for
+	// them. Shutdown waits for them before it stops the background tasks.
+	eventWG sync.WaitGroup
+
 	// Concurrency control semaphores
 	resumptionSem *semaphore.Weighted
 	timerSem      *semaphore.Weighted
@@ -150,6 +154,19 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.running = false
 	a.mu.Unlock()
 
+	// One deadline for the whole shutdown.
+	waitCtx, cancelWait := context.WithTimeout(ctx, a.config.shutdownTimeout)
+	defer cancelWait()
+
+	// From here on, incoming events are refused with 503. The events
+	// accepted before finish first, while storage and the background tasks
+	// still run. If the deadline passes, cancelling the background tasks
+	// below stops their wakes: an undelivered message stays pending, and the
+	// sweep that requeues waits with pending messages resumes its waiters.
+	// The first runs of the workflows they started are background tasks
+	// (beginRun), cancelled below like the other runs.
+	waitDone(waitCtx, &a.eventWG)
+
 	// Stop outbox relayer if enabled
 	if a.outboxRelayer != nil {
 		a.outboxRelayer.Stop()
@@ -168,18 +185,10 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 
 	// Wait for background tasks with timeout
-	done := make(chan struct{})
-	go func() {
-		a.wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// All tasks completed
-	case <-ctx.Done():
-		return fmt.Errorf("shutdown timed out")
-	case <-time.After(a.config.shutdownTimeout):
+	if !waitDone(waitCtx, &a.wg) {
+		if ctx.Err() != nil {
+			return fmt.Errorf("shutdown timed out")
+		}
 		return fmt.Errorf("shutdown timed out after %v", a.config.shutdownTimeout)
 	}
 
@@ -209,6 +218,36 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// waitDone waits for wg until ctx is done, and answers whether wg finished.
+func waitDone(ctx context.Context, wg *sync.WaitGroup) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// beginEventWork reserves a place for the processing of an incoming event,
+// unless the app is not running: before Start, or once Shutdown has begun.
+// It answers the app's context, for the processing that continues after the
+// answer. The caller calls a.eventWG.Done when the processing ends; while it
+// holds the place, it may add more of its work to a.eventWG.
+func (a *App) beginEventWork() (context.Context, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.running {
+		return nil, false
+	}
+	a.eventWG.Add(1)
+	return a.ctx, true
 }
 
 // initStorage initializes the storage backend.
@@ -549,7 +588,7 @@ func (a *App) tryAcquireLeadership() {
 		int(a.config.leaderLeaseDuration.Seconds()),
 	)
 	if err != nil {
-		slog.Error("leader election error", "error", err)
+		a.logLoopError("leader election error", err)
 		return
 	}
 
@@ -711,7 +750,7 @@ func (a *App) cleanupStaleLocks() error {
 			defer a.resumptionSem.Release(1)
 
 			if err := a.resumeWorkflow(a.ctx, info.InstanceID); err != nil {
-				slog.Error("error resuming workflow", "instance_id", info.InstanceID, "error", err)
+				a.logLoopError("error resuming workflow", err, "instance_id", info.InstanceID)
 			}
 		}(info)
 	}
@@ -766,7 +805,7 @@ func (a *App) checkExpiredTimers() error {
 			defer a.timerSem.Release(1)
 
 			if err := a.handleExpiredTimer(timer); err != nil {
-				slog.Error("error handling timer", "timer_id", timer.TimerID, "error", err)
+				a.logLoopError("error handling timer", err, "timer_id", timer.TimerID)
 			}
 		}(timer)
 	}
@@ -831,7 +870,7 @@ func (a *App) handleExpiredTimer(timer *storage.TimerSubscription) error {
 	// does not run it here, the resumption loop picks it up instead of the
 	// instance waiting for a timer that no longer exists.
 	if err := a.fireTimer(timer, lockID); err != nil {
-		_ = a.storage.ReleaseLock(a.ctx, timer.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, timer.InstanceID, lockID)
 		if errors.Is(err, errTimerNotAwaited) {
 			return nil
 		}
@@ -1007,13 +1046,33 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 
 	// Start workflow execution asynchronously. The run calls the
 	// OnWorkflowStart hook, as every later run of the instance does.
+	runCtx, tracked := a.beginRun()
 	go func() {
-		if err := a.runWorkflow(context.Background(), instanceID, workflowName, input, lockID); err != nil {
+		if tracked {
+			defer a.wg.Done()
+		}
+		if err := a.runWorkflow(runCtx, instanceID, workflowName, input, lockID); err != nil {
 			slog.Error("workflow failed", "instance_id", instanceID, "error", err)
 		}
 	}()
 
 	return instanceID, nil
+}
+
+// beginRun answers the context of a first run that starts now. While the app
+// runs, the run is one of its background tasks: Shutdown cancels it and waits
+// for it before it closes storage, and the instance stays running for a later
+// run, as a resumed run does. The caller calls a.wg.Done when the run ends if
+// tracked is true. Before Start and once Shutdown has begun, the run is not
+// tracked.
+func (a *App) beginRun() (ctx context.Context, tracked bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.running {
+		return context.Background(), false
+	}
+	a.wg.Add(1)
+	return a.ctx, true
 }
 
 // createInstance stores a new instance. When this worker runs the workflow
@@ -1105,7 +1164,7 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 	// A caller may already hold the lock under lockID (a batch claim, a fired
 	// timer); every path that does not reach the engine frees it, so the
 	// instance is not left leased to a run that never happens.
-	release := func() { _ = a.storage.ReleaseLock(ctx, instanceID, lockID) }
+	release := func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }
 
 	// Get the instance to find the workflow name
 	instance, err := a.storage.GetInstance(ctx, instanceID)
@@ -1247,7 +1306,7 @@ func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) err
 	if !acquired {
 		return fmt.Errorf("workflow is locked by another worker")
 	}
-	defer func() { _ = a.storage.ReleaseLock(ctx, instanceID, lockID) }()
+	defer func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }()
 
 	// Note: Event subscription cleanup is handled by CancelInstance
 
@@ -1492,7 +1551,9 @@ func (e *CloudEvent) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// handleCloudEvent handles incoming CloudEvents.
+// handleCloudEvent handles incoming CloudEvents. It answers 202 once the event
+// is stored, 503 while the app is not running and 500 when storing fails; both
+// are retryable, and the sender sends the event again.
 func (a *App) handleCloudEvent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1531,33 +1592,50 @@ func (a *App) handleCloudEvent(w http.ResponseWriter, r *http.Request) {
 		token = r.Header.Get("Ce-" + cloudEventTokenExtension)
 	}
 	delete(event.Extensions, cloudEventTokenExtension)
-	if a.storage != nil {
-		if err := checkChannelSeal(r.Context(), a.storage, storage.CapabilityKindChannelPub, cloudEventChannel(&event), token); err != nil {
-			status, errType, retryable := http.StatusInternalServerError, "InternalError", "true"
-			if errors.Is(err, ErrChannelForbidden) {
-				status, errType, retryable = http.StatusForbidden, "Forbidden", "false"
-			}
-			w.WriteHeader(status)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":      err.Error(),
-				"error_type": errType,
-				"retryable":  retryable,
-			})
-			return
+	if err := a.acceptCloudEvent(r.Context(), &event, token); err != nil {
+		status, errType, retryable := http.StatusInternalServerError, "InternalError", "true"
+		switch {
+		case errors.Is(err, ErrChannelForbidden):
+			status, errType, retryable = http.StatusForbidden, "Forbidden", "false"
+		case errors.Is(err, errAppNotRunning):
+			status, errType = http.StatusServiceUnavailable, "ServiceUnavailable"
 		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":      err.Error(),
+			"error_type": errType,
+			"retryable":  retryable,
+		})
+		return
 	}
-
-	// Process the event asynchronously
-	// Use background context since HTTP request context is canceled after response
-	go a.processCloudEvent(context.Background(), &event)
 
 	// Return 202 Accepted (CloudEvents HTTP Protocol Binding)
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
 }
 
-// processCloudEvent processes an incoming CloudEvent.
-func (a *App) processCloudEvent(ctx context.Context, event *CloudEvent) {
+// errAppNotRunning refuses an incoming event while the app is not running:
+// before Start, or once Shutdown has begun.
+var errAppNotRunning = errors.New("app is not running")
+
+// acceptCloudEvent stores an incoming event before the endpoint answers 202
+// (SEMANTICS §3c): it publishes the event to its channel and creates the
+// instance of the workflow that handles its type. The wake of the workflows
+// waiting on the channel runs after the answer, and Shutdown waits for it. A
+// wake cut short leaves the message pending, and the sweep that requeues
+// waits with pending messages resumes the waiters.
+func (a *App) acceptCloudEvent(ctx context.Context, event *CloudEvent, token string) error {
+	appCtx, ok := a.beginEventWork()
+	if !ok {
+		return errAppNotRunning
+	}
+	defer a.eventWG.Done()
+
+	channelName := cloudEventChannel(event)
+	if err := checkChannelSeal(ctx, a.storage, storage.CapabilityKindChannelPub, channelName, token); err != nil {
+		return err
+	}
+
 	// Call OnEventReceived hook
 	a.hooks.OnEventReceived(ctx, hooks.EventReceivedInfo{
 		EventType:   event.Type,
@@ -1566,27 +1644,95 @@ func (a *App) processCloudEvent(ctx context.Context, event *CloudEvent) {
 		InstanceID:  "", // Not known at this point
 	})
 
-	// First, try to deliver to waiting workflows
-	if err := a.deliverEventToWaitingWorkflows(ctx, event); err != nil {
-		slog.Error("error delivering event to waiting workflows", "error", err)
+	// Workflows waiting via WaitEvent (which receives from a channel) read
+	// the event from its channel.
+	dataJSON, err := cloudEventMessage(event)
+	if err != nil {
+		return err
+	}
+	messageID, err := a.storage.PublishToChannel(ctx, channelName, dataJSON, nil)
+	if err != nil {
+		return fmt.Errorf("failed to publish event to channel: %w", err)
 	}
 
-	// Then, check if this event type triggers a new workflow
+	// An event type that a workflow handles starts that workflow, with the
+	// event data as input. Its first run continues after the answer.
 	a.eventHandlersMu.RLock()
 	workflowName, hasHandler := a.eventHandlers[event.Type]
 	a.eventHandlersMu.RUnlock()
-
 	if hasHandler {
-		// Start a new workflow with the event data as input
 		var inputData any
 		if event.Data != nil {
 			_ = json.Unmarshal(event.Data, &inputData)
 		}
-
-		_, err := a.startWorkflow(ctx, workflowName, inputData, &startOptions{})
-		if err != nil {
-			slog.Error("error starting workflow from event", "workflow", workflowName, "error", err)
+		if _, err := a.startWorkflow(ctx, workflowName, inputData, &startOptions{}); err != nil {
+			return fmt.Errorf("failed to start workflow %s from event: %w", workflowName, err)
 		}
+	}
+
+	// Wake up waiting subscribers. DeliverChannelMessageWithLock takes the
+	// lock of each one and records the message in its history.
+	target := cloudEventTarget(event)
+	a.eventWG.Add(1)
+	go func() {
+		defer a.eventWG.Done()
+		a.wakeWaitingChannelSubscribers(appCtx, channelName, messageID, dataJSON, nil)
+		if target != "" {
+			a.resumeWaitOnTypeAlone(appCtx, target, event.Type)
+		}
+	}()
+	return nil
+}
+
+// resumeWaitOnTypeAlone returns the target of a targeted event to running
+// when it waits on the event type alone: a WaitEvent that began before
+// targeted events were stored on the instance's direct channel, which its
+// wait does not cover (or a plain Receive of the type). The next WaitEvent
+// of the run reads the event there. A WaitEvent that waits on both channels
+// got the event from the wake.
+func (a *App) resumeWaitOnTypeAlone(ctx context.Context, instanceID, eventType string) {
+	waiting := func() (string, bool) {
+		sub, err := a.storage.GetChannelSubscription(ctx, instanceID, eventType)
+		if err != nil || sub == nil || sub.ActivityID == "" {
+			return "", false
+		}
+		mailbox, err := a.storage.GetChannelSubscription(ctx, instanceID, fmt.Sprintf("%s:%s", eventType, instanceID))
+		if err != nil || (mailbox != nil && mailbox.ActivityID != "") {
+			return "", false
+		}
+		return sub.ActivityID, true
+	}
+	activityID, ok := waiting()
+	if !ok {
+		return
+	}
+	lockID := storage.NewLockIdentity(a.config.workerID)
+	acquired, err := a.storage.TryAcquireLock(ctx, instanceID, lockID, int(a.config.staleLockTimeout.Seconds()))
+	if err != nil || !acquired {
+		return // a delivery or a run has the instance; its next WaitEvent reads the event
+	}
+	defer func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }()
+	instance, err := a.storage.GetInstance(ctx, instanceID)
+	if err != nil || instance == nil || instance.Status != storage.StatusWaitingForMessage {
+		return
+	}
+	if current, ok := waiting(); !ok || current != activityID {
+		return // the wait ended or changed meanwhile
+	}
+	txCtx, err := a.storage.BeginTransaction(ctx)
+	if err != nil {
+		return
+	}
+	if err := a.storage.ClearChannelWaitingState(txCtx, instanceID, eventType); err != nil {
+		_ = a.storage.RollbackTransaction(txCtx)
+		return
+	}
+	if err := a.storage.UpdateInstanceStatusIfLocked(txCtx, instanceID, storage.StatusRunning, "", lockID); err != nil {
+		_ = a.storage.RollbackTransaction(txCtx)
+		return
+	}
+	if err := a.storage.CommitTransaction(txCtx); err != nil {
+		slog.Debug("could not resume the target of a targeted event", "instance_id", instanceID, "error", err)
 	}
 }
 
@@ -1595,24 +1741,26 @@ func (a *App) processCloudEvent(ctx context.Context, event *CloudEvent) {
 const cloudEventTokenExtension = "capabilitytoken"
 
 // cloudEventChannel is the channel an incoming event is published to: its
-// type, or "{type}:{instance}" for an event targeted at one instance with
-// the romancyinstanceid extension (Edda approach).
+// type, or the target's direct channel "{type}:{instance}" for an event
+// targeted at one instance with the romancyinstanceid extension, so that no
+// other instance receives it (SEMANTICS §3c).
 func cloudEventChannel(event *CloudEvent) string {
-	if id, ok := event.Extensions["romancyinstanceid"].(string); ok && id != "" {
+	if id := cloudEventTarget(event); id != "" {
 		return fmt.Sprintf("%s:%s", event.Type, id)
 	}
 	return event.Type
 }
 
-// deliverEventToWaitingWorkflows delivers an event to workflows waiting for it.
-// Uses the unified channel system: event_type is used as the channel name.
-// Workflows waiting via WaitEvent (which internally uses Receive) are subscribed to the event_type channel.
-func (a *App) deliverEventToWaitingWorkflows(ctx context.Context, event *CloudEvent) error {
-	if a.storage == nil {
-		return nil
-	}
+// cloudEventTarget is the instance an event is targeted at (the
+// romancyinstanceid extension), or "" for an event of every waiter.
+func cloudEventTarget(event *CloudEvent) string {
+	id, _ := event.Extensions["romancyinstanceid"].(string)
+	return id
+}
 
-	// Prepare CloudEvent data in ReceivedEvent format
+// cloudEventMessage is the channel message of an incoming event, in the
+// ReceivedEvent format that WaitEvent reads.
+func cloudEventMessage(event *CloudEvent) ([]byte, error) {
 	eventData := map[string]any{
 		"id":          event.ID,
 		"type":        event.Type,
@@ -1634,22 +1782,9 @@ func (a *App) deliverEventToWaitingWorkflows(ctx context.Context, event *CloudEv
 
 	dataJSON, err := json.Marshal(eventData)
 	if err != nil {
-		return fmt.Errorf("failed to serialize event data: %w", err)
+		return nil, fmt.Errorf("failed to serialize event data: %w", err)
 	}
-
-	channelName := cloudEventChannel(event)
-
-	// Publish to channel using event.Type as channel name
-	messageID, err := a.storage.PublishToChannel(ctx, channelName, dataJSON, nil)
-	if err != nil {
-		return fmt.Errorf("failed to publish event to channel: %w", err)
-	}
-
-	// Wake up waiting subscribers using the unified channel system
-	// This uses DeliverChannelMessageWithLock which handles locking and history recording
-	a.wakeWaitingChannelSubscribers(ctx, channelName, messageID, dataJSON, nil)
-
-	return nil
+	return dataJSON, nil
 }
 
 // wakeWaitingChannelSubscribers delivers a message to waiting channel subscribers.
@@ -1821,7 +1956,7 @@ func (a *App) checkChannelTimeouts() error {
 			defer a.messageSem.Release(1)
 
 			if err := a.handleChannelTimeout(sub); err != nil {
-				slog.Error("error handling channel timeout", "instance_id", sub.InstanceID, "error", err)
+				a.logLoopError("error handling channel timeout", err, "instance_id", sub.InstanceID)
 			}
 		}(sub)
 	}
@@ -1855,12 +1990,12 @@ func (a *App) handleChannelTimeout(sub *storage.ChannelSubscription) error {
 	// record into the instance's history nor bring it back to running.
 	instance, err := a.storage.GetInstance(a.ctx, sub.InstanceID)
 	if err != nil {
-		_ = a.storage.ReleaseLock(a.ctx, sub.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, sub.InstanceID, lockID)
 		return err
 	}
 	current, err := a.storage.GetChannelSubscription(a.ctx, sub.InstanceID, sub.Channel)
 	if err != nil {
-		_ = a.storage.ReleaseLock(a.ctx, sub.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, sub.InstanceID, lockID)
 		return err
 	}
 	// Same wait = same activity id and same deadline as the scan saw (a
@@ -1868,14 +2003,14 @@ func (a *App) handleChannelTimeout(sub *storage.ChannelSubscription) error {
 	// the scan already compared that deadline with the database clock.
 	if instance == nil || current == nil || current.ActivityID != sub.ActivityID ||
 		current.TimeoutAt == nil || sub.TimeoutAt == nil || !current.TimeoutAt.Equal(*sub.TimeoutAt) {
-		_ = a.storage.ReleaseLock(a.ctx, sub.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, sub.InstanceID, lockID)
 		return nil
 	}
 	if instance.Status != storage.StatusWaitingForMessage {
 		// The wait outlived its instance's suspension (the instance resumed
 		// or terminated without clearing it): drop it.
 		err := a.storage.ClearChannelWaitingState(a.ctx, sub.InstanceID, sub.Channel)
-		_ = a.storage.ReleaseLock(a.ctx, sub.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, sub.InstanceID, lockID)
 		return err
 	}
 	workflowName := instance.WorkflowName
@@ -1909,7 +2044,7 @@ func (a *App) handleChannelTimeout(sub *storage.ChannelSubscription) error {
 	// transaction: a crash in between must not leave it waiting_for_message
 	// with no wait left for a delivery, a timeout or the requeue to find.
 	err = a.fireReceiveTimeout(historyEvent, sub.Channel, lockID)
-	_ = a.storage.ReleaseLock(a.ctx, sub.InstanceID, lockID)
+	_ = storage.ReleaseLockDetached(a.ctx, a.storage, sub.InstanceID, lockID)
 	if errors.Is(err, storage.ErrInstanceTerminated) {
 		return nil // cancelled meanwhile
 	}
@@ -1996,7 +2131,7 @@ func (a *App) checkRecurredWorkflows() error {
 			defer a.resumptionSem.Release(1)
 
 			if err := a.handleRecurredWorkflow(instance); err != nil {
-				slog.Error("error handling recurred workflow", "instance_id", instance.InstanceID, "error", err)
+				a.logLoopError("error handling recurred workflow", err, "instance_id", instance.InstanceID)
 			}
 		}(instance)
 	}
@@ -2024,12 +2159,12 @@ func (a *App) handleRecurredWorkflow(instance *storage.WorkflowInstance) error {
 
 	// Update status back to running
 	if err := a.storage.UpdateInstanceStatusIfLocked(a.ctx, instance.InstanceID, storage.StatusRunning, "", lockID); err != nil {
-		_ = a.storage.ReleaseLock(a.ctx, instance.InstanceID, lockID)
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, instance.InstanceID, lockID)
 		return fmt.Errorf("failed to update status: %w", err)
 	}
 
 	// Resume the workflow (it will replay from the recur event and continue)
-	_ = a.storage.ReleaseLock(a.ctx, instance.InstanceID, lockID)
+	_ = storage.ReleaseLockDetached(a.ctx, a.storage, instance.InstanceID, lockID)
 	return a.resumeWorkflow(a.ctx, instance.InstanceID)
 }
 
@@ -2096,15 +2231,18 @@ func (a *App) WakeResumption() {
 	}
 }
 
-// logLoopError logs an error of a background loop. Once the app shuts down,
-// its context is cancelled and so are the queries of the loops: such an error
-// is logged at debug level only.
-func (a *App) logLoopError(msg string, err error) {
+// logLoopError logs an error of a background loop, after the key-value pairs
+// in args. Once the app shuts down, its context is cancelled and so are the
+// queries of the loops: such an error is logged at debug level only.
+func (a *App) logLoopError(msg string, err error, args ...any) {
+	attrs := make([]any, 0, len(args)+2)
+	attrs = append(attrs, args...)
+	attrs = append(attrs, "error", err)
 	if a.ctx != nil && a.ctx.Err() != nil {
-		slog.Debug(msg, "error", err)
+		slog.Debug(msg, attrs...)
 		return
 	}
-	slog.Error(msg, "error", err)
+	slog.Error(msg, attrs...)
 }
 
 // resumeResumableWorkflows finds and resumes workflows that are ready.
@@ -2138,7 +2276,7 @@ func (a *App) resumeResumableWorkflows() (int, error) {
 		// started are handed back instead of waiting out their lease.
 		if a.ctx.Err() != nil || a.resumptionSem.Acquire(a.ctx, 1) != nil {
 			for _, rest := range workflows[i:] {
-				_ = a.storage.ReleaseLock(context.WithoutCancel(a.ctx), rest.InstanceID, claimEpoch)
+				_ = storage.ReleaseLockDetached(a.ctx, a.storage, rest.InstanceID, claimEpoch)
 			}
 			break
 		}

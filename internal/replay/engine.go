@@ -326,7 +326,7 @@ func (e *Engine) StartWorkflowWithLockID(
 		slog.Debug("instance claimed by another run before its first run", "instance_id", instanceID)
 		return nil
 	}
-	defer func() { _ = e.storage.ReleaseLock(ctx, instanceID, lockID) }()
+	defer func() { _ = storage.ReleaseLockDetached(ctx, e.storage, instanceID, lockID) }()
 
 	// Update status to running. A terminated instance (cancelled while it
 	// waited) is not run again.
@@ -368,7 +368,7 @@ func (e *Engine) ResumeWorkflowWithLockID(
 	if !acquired {
 		return fmt.Errorf("failed to acquire lock for instance %s", instanceID)
 	}
-	defer func() { _ = e.storage.ReleaseLock(ctx, instanceID, lockID) }()
+	defer func() { _ = storage.ReleaseLockDetached(ctx, e.storage, instanceID, lockID) }()
 
 	// Update status to running. A terminated instance (cancelled while it
 	// waited) is not run again.
@@ -722,7 +722,7 @@ func (e *Engine) handleChannelMessageSuspend(ctx context.Context, instanceID str
 	// registered=false means a message was already pending at registration
 	// time: the instance is left 'running' and unlocked so a resumption
 	// replays it and Receive drains the pending message.
-	if _, err := e.storage.RegisterChannelReceiveAndReleaseLock(ctx, instanceID, sig.Channel, lockID, sig.ActivityID, timeoutAt); err != nil {
+	if _, err := e.storage.RegisterChannelReceiveAndReleaseLock(ctx, instanceID, sig.Channel, lockID, sig.ActivityID, timeoutAt, sig.AlsoChannels...); err != nil {
 		if errors.Is(err, storage.ErrInstanceTerminated) {
 			return nil // cancelled during this run: no wait is registered
 		}
