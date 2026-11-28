@@ -1,0 +1,302 @@
+package temporalcompat
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// newEvent wraps event attributes into a history event without an ID.
+func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
+	e := &historypb.HistoryEvent{EventTime: timestamppb.New(t.UTC())}
+	switch a := attrs.(type) {
+	case *historypb.WorkflowExecutionStartedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: a}
+	case *historypb.WorkflowTaskScheduledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED
+		e.Attributes = &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{WorkflowTaskScheduledEventAttributes: a}
+	case *historypb.WorkflowTaskStartedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED
+		e.Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{WorkflowTaskStartedEventAttributes: a}
+	case *historypb.WorkflowTaskCompletedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED
+		e.Attributes = &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{WorkflowTaskCompletedEventAttributes: a}
+	case *historypb.WorkflowTaskFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED
+		e.Attributes = &historypb.HistoryEvent_WorkflowTaskFailedEventAttributes{WorkflowTaskFailedEventAttributes: a}
+	case *historypb.WorkflowTaskTimedOutEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT
+		e.Attributes = &historypb.HistoryEvent_WorkflowTaskTimedOutEventAttributes{WorkflowTaskTimedOutEventAttributes: a}
+	case *historypb.ActivityTaskScheduledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: a}
+	case *historypb.ActivityTaskStartedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes: a}
+	case *historypb.ActivityTaskCompletedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: a}
+	case *historypb.ActivityTaskFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskFailedEventAttributes{ActivityTaskFailedEventAttributes: a}
+	case *historypb.ActivityTaskTimedOutEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes{ActivityTaskTimedOutEventAttributes: a}
+	case *historypb.ActivityTaskCancelRequestedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes{ActivityTaskCancelRequestedEventAttributes: a}
+	case *historypb.ActivityTaskCanceledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED
+		e.Attributes = &historypb.HistoryEvent_ActivityTaskCanceledEventAttributes{ActivityTaskCanceledEventAttributes: a}
+	case *historypb.TimerStartedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_TIMER_STARTED
+		e.Attributes = &historypb.HistoryEvent_TimerStartedEventAttributes{TimerStartedEventAttributes: a}
+	case *historypb.TimerFiredEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_TIMER_FIRED
+		e.Attributes = &historypb.HistoryEvent_TimerFiredEventAttributes{TimerFiredEventAttributes: a}
+	case *historypb.TimerCanceledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_TIMER_CANCELED
+		e.Attributes = &historypb.HistoryEvent_TimerCanceledEventAttributes{TimerCanceledEventAttributes: a}
+	case *historypb.MarkerRecordedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_MARKER_RECORDED
+		e.Attributes = &historypb.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes: a}
+	case *historypb.WorkflowExecutionSignaledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: a}
+	case *historypb.WorkflowExecutionCancelRequestedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionCancelRequestedEventAttributes{WorkflowExecutionCancelRequestedEventAttributes: a}
+	case *historypb.WorkflowExecutionCompletedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: a}
+	case *historypb.WorkflowExecutionFailedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{WorkflowExecutionFailedEventAttributes: a}
+	case *historypb.WorkflowExecutionCanceledEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes{WorkflowExecutionCanceledEventAttributes: a}
+	case *historypb.WorkflowExecutionTerminatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{WorkflowExecutionTerminatedEventAttributes: a}
+	case *historypb.UpsertWorkflowSearchAttributesEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES
+		e.Attributes = &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{UpsertWorkflowSearchAttributesEventAttributes: a}
+	case *historypb.WorkflowPropertiesModifiedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED
+		e.Attributes = &historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{WorkflowPropertiesModifiedEventAttributes: a}
+	default:
+		panic(fmt.Sprintf("newEvent: unsupported attributes %T", attrs))
+	}
+	return e
+}
+
+func workflowTaskTimeout(req *workflowservice.StartWorkflowExecutionRequest) time.Duration {
+	if d := req.GetWorkflowTaskTimeout(); d != nil && d.AsDuration() > 0 {
+		return d.AsDuration()
+	}
+	return defaultWorkflowTaskTimeout
+}
+
+// startedEvent is event 1, made from the start request.
+func startedEvent(req *workflowservice.StartWorkflowExecutionRequest, in StartInput) *historypb.HistoryEvent {
+	e := newEvent(in.StartTime, &historypb.WorkflowExecutionStartedEventAttributes{
+		WorkflowType:             req.GetWorkflowType(),
+		TaskQueue:                &taskqueuepb.TaskQueue{Name: req.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Header:                   req.GetHeader(),
+		Input:                    req.GetInput(),
+		WorkflowExecutionTimeout: req.GetWorkflowExecutionTimeout(),
+		WorkflowRunTimeout:       req.GetWorkflowRunTimeout(),
+		WorkflowTaskTimeout:      durationpb.New(workflowTaskTimeout(req)),
+		OriginalExecutionRunId:   in.RunID,
+		FirstExecutionRunId:      in.RunID,
+		Identity:                 req.GetIdentity(),
+		Attempt:                  1,
+		RetryPolicy:              req.GetRetryPolicy(),
+		CronSchedule:             req.GetCronSchedule(),
+		Memo:                     req.GetMemo(),
+		SearchAttributes:         req.GetSearchAttributes(),
+	})
+	e.EventId = 1
+	return e
+}
+
+// linkStarted points each activity close event at the ActivityTaskStarted
+// event just before it: both are written when the last attempt ends, as on
+// a Temporal server.
+func linkStarted(events []*historypb.HistoryEvent) {
+	for i := 1; i < len(events); i++ {
+		prev := events[i-1].GetActivityTaskStartedEventAttributes()
+		if prev == nil {
+			continue
+		}
+		sched, started := prev.GetScheduledEventId(), events[i-1].GetEventId()
+		switch a := events[i].Attributes.(type) {
+		case *historypb.HistoryEvent_ActivityTaskCompletedEventAttributes:
+			if a.ActivityTaskCompletedEventAttributes.ScheduledEventId == sched {
+				a.ActivityTaskCompletedEventAttributes.StartedEventId = started
+			}
+		case *historypb.HistoryEvent_ActivityTaskFailedEventAttributes:
+			if a.ActivityTaskFailedEventAttributes.ScheduledEventId == sched {
+				a.ActivityTaskFailedEventAttributes.StartedEventId = started
+			}
+		case *historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes:
+			if a.ActivityTaskTimedOutEventAttributes.ScheduledEventId == sched {
+				a.ActivityTaskTimedOutEventAttributes.StartedEventId = started
+			}
+		case *historypb.HistoryEvent_ActivityTaskCanceledEventAttributes:
+			if a.ActivityTaskCanceledEventAttributes.ScheduledEventId == sched {
+				a.ActivityTaskCanceledEventAttributes.StartedEventId = started
+			}
+		}
+	}
+}
+
+// activityScheduledID is the ScheduledEventId an activity event refers to.
+func activityScheduledID(e *historypb.HistoryEvent) int64 {
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_ActivityTaskStartedEventAttributes:
+		return a.ActivityTaskStartedEventAttributes.GetScheduledEventId()
+	case *historypb.HistoryEvent_ActivityTaskCompletedEventAttributes:
+		return a.ActivityTaskCompletedEventAttributes.GetScheduledEventId()
+	case *historypb.HistoryEvent_ActivityTaskFailedEventAttributes:
+		return a.ActivityTaskFailedEventAttributes.GetScheduledEventId()
+	case *historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes:
+		return a.ActivityTaskTimedOutEventAttributes.GetScheduledEventId()
+	case *historypb.HistoryEvent_ActivityTaskCanceledEventAttributes:
+		return a.ActivityTaskCanceledEventAttributes.GetScheduledEventId()
+	case *historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes:
+		return a.ActivityTaskCancelRequestedEventAttributes.GetScheduledEventId()
+	}
+	return 0
+}
+
+func isClose(t enumspb.EventType) bool {
+	switch t {
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
+		return true
+	}
+	return false
+}
+
+// withRetryDefaults fills a retry policy the way the server does.
+func withRetryDefaults(p *commonpb.RetryPolicy) *commonpb.RetryPolicy {
+	out := &commonpb.RetryPolicy{}
+	if p != nil {
+		out = proto.Clone(p).(*commonpb.RetryPolicy)
+	}
+	if out.InitialInterval == nil || out.InitialInterval.AsDuration() <= 0 {
+		out.InitialInterval = durationpb.New(time.Second)
+	}
+	if out.BackoffCoefficient < 1 {
+		out.BackoffCoefficient = 2
+	}
+	if out.MaximumInterval == nil || out.MaximumInterval.AsDuration() <= 0 {
+		out.MaximumInterval = durationpb.New(100 * out.InitialInterval.AsDuration())
+	}
+	return out
+}
+
+// describe is a compact form of an event for logs and reports.
+func describe(e *historypb.HistoryEvent) string {
+	name := e.EventType.String()
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_ActivityTaskScheduledEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.ActivityTaskScheduledEventAttributes.GetActivityType().GetName())
+	case *historypb.HistoryEvent_ActivityTaskStartedEventAttributes:
+		at := a.ActivityTaskStartedEventAttributes
+		if f := at.GetLastFailure(); f != nil {
+			return fmt.Sprintf("%d %s(attempt %d, last failure: %s)", e.EventId, name, at.GetAttempt(), f.GetMessage())
+		}
+		return fmt.Sprintf("%d %s(attempt %d)", e.EventId, name, at.GetAttempt())
+	case *historypb.HistoryEvent_TimerStartedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.TimerStartedEventAttributes.GetStartToFireTimeout().AsDuration())
+	case *historypb.HistoryEvent_MarkerRecordedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.MarkerRecordedEventAttributes.GetMarkerName())
+	case *historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.WorkflowExecutionSignaledEventAttributes.GetSignalName())
+	case *historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes:
+		var parts []string
+		if a.WorkflowTaskScheduledEventAttributes.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
+			parts = append(parts, "sticky")
+		}
+		if n := a.WorkflowTaskScheduledEventAttributes.GetAttempt(); n > 1 {
+			parts = append(parts, fmt.Sprintf("attempt %d", n))
+		}
+		if len(parts) > 0 {
+			return fmt.Sprintf("%d %s(%s)", e.EventId, name, strings.Join(parts, ", "))
+		}
+	case *historypb.HistoryEvent_WorkflowTaskFailedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.WorkflowTaskFailedEventAttributes.GetCause())
+	case *historypb.HistoryEvent_WorkflowTaskTimedOutEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.WorkflowTaskTimedOutEventAttributes.GetTimeoutType())
+	case *historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes:
+		at := a.ActivityTaskTimedOutEventAttributes
+		return fmt.Sprintf("%d %s(%s, %s)", e.EventId, name,
+			at.GetFailure().GetTimeoutFailureInfo().GetTimeoutType(), at.GetRetryState())
+	case *historypb.HistoryEvent_ActivityTaskFailedEventAttributes:
+		return fmt.Sprintf("%d %s(%s)", e.EventId, name, a.ActivityTaskFailedEventAttributes.GetRetryState())
+	}
+	return fmt.Sprintf("%d %s", e.EventId, name)
+}
+
+func describeAll(events []*historypb.HistoryEvent) string {
+	parts := make([]string, len(events))
+	for i, e := range events {
+		parts[i] = describe(e)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func pj(m proto.Message) json.RawMessage {
+	if m == nil || !m.ProtoReflect().IsValid() {
+		return nil
+	}
+	b, err := protojson.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func decodeInto(raw json.RawMessage, m proto.Message) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	return protojson.Unmarshal(raw, m)
+}
+
+func payloads(raw json.RawMessage) *commonpb.Payloads {
+	if len(raw) == 0 {
+		return nil
+	}
+	p := &commonpb.Payloads{}
+	if err := protojson.Unmarshal(raw, p); err != nil {
+		return nil
+	}
+	return p
+}
+
+func decodeEvents(raw json.RawMessage) ([]*historypb.HistoryEvent, error) {
+	h := &historypb.History{}
+	if err := decodeInto(raw, h); err != nil {
+		return nil, fmt.Errorf("decode round history: %w", err)
+	}
+	return h.Events, nil
+}
+
+// DescribeEvent is the compact form of an event the reports use.
+func DescribeEvent(e *historypb.HistoryEvent) string { return describe(e) }

@@ -1,0 +1,407 @@
+// Package temporalcompat serves Temporal's WorkflowService in process, on
+// top of romancy.
+//
+// The official Temporal Go SDK connects to it over an in-memory gRPC
+// connection (bufconn); nothing in the SDK is changed. One Temporal workflow
+// execution is one romancy instance, run by a romancy workflow (driver.go)
+// that keeps the execution's history in Temporal's own event format. A
+// round is one workflow task: its inputs (signals, activity results, timers
+// that fired, cancel requests), the task's scheduled/started/completed
+// events and the events of the commands the worker returned. The round is
+// recorded after the worker completed the task and before any command is
+// carried out.
+//
+// The SDK does everything on the workflow side: the coroutine dispatcher,
+// matching commands against the history (nondeterminism), GetVersion
+// markers, SDK flags, the sticky cache. The frontend does what a Temporal
+// server does for one execution: it turns commands into events, runs the
+// activity attempts (retry policy, timeouts, heartbeats) and hands tasks to
+// the worker of its own process.
+package temporalcompat
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/i2y/romancy"
+)
+
+const (
+	Namespace = "default"
+	Inbox     = "temporal_inbox"
+
+	pollWait                   = 20 * time.Second
+	defaultWorkflowTaskTimeout = 10 * time.Second
+	stickyScheduleToStart      = 5 * time.Second
+)
+
+// WorkflowName is the romancy workflow name of the executions of a task
+// queue: a process runs the executions of the queues it serves.
+func WorkflowName(taskQueue string) string { return "temporal/" + taskQueue }
+
+// Options configures a Frontend.
+type Options struct {
+	// TaskQueues are the queues whose executions this process runs. A
+	// process that only starts or signals workflows leaves it empty.
+	TaskQueues []string
+	Logger     *slog.Logger
+	// PollInterval is how often in-process waits look at the inbox and the
+	// instance status (200ms).
+	PollInterval time.Duration
+	// NoSticky sends every workflow task with the full history.
+	NoSticky bool
+}
+
+// Frontend is the in-process WorkflowService.
+type Frontend struct {
+	app  *romancy.App
+	opts Options
+	log  *slog.Logger
+	lis  *bufconn.Listener
+	srv  *grpc.Server
+
+	mu       sync.Mutex
+	wtq      map[string]*queue[*wtItem]
+	atq      map[string]*queue[*atItem]
+	wts      map[string]*wtItem    // workflow tasks waiting for a response, by token
+	ats      map[string]*atItem    // activity tasks waiting for a response, by token
+	sticky   map[string]stickyInfo // by run ID
+	inflight map[string]*wtItem    // the workflow task in flight, by run ID
+}
+
+type stickyInfo struct {
+	queue       string
+	lastStarted int64 // started event ID of the last task the worker completed
+}
+
+// New creates the frontend and registers the romancy workflows of its task
+// queues; call it before app.Start.
+func New(app *romancy.App, opts Options) *Frontend {
+	if opts.PollInterval == 0 {
+		opts.PollInterval = 200 * time.Millisecond
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	f := &Frontend{
+		app: app, opts: opts, log: opts.Logger,
+		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
+		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
+		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{},
+	}
+	for _, q := range opts.TaskQueues {
+		romancy.RegisterWorkflow(app, romancy.DefineWorkflow(WorkflowName(q), f.run))
+	}
+	return f
+}
+
+// Start serves the WorkflowService on the in-memory listener.
+func (f *Frontend) Start() {
+	f.lis = bufconn.Listen(8 << 20)
+	// Handlers return serviceerror values; the SDK reads their gRPC status
+	// (NotFound, AlreadyStarted, ...), as a Temporal server sends it.
+	f.srv = grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		resp, err := h(ctx, req)
+		if err != nil {
+			return nil, serviceerror.ToStatus(err).Err()
+		}
+		return resp, nil
+	}))
+	workflowservice.RegisterWorkflowServiceServer(f.srv, &service{f: f})
+	go func() { _ = f.srv.Serve(f.lis) }()
+}
+
+// Stop stops serving; pending long polls end.
+func (f *Frontend) Stop() {
+	if f.srv != nil {
+		f.srv.Stop()
+	}
+}
+
+// ClientOptions points Temporal client options at this frontend. Pass the
+// result to the SDK's client.Dial; worker.New then takes that client as is.
+func (f *Frontend) ClientOptions(o client.Options) client.Options {
+	o.HostPort = "passthrough:///romancy"
+	if o.Namespace == "" {
+		o.Namespace = Namespace
+	}
+	o.ConnectionOptions.DialOptions = append(o.ConnectionOptions.DialOptions,
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return f.lis.DialContext(ctx) }))
+	return o
+}
+
+// --- task queues -------------------------------------------------------------
+
+// queue is a task queue: pollers long-poll it, the driver pushes tasks and
+// may take back one nobody picked up yet.
+type queue[T comparable] struct {
+	mu    sync.Mutex
+	items []T
+	wake  chan struct{}
+}
+
+func newQueue[T comparable]() *queue[T] { return &queue[T]{wake: make(chan struct{})} }
+
+func (q *queue[T]) push(it T) {
+	q.mu.Lock()
+	q.items = append(q.items, it)
+	close(q.wake)
+	q.wake = make(chan struct{})
+	q.mu.Unlock()
+}
+
+func (q *queue[T]) pop(ctx context.Context, wait time.Duration) (T, bool) {
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	for {
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			it := q.items[0]
+			q.items = q.items[1:]
+			q.mu.Unlock()
+			return it, true
+		}
+		wake := q.wake
+		q.mu.Unlock()
+		var zero T
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return zero, false
+		case <-t.C:
+			return zero, false
+		}
+	}
+}
+
+// remove takes back a task that is still queued.
+func (q *queue[T]) remove(it T) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if i := slices.Index(q.items, it); i >= 0 {
+		q.items = slices.Delete(q.items, i, i+1)
+		return true
+	}
+	return false
+}
+
+func (f *Frontend) wtQueue(name string) *queue[*wtItem] {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q, ok := f.wtq[name]
+	if !ok {
+		q = newQueue[*wtItem]()
+		f.wtq[name] = q
+	}
+	return q
+}
+
+func (f *Frontend) atQueue(name string) *queue[*atItem] {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q, ok := f.atq[name]
+	if !ok {
+		q = newQueue[*atItem]()
+		f.atq[name] = q
+	}
+	return q
+}
+
+// --- tasks ---------------------------------------------------------------------
+
+type wtItem struct {
+	token   string
+	runID   string
+	resp    *workflowservice.PollWorkflowTaskQueueResponse
+	started *historypb.HistoryEvent   // WorkflowTaskStarted: identity and time are set when polled
+	full    []*historypb.HistoryEvent // the whole history of the task
+	taken   chan struct{}
+	once    sync.Once
+	result  chan wtResult // unbuffered: a send succeeds only while the driver waits
+	gone    chan struct{} // closed when the driver stops waiting
+}
+
+// wtResult is the worker's response. The driver answers ack once the
+// response is recorded: as on a Temporal server, a response that returned
+// OK is durable.
+type wtResult struct {
+	completed *workflowservice.RespondWorkflowTaskCompletedRequest
+	failed    *workflowservice.RespondWorkflowTaskFailedRequest
+	timedOut  bool
+	ack       chan error
+}
+
+func (it *wtItem) take(identity string) {
+	it.once.Do(func() {
+		now := timestamppb.New(time.Now().UTC())
+		it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
+		it.started.EventTime = now
+		it.resp.StartedTime = now
+		close(it.taken)
+	})
+}
+
+type atItem struct {
+	token  string
+	resp   *workflowservice.PollActivityTaskQueueResponse
+	taken  chan struct{}
+	once   sync.Once
+	result chan atResult // unbuffered, as wtItem.result
+	gone   chan struct{} // closed when the attempt stops waiting
+
+	mu        sync.Mutex
+	identity  string
+	startedAt time.Time
+	lastBeat  time.Time
+	details   *commonpb.Payloads
+	cancelReq bool
+}
+
+type atResult struct {
+	completed *workflowservice.RespondActivityTaskCompletedRequest
+	failed    *workflowservice.RespondActivityTaskFailedRequest
+	canceled  *workflowservice.RespondActivityTaskCanceledRequest
+	ack       chan error // answered once the attempt's outcome is recorded
+}
+
+func (it *atItem) take(identity string) {
+	it.once.Do(func() {
+		now := time.Now().UTC()
+		it.mu.Lock()
+		it.identity, it.startedAt, it.lastBeat = identity, now, now
+		it.mu.Unlock()
+		it.resp.StartedTime = timestamppb.New(now)
+		close(it.taken)
+	})
+}
+
+// beat records a heartbeat and answers whether cancellation was requested.
+func (it *atItem) beat(details *commonpb.Payloads) bool {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.lastBeat = time.Now()
+	if details != nil {
+		it.details = details
+	}
+	return it.cancelReq
+}
+
+func (it *atItem) requestCancel() {
+	it.mu.Lock()
+	it.cancelReq = true
+	it.mu.Unlock()
+}
+
+func (it *atItem) snapshot() (identity string, lastBeat time.Time, details *commonpb.Payloads) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.identity, it.lastBeat, it.details
+}
+
+func (f *Frontend) addWT(it *wtItem) {
+	f.mu.Lock()
+	f.wts[it.token] = it
+	f.inflight[it.runID] = it
+	f.mu.Unlock()
+}
+
+func (f *Frontend) dropWT(it *wtItem) {
+	f.mu.Lock()
+	if f.wts[it.token] == it {
+		delete(f.wts, it.token)
+	}
+	if f.inflight[it.runID] == it {
+		delete(f.inflight, it.runID)
+	}
+	f.mu.Unlock()
+}
+
+// claimWT takes the waiting task a response is for; a second response for
+// the same token finds nothing.
+func (f *Frontend) claimWT(token []byte) *wtItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it := f.wts[string(token)]
+	delete(f.wts, string(token))
+	return it
+}
+
+func (f *Frontend) addAT(it *atItem) {
+	f.mu.Lock()
+	f.ats[it.token] = it
+	f.mu.Unlock()
+}
+
+func (f *Frontend) dropAT(it *atItem) {
+	f.mu.Lock()
+	if f.ats[it.token] == it {
+		delete(f.ats, it.token)
+	}
+	f.mu.Unlock()
+}
+
+func (f *Frontend) claimAT(token []byte) *atItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it := f.ats[string(token)]
+	delete(f.ats, string(token))
+	return it
+}
+
+func (f *Frontend) lookupAT(token []byte) *atItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ats[string(token)]
+}
+
+func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if it := f.inflight[runID]; it != nil {
+		return it.full
+	}
+	return nil
+}
+
+func (f *Frontend) stickyFor(runID string) (stickyInfo, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	si, ok := f.sticky[runID]
+	return si, ok
+}
+
+func (f *Frontend) setSticky(runID, q string, lastStarted int64) {
+	f.mu.Lock()
+	f.sticky[runID] = stickyInfo{queue: q, lastStarted: lastStarted}
+	f.mu.Unlock()
+}
+
+func (f *Frontend) forgetSticky(runID string) {
+	f.mu.Lock()
+	delete(f.sticky, runID)
+	f.mu.Unlock()
+}
+
+// forgetStickyQueue drops the sticky entries of a worker that shut down.
+func (f *Frontend) forgetStickyQueue(q string) {
+	f.mu.Lock()
+	for id, si := range f.sticky {
+		if si.queue == q {
+			delete(f.sticky, id)
+		}
+	}
+	f.mu.Unlock()
+}
