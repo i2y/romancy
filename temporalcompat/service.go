@@ -11,7 +11,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
-	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -32,35 +31,10 @@ func (s *service) store() storage.Storage { return s.f.app.Storage() }
 
 // --- connection ----------------------------------------------------------------
 
-func (s *service) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
-	return &workflowservice.GetSystemInfoResponse{
-		ServerVersion: "romancy-temporal-frontend-spike",
-		Capabilities: &workflowservice.GetSystemInfoResponse_Capabilities{
-			SignalAndQueryHeader:            true,
-			InternalErrorDifferentiation:    true,
-			ActivityFailureIncludeHeartbeat: true,
-			EncodedFailureAttributes:        true,
-			SdkMetadata:                     true,
-		},
-	}, nil
-}
-
-func (s *service) DescribeNamespace(_ context.Context, req *workflowservice.DescribeNamespaceRequest) (*workflowservice.DescribeNamespaceResponse, error) {
-	if n := req.GetNamespace(); n != "" && n != Namespace {
-		return nil, serviceerror.NewNamespaceNotFound(n)
-	}
-	return &workflowservice.DescribeNamespaceResponse{
-		NamespaceInfo: &namespacepb.NamespaceInfo{
-			Name: Namespace, State: enumspb.NAMESPACE_STATE_REGISTERED, Id: namespaceID(Namespace),
-			Capabilities: &namespacepb.NamespaceInfo_Capabilities{},
-		},
-		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(72 * time.Hour)},
-	}, nil
-}
-
 // --- workers -------------------------------------------------------------------
 
 func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
+	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW, req.GetIdentity(), time.Now().UTC())
 	it, ok := s.f.wtQueue(req.GetTaskQueue().GetName()).pop(ctx, pollWait)
 	if !ok {
 		return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
@@ -93,6 +67,7 @@ func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowse
 }
 
 func (s *service) PollActivityTaskQueue(ctx context.Context, req *workflowservice.PollActivityTaskQueueRequest) (*workflowservice.PollActivityTaskQueueResponse, error) {
+	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY, req.GetIdentity(), time.Now().UTC())
 	it, ok := s.f.atQueue(req.GetTaskQueue().GetName()).pop(ctx, pollWait)
 	if !ok {
 		return &workflowservice.PollActivityTaskQueueResponse{}, nil
@@ -648,11 +623,18 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 		}
 	}
 	st := f.app.Storage()
+	notFound := serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", wfID, runID)
+	vis, err := readRecord[runRecord](ctx, st, runPath(f.opts.Namespace, runID))
+	if err != nil {
+		return nil, err
+	}
+	if vis == nil || vis.WorkflowID != wfID || vis.Namespace != f.opts.Namespace {
+		return nil, notFound
+	}
 	inst, err := st.GetInstance(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	notFound := serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q and run ID %q", wfID, runID)
 	if inst == nil || !strings.HasPrefix(inst.WorkflowName, "temporal/") {
 		return nil, notFound
 	}

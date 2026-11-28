@@ -53,14 +53,23 @@ type visRun struct {
 
 // searchAttributeTypes are the system attributes and the registered
 // custom ones.
-func (f *Frontend) searchAttributeTypes() map[string]visibility.Type {
+func (f *Frontend) searchAttributeTypes(ctx context.Context) (map[string]visibility.Type, error) {
 	types := maps.Clone(visibility.SystemAttributes)
 	for k, t := range f.opts.SearchAttributes {
 		if _, ok := types[k]; !ok {
 			types[k] = t
 		}
 	}
-	return types
+	runtime, err := f.runtimeSearchAttributes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for k, t := range runtime {
+		if _, ok := types[k]; !ok {
+			types[k] = t
+		}
+	}
+	return types, nil
 }
 
 // loadRuns reads the namespace's visibility records. The types are the
@@ -71,7 +80,10 @@ func (f *Frontend) loadRuns(ctx context.Context) ([]*visRun, map[string]visibili
 	if err != nil {
 		return nil, nil, err
 	}
-	types := f.searchAttributeTypes()
+	types, err := f.searchAttributeTypes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	runs := make([]*visRun, 0, len(objs))
 	for _, o := range objs {
 		rr := &runRecord{}
@@ -369,8 +381,12 @@ func quote(s string) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", "''") + "'"
 }
 
-func (s *service) GetSearchAttributes(context.Context, *workflowservice.GetSearchAttributesRequest) (*workflowservice.GetSearchAttributesResponse, error) {
-	return &workflowservice.GetSearchAttributesResponse{Keys: s.f.searchAttributeTypes()}, nil
+func (s *service) GetSearchAttributes(ctx context.Context, _ *workflowservice.GetSearchAttributesRequest) (*workflowservice.GetSearchAttributesResponse, error) {
+	keys, err := s.f.searchAttributeTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &workflowservice.GetSearchAttributesResponse{Keys: keys}, nil
 }
 
 // A page token is the last run's values, each with its type.

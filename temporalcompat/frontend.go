@@ -31,10 +31,13 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -95,6 +98,7 @@ type Frontend struct {
 	inflight map[string]*wtItem    // the workflow task in flight, by run ID
 	runs     map[string]*localRun  // runs this process is running, by run ID
 	upd      updNotifier           // update RPCs waiting for a stage
+	pollers  pollerTracker         // pollers this process has seen
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]
@@ -107,6 +111,51 @@ type Frontend struct {
 type stickyInfo struct {
 	queue       string
 	lastStarted int64 // started event ID of the last task the worker completed
+}
+
+// pollerKey is the task queue and task type a poller polled.
+type pollerKey struct {
+	queue    string
+	taskType enumspb.TaskQueueType
+}
+
+type pollerEntry struct {
+	identity string
+	at       time.Time
+}
+
+// pollerTracker records the pollers this process has seen, by queue, task
+// type and identity. A later poll replaces the poller's previous time.
+type pollerTracker struct {
+	mu   sync.Mutex
+	seen map[pollerKey]map[string]time.Time
+}
+
+func (p *pollerTracker) record(queue string, taskType enumspb.TaskQueueType, identity string, at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seen == nil {
+		p.seen = map[pollerKey]map[string]time.Time{}
+	}
+	key := pollerKey{queue: queue, taskType: taskType}
+	if p.seen[key] == nil {
+		p.seen[key] = map[string]time.Time{}
+	}
+	p.seen[key][identity] = at
+}
+
+// list is the pollers seen since the given time, newest first.
+func (p *pollerTracker) list(queue string, taskType enumspb.TaskQueueType, since time.Time) []pollerEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []pollerEntry
+	for identity, at := range p.seen[pollerKey{queue: queue, taskType: taskType}] {
+		if !at.Before(since) {
+			out = append(out, pollerEntry{identity: identity, at: at})
+		}
+	}
+	slices.SortFunc(out, func(a, b pollerEntry) int { return b.at.Compare(a.at) })
+	return out
 }
 
 // New creates the frontend and registers the romancy workflows of its task
@@ -143,7 +192,8 @@ func New(app *romancy.App, opts Options) *Frontend {
 	return f
 }
 
-// Start serves the WorkflowService on the in-memory listener.
+// Start serves the WorkflowService and the OperatorService on the in-memory
+// listener.
 func (f *Frontend) Start() {
 	f.lis = bufconn.Listen(8 << 20)
 	// Handlers return serviceerror values; the SDK reads their gRPC status
@@ -156,7 +206,19 @@ func (f *Frontend) Start() {
 		return resp, nil
 	}))
 	workflowservice.RegisterWorkflowServiceServer(f.srv, &service{f: f})
+	operatorservice.RegisterOperatorServiceServer(f.srv, &operatorService{f: f})
+	healthcheck := health.NewServer()
+	healthcheck.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	healthcheck.SetServingStatus("temporal.api.workflowservice.v1.WorkflowService", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(f.srv, healthcheck)
 	go func() { _ = f.srv.Serve(f.lis) }()
+}
+
+// Serve serves the frontend's gRPC services on lis (for example a TCP
+// listener) until Stop; call it after Start. It may be called for several
+// listeners. It returns grpc.Server.Serve's error.
+func (f *Frontend) Serve(lis net.Listener) error {
+	return f.srv.Serve(lis)
 }
 
 // Stop stops serving; pending long polls end.
