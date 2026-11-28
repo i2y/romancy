@@ -1098,7 +1098,6 @@ func TestSrvWorkflowSequentialWorkflow(t *testing.T) {
 }
 
 func TestSrvWorkflowCompleteWorkflowTaskAndCreateNewOne(t *testing.T) {
-	t.Skip("temporalcompat: no new task in the response")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 

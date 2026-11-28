@@ -360,7 +360,6 @@ func TestSrvWorkflowBufferedEventsBufferedEvents(t *testing.T) {
 }
 
 func TestSrvWorkflowBufferedEventsBufferedEventsOutOfOrder(t *testing.T) {
-	t.Skip("temporalcompat: RespondWorkflowTaskCompleted does not return a new workflow task")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

@@ -340,6 +340,9 @@ type run struct {
 	updates         map[string]*updState     // updates taken and not completed, by update ID
 	admitted        []string                 // of which neither accepted nor rejected, in the order taken
 	closeEvent      *historypb.HistoryEvent
+	// inline is a completion whose RPC waits to return the next workflow
+	// task (ReturnNewWorkflowTask).
+	inline *inlineTask
 
 	done     chan actDone
 	closedCh chan struct{}
@@ -376,6 +379,7 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 	defer release()
 	r.local = local
 	out, err := r.execute()
+	r.answerInline() // the run stopped before the next task: none goes out
 	if err != nil && (replay.AsSuspendSignal(err) != nil || errors.Is(err, romancy.ErrRunAborted) || errors.Is(err, storage.ErrLockNotHeld)) {
 		// No outcome: stop activity attempts through the run's context so
 		// they record nothing; a later run takes over.
@@ -898,6 +902,23 @@ func (r *run) workflowTask() (err error) {
 		switch {
 		case res.completed != nil:
 			c := res.completed
+			if r.heartbeatTimedOut(c, it) {
+				// As on a Temporal server, a run that only heartbeated its
+				// task for WorkflowTaskHeartbeatTimeout: the task times out
+				// instead, and the next one is scheduled on the normal
+				// queue, started for the worker when it asked for the next
+				// task, which it does not get: it hears NotFound.
+				r.log.Warn("workflow task heartbeat timed out: the task times out",
+					"since", it.origScheduled.AsTime().Format(time.RFC3339Nano))
+				notFound := serviceerror.NewNotFound(msgWTHeartbeatTimeout)
+				if c.GetReturnNewWorkflowTask() {
+					r.inline = &inlineTask{ack: ack, identity: c.GetIdentity(), answer: notFound}
+					ack = nil
+				} else {
+					refused = notFound
+				}
+				return r.taskTimedOut(round, sched, started, id, retryLater)
+			}
 			done := newEvent(time.Now(), &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 				Identity: c.GetIdentity(),
@@ -999,6 +1020,18 @@ func (r *run) workflowTask() (err error) {
 			r.forceTask = r.forceTask || c.GetForceCreateNewWorkflowTask()
 			r.heartbeat = c.GetForceCreateNewWorkflowTask()
 			r.effects()
+			if c.GetReturnNewWorkflowTask() && closing == nil {
+				due, err := r.taskDue()
+				if err != nil {
+					return err
+				}
+				if due {
+					// The RPC returns once the next task is started for its
+					// worker (dispatch).
+					r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
+					ack = nil
+				}
+			}
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
 				"failure", res.failed.GetFailure().GetMessage())
@@ -1081,6 +1114,62 @@ func (r *run) taskTimedOut(round []*historypb.HistoryEvent, sched, started *hist
 	}
 	retryLater()
 	return nil
+}
+
+// inlineRequestID is the request ID of a workflow task's started event when
+// the task goes to its worker in the response to the completion of the
+// last one, as a Temporal server writes it.
+const inlineRequestID = "request-from-RespondWorkflowTaskCompleted"
+
+// msgWTHeartbeatTimeout is a Temporal server's answer to a heartbeat after
+// WorkflowTaskHeartbeatTimeout.
+const msgWTHeartbeatTimeout = "workflow task heartbeat timeout"
+
+// inlineTask is a worker's completion of a workflow task that asked for the
+// next one (ReturnNewWorkflowTask) while one is due: a Temporal server
+// starts the task it schedules then for that worker and returns it in the
+// response. answer is what the RPC returns instead: NotFound after a
+// heartbeat timeout, which starts the task without telling the worker.
+type inlineTask struct {
+	ack      chan error
+	reply    *workflowservice.RespondWorkflowTaskCompletedResponse
+	identity string
+	answer   error
+}
+
+// answerInline returns the completion's RPC that waited for the next task
+// (run.inline): with the task, once dispatch put it in the reply, else
+// without one.
+func (r *run) answerInline() {
+	if r.inline == nil {
+		return
+	}
+	r.answered()
+	r.inline.ack <- r.inline.answer
+	r.inline = nil
+}
+
+// taskDue reports whether a Temporal server's completion schedules the next
+// workflow task at once (newWorkflowTaskType): a heartbeat, inputs that
+// came while the task ran, or updates to deliver.
+func (r *run) taskDue() (bool, error) {
+	if r.forceTask || r.wtAttempt > 1 || len(r.admitted) > 0 {
+		return true, nil
+	}
+	n, err := r.newInputs(true)
+	return n > 0, err
+}
+
+// heartbeatTimedOut reports whether a completion only heartbeats the task
+// (ForceCreateNewWorkflowTask, with no commands or messages) past
+// WorkflowTaskHeartbeatTimeout since the scheduled time of the task the
+// heartbeats began with.
+func (r *run) heartbeatTimedOut(c *workflowservice.RespondWorkflowTaskCompletedRequest, it *wtItem) bool {
+	if !c.GetForceCreateNewWorkflowTask() || len(c.GetCommands()) > 0 || len(c.GetMessages()) > 0 {
+		return false
+	}
+	orig := it.origScheduled
+	return orig != nil && orig.AsTime().UnixNano() > 0 && time.Now().After(orig.AsTime().Add(r.f.opts.WorkflowTaskHeartbeatTimeout))
 }
 
 // refuseTask handles a completed workflow task whose commands the server
@@ -1242,6 +1331,15 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	if partial {
 		q, kind = stickyQ, "partial"
 	}
+	inline := r.inline
+	r.inline = nil
+	if inline != nil {
+		// As on a Temporal server, the task goes to its worker in the
+		// response to the completion of the last one, with the events since
+		// that one's started event: sticky execution is on for it.
+		kind, partial = "inline", !r.f.opts.NoSticky
+		b.started.GetWorkflowTaskStartedEventAttributes().RequestId = inlineRequestID
+	}
 	events := r.taskEvents(it.full, partial)
 	it.resp.History = &historypb.History{Events: events}
 	r.f.addWT(it)
@@ -1250,7 +1348,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	// back for another response (rearmWT, rewait).
 	defer r.f.dropWT(it)
 	queue := r.f.wtQueue(q)
-	queue.push(it)
+	if inline == nil {
+		queue.push(it)
+	}
 	defer func() { queue.remove(it) }()
 	r.log.Info("workflow task", "k", r.k+1, "attempt", r.wtAttempt, "history", kind, "events", len(events),
 		"first", events[0].EventId, "previous_started", r.lastStarted, "started", b.started.EventId, "queue", q)
@@ -1329,6 +1429,25 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		r.f.mu.Unlock()
 		wakeC = nil
 		return nil
+	}
+	if inline != nil {
+		// The completion and this task's start are one write on a Temporal
+		// server: the task takes no inputs that came since.
+		err := r.checkRunning()
+		if err == nil {
+			err = r.takeTask(it, b, partial, takeRequest{identity: inline.identity, tq: b.sched.GetWorkflowTaskScheduledEventAttributes().GetTaskQueue()})
+		}
+		r.inline = inline // answered without the task if it did not start
+		if err != nil {
+			return wtResult{}, it, err
+		}
+		onTaken()
+		if inline.answer == nil {
+			r.f.mu.Lock()
+			inline.reply.WorkflowTask = proto.Clone(it.resp).(*workflowservice.PollWorkflowTaskQueueResponse)
+			r.f.mu.Unlock()
+		}
+		r.answerInline()
 	}
 	for {
 		// Once a worker has the task (and it is not speculative), what
@@ -2193,6 +2312,9 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			deadline, has = until, true
 		}
 		idle := len(inputs) == 0 && len(r.carry) == 0 && len(r.admitted) == 0 && needInput
+		// The completion that asked for the next task returns without one
+		// (inline): none is due now.
+		r.answerInline()
 		if len(r.live) > 0 || (has && time.Until(deadline) <= r.f.opts.WaitInProcess) {
 			r.local.idle.Store(idle)
 			d, err := r.waitInProcess(until, inputs)

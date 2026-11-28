@@ -136,6 +136,13 @@ type Options struct {
 	// InvalidArgument, and a workflow's signal command fails with
 	// SIGNAL_COUNT_LIMIT_EXCEEDED.
 	MaximumSignalsPerExecution int
+	// WorkflowTaskHeartbeatTimeout is how long a run may only heartbeat its
+	// workflow task, completing it with ForceCreateNewWorkflowTask and no
+	// commands or messages, from the scheduled time of the task the
+	// heartbeats began with (30 minutes): a Temporal server's
+	// history.workflowTaskHeartbeatTimeout. The heartbeat after it times the
+	// task out instead, and the worker hears NotFound.
+	WorkflowTaskHeartbeatTimeout time.Duration
 	// ShowInternalErrorDetails returns Unknown and Internal errors as they
 	// are. A Temporal server's frontend.maskInternalErrorDetails is on by
 	// default: such an error of a request that names a namespace reaches
@@ -281,6 +288,9 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	if opts.MaximumSignalsPerExecution == 0 {
 		opts.MaximumSignalsPerExecution = 10000
+	}
+	if opts.WorkflowTaskHeartbeatTimeout == 0 {
+		opts.WorkflowTaskHeartbeatTimeout = 30 * time.Minute
 	}
 	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
 		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {

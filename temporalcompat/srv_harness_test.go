@@ -302,6 +302,9 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 	allQueues := append(append([]string{}, queues...), sdkQueue, "srv-tv-tq")
 	e := newEnvWith(t, func(o *temporalcompat.Options) {
 		o.ShowInternalErrorDetails = true
+		// As the server's functional test cluster (testcore's dynamic
+		// config overrides).
+		o.WorkflowTaskHeartbeatTimeout = 5 * time.Second
 		for _, q := range allQueues {
 			if q != "" && !slicesContains(o.TaskQueues, q) {
 				o.TaskQueues = append(o.TaskQueues, q)

@@ -14,7 +14,6 @@ import (
 )
 
 func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithEmptyResult(t *testing.T) {
-	t.Skip("temporalcompat: RespondWorkflowTaskCompleted does not return a new workflow task (ReturnNewWorkflowTask)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -172,7 +171,6 @@ func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithEmptyResult(t *testing.T) {
 }
 
 func TestSrvWorkflowTaskWorkflowTaskHeartbeatingWithLocalActivitiesResult(t *testing.T) {
-	t.Skip("temporalcompat: RespondWorkflowTaskCompleted does not return a new workflow task (ReturnNewWorkflowTask)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
