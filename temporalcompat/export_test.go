@@ -12,6 +12,12 @@ import (
 // check under the workflow ID's lock.
 func SetBeforeCloseRound(f *Frontend, fn func(wfID string)) { f.beforeCloseRound = fn }
 
+// SetBeforeAttemptRecorded makes the frontend call fn once an activity
+// attempt ended, before the run records how.
+func SetBeforeAttemptRecorded(f *Frontend, fn func(activityID string, attempt int32)) {
+	f.beforeAttemptRecorded = fn
+}
+
 // SetScheduleRecur makes the frontend's schedule instances recur after
 // after steps when their next wakeup is far, and after most steps in any
 // case.

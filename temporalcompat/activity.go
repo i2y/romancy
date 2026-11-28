@@ -284,6 +284,9 @@ func (r *run) attempt(a *actState, n int32, heartbeat *commonpb.Payloads, pre *a
 		}
 		res, err := r.runAttempt(ctx, a, n, heartbeat, pre)
 		ack = res.ack
+		if err == nil && r.f.beforeAttemptRecorded != nil {
+			r.f.beforeAttemptRecorded(a.attrs.GetActivityId(), n)
+		}
 		return res, err
 	}
 	act := romancy.DefineActivity("temporal_activity", body,
@@ -380,7 +383,7 @@ func (r *run) newAttemptItem(a *actState, n int32, heartbeat *commonpb.Payloads,
 
 // runAttempt hands the attempt to a worker and waits for it to end, as the
 // server's activity timers do.
-func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *commonpb.Payloads, pre *atItem) (attemptResult, error) {
+func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *commonpb.Payloads, pre *atItem) (res attemptResult, err error) {
 	attrs := a.attrs
 	q := r.f.atQueue(attrs.GetTaskQueue().GetName())
 	it := pre
@@ -406,6 +409,13 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 		r.log.Info("activity: attempt taken by a completion by ID while it waited for its retry",
 			"activity", attrs.GetActivityType().GetName(), "id", attrs.GetActivityId(), "attempt", n)
 	}
+	// Before the attempt leaves the lookups: the pending view finds how it
+	// ended until the run recorded it (localRun.ended).
+	defer func() {
+		if err == nil && r.local != nil {
+			r.local.attemptEnded(a.sched, n, res)
+		}
+	}()
 
 	// ended completes how the attempt ended: the worker that took it, and
 	// its heartbeat, as a Temporal server keeps it: the last one of the

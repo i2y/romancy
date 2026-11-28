@@ -1393,7 +1393,6 @@ func TestSrvActivityActivityHeartBeat_RecordIdentity(t *testing.T) {
 }
 
 func TestSrvActivityActivityTaskCompleteForceCompletion(t *testing.T) {
-	t.Skip("temporalcompat: pending activity LastFailure is nil after an activity attempt fails")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-activity-complete-tq", "srv-activity-reject-tq")
 
@@ -1428,7 +1427,6 @@ func TestSrvActivityActivityTaskCompleteForceCompletion(t *testing.T) {
 }
 
 func TestSrvActivityActivityTaskCompleteRejectCompletion(t *testing.T) {
-	t.Skip("temporalcompat: pending activity LastFailure is nil immediately after an activity attempt fails")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-activity-complete-tq", "srv-activity-reject-tq")
 

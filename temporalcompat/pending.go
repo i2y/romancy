@@ -173,6 +173,7 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 		identity      string
 	)
 	rec := v.attempts[e.EventId]
+	lr := f.local(v.in.RunID)
 	scheduled := scheduledAt
 	n := int32(1)
 	for ; ; n++ {
@@ -181,7 +182,11 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 			return nil, err
 		}
 		if !ok {
-			break
+			// An attempt of this process that ended and that the run is
+			// recording, as the server's activity info has it.
+			if res, ok = lr.endedAttempt(e.EventId, n); !ok {
+				break
+			}
 		}
 		if res.Identity != "" {
 			identity = res.Identity
@@ -196,7 +201,7 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 		}
 		// A later attempt shows that this one was retried; otherwise the
 		// retry rules tell whether it ended the activity, as in attempts.
-		retried := rec.queued[n+1]
+		retried := rec != nil && rec.queued[n+1]
 		wait, state := activityRetry(a, scheduledAt, res.EndedAt, res.failure(heartbeat), n, cancelRequested && !retried)
 		if state != enumspb.RETRY_STATE_IN_PROGRESS && !retried {
 			return nil, nil

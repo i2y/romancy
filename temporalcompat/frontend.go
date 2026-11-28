@@ -183,6 +183,8 @@ type Frontend struct {
 	batchStepAct *romancy.Activity[batchStepIn, batchStepOut]
 
 	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
+	// tests: runs once an activity attempt ended, before it is recorded
+	beforeAttemptRecorded func(activityID string, attempt int32)
 }
 
 type stickyInfo struct {
@@ -954,6 +956,45 @@ type localRun struct {
 	// (freezeRun); gone closes when the run stops running in this process.
 	freeze chan freezeReq
 	gone   chan struct{}
+	// ended is the last attempt that ended of each activity (by its
+	// scheduled event ID), which the run may still be recording
+	// (run.attempt). A Temporal server changes an activity's info in the
+	// write that ends the attempt: the pending view shows the attempt as
+	// ended when its history read does not have it yet.
+	endedMu sync.Mutex
+	ended   map[int64]endedAttempt
+}
+
+type endedAttempt struct {
+	n   int32
+	res attemptResult
+}
+
+// attemptEnded notes that attempt n of the activity scheduled at sched
+// ended with res (localRun.ended).
+func (lr *localRun) attemptEnded(sched int64, n int32, res attemptResult) {
+	res.ack = nil
+	lr.endedMu.Lock()
+	defer lr.endedMu.Unlock()
+	if lr.ended == nil {
+		lr.ended = map[int64]endedAttempt{}
+	}
+	lr.ended[sched] = endedAttempt{n: n, res: res}
+}
+
+// endedAttempt is how attempt n of the activity scheduled at sched ended,
+// if it is the last one that ended (localRun.ended).
+func (lr *localRun) endedAttempt(sched int64, n int32) (attemptResult, bool) {
+	if lr == nil {
+		return attemptResult{}, false
+	}
+	lr.endedMu.Lock()
+	defer lr.endedMu.Unlock()
+	e, ok := lr.ended[sched]
+	if !ok || e.n != n {
+		return attemptResult{}, false
+	}
+	return e.res, true
 }
 
 // workflowClosing is a Temporal server's IsWorkflowCloseAttempted() &&
