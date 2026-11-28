@@ -43,8 +43,15 @@ type attemptResult struct {
 	Details     json.RawMessage     `json:"details,omitempty"`
 	TimeoutType enumspb.TimeoutType `json:"timeout_type,omitempty"`
 	Lost        bool                `json:"lost,omitempty"`
-	Identity    string              `json:"identity,omitempty"`
-	Heartbeat   json.RawMessage     `json:"heartbeat,omitempty"`
+	Identity    string              `json:"identity,omitempty"` // the worker that took the attempt
+	// ClosedBy is the identity of the response that ended the attempt: its
+	// close event's identity, on a Temporal server the responder's (a client
+	// that completes an activity asynchronously, say), not the worker's.
+	ClosedBy string `json:"closed_by,omitempty"`
+	// Fabricated: a completion by ID took the attempt, which no worker had;
+	// its started event has the request's identity and no request ID.
+	Fabricated bool            `json:"fabricated,omitempty"`
+	Heartbeat  json.RawMessage `json:"heartbeat,omitempty"`
 	// HeartbeatAt is when the attempt last heartbeated: Heartbeat is that
 	// heartbeat's details. Zero when the attempt did not heartbeat, and
 	// Heartbeat is the details it was given.
@@ -138,13 +145,14 @@ func (r *run) attempts(a *actState) (finalOutcome, error) {
 	var heartbeat *commonpb.Payloads
 	notBefore := time.Time{}
 	for n := int32(1); ; n++ {
-		if err := r.waitRetry(a, notBefore); err != nil {
+		pre, err := r.waitRetry(a, notBefore, n, heartbeat)
+		if err != nil {
 			return finalOutcome{}, err
 		}
-		if a.isNotStarted() {
+		if pre == nil && a.isNotStarted() {
 			return finalOutcome{}, nil
 		}
-		res, err := r.attempt(a, n, heartbeat)
+		res, err := r.attempt(a, n, heartbeat, pre)
 		if err != nil {
 			return finalOutcome{}, err
 		}
@@ -190,27 +198,62 @@ func (a *actState) cancelSeen() bool {
 	}
 }
 
-// waitRetry waits for the retry backoff; a cancel request ends it.
-func (r *run) waitRetry(a *actState, until time.Time) error {
+func attemptStartID(sched int64, n int32) string { return fmt.Sprintf("start:%d:%d", sched, n) }
+
+// waitRetry waits for the retry backoff before attempt n; a cancel request
+// ends it. Meanwhile the attempt waits where no worker polls: a completion
+// by ID takes it (a Temporal server completes an activity waiting for its
+// retry), and waitRetry returns it taken, for attempt to record.
+func (r *run) waitRetry(a *actState, until time.Time, n int32, heartbeat *commonpb.Payloads) (*atItem, error) {
 	d := time.Until(until)
 	if until.IsZero() || d <= 0 {
-		return nil
+		return nil, nil
 	}
+	if _, started := r.ctx.GetCachedResultRaw(attemptStartID(a.sched, n)); started {
+		return nil, nil // replayed: the attempt began (a completion by ID took it)
+	}
+	q := newQueue[*atItem]()
+	it := r.newAttemptItem(a, n, heartbeat, q)
+	if !a.setCurrent(it, q) {
+		return nil, nil // canceled before it started
+	}
+	r.f.addAT(it)
+	q.push(it)
 	t := time.NewTimer(d)
 	defer t.Stop()
+	var aborted error
 	select {
 	case <-t.C:
 	case <-a.cancelCh:
 	case <-r.closedCh:
+	case <-it.taken:
 	case <-r.ctx.Done():
-		return fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
+		aborted = fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
 	}
-	return nil
+	if !q.remove(it) && !a.isNotStarted() && aborted == nil {
+		// A completion by ID took the attempt (a cancel request that took
+		// it first marked the activity not started).
+		select {
+		case <-it.taken:
+			return it, nil
+		case <-r.ctx.Done():
+			aborted = fmt.Errorf("run context: %v: %w", r.ctx.Err(), romancy.ErrRunAborted)
+		}
+	}
+	a.setCurrent(nil, nil)
+	r.f.dropAT(it)
+	it.end()
+	return nil, aborted
 }
 
-// attempt runs attempt n, or returns how it ended if that is recorded.
-func (r *run) attempt(a *actState, n int32, heartbeat *commonpb.Payloads) (attemptResult, error) {
-	startID := fmt.Sprintf("start:%d:%d", a.sched, n)
+// attempt runs attempt n, or returns how it ended if that is recorded. pre
+// is the attempt a completion by ID took while it waited for its retry
+// (waitRetry); nil otherwise.
+func (r *run) attempt(a *actState, n int32, heartbeat *commonpb.Payloads, pre *atItem) (attemptResult, error) {
+	if pre != nil {
+		defer pre.end() // runAttempt's, unless the attempt fails before it
+	}
+	startID := attemptStartID(a.sched, n)
 	actID := fmt.Sprintf("act:%d:%d", a.sched, n)
 	_, recorded := r.ctx.GetCachedResult(actID)
 	raw, started := r.ctx.GetCachedResultRaw(startID)
@@ -231,7 +274,7 @@ func (r *run) attempt(a *actState, n int32, heartbeat *commonpb.Payloads) (attem
 		if lost {
 			return r.lostAttempt(ctx, a, n, start.At, heartbeat)
 		}
-		res, err := r.runAttempt(ctx, a, n, heartbeat)
+		res, err := r.runAttempt(ctx, a, n, heartbeat, pre)
 		ack = res.ack
 		return res, err
 	}
@@ -281,14 +324,12 @@ func (r *run) lostAttempt(ctx context.Context, a *actState, n int32, startedAt t
 	return attemptResult{Kind: "timed_out", TimeoutType: tt, Lost: true, Heartbeat: pj(heartbeat), EndedAt: time.Now().UTC()}, nil
 }
 
-// runAttempt hands the attempt to a worker and waits for it to end, as the
-// server's activity timers do.
-func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *commonpb.Payloads) (attemptResult, error) {
+// newAttemptItem is attempt n of an activity, to wait in q.
+func (r *run) newAttemptItem(a *actState, n int32, heartbeat *commonpb.Payloads, q *queue[*atItem]) *atItem {
 	attrs := a.attrs
 	token := fmt.Sprintf(`{"k":"at","wf":%q,"run":%q,"s":%d,"a":%d,"n":%q}`, r.wfID, r.runID, a.sched, n, uuid.NewString()[:8])
-	now := time.Now().UTC()
-	it := &atItem{
-		token: token, taken: make(chan struct{}), result: make(chan atResult), gone: make(chan struct{}),
+	return &atItem{
+		token: token, q: q, taken: make(chan struct{}), result: make(chan atResult), gone: make(chan struct{}),
 		resp: &workflowservice.PollActivityTaskQueueResponse{
 			TaskToken:                   []byte(token),
 			WorkflowNamespace:           Namespace,
@@ -300,7 +341,7 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			Input:                       attrs.GetInput(),
 			HeartbeatDetails:            heartbeat,
 			ScheduledTime:               timestamppb.New(a.scheduledAt),
-			CurrentAttemptScheduledTime: timestamppb.New(now),
+			CurrentAttemptScheduledTime: timestamppb.New(time.Now().UTC()),
 			Attempt:                     n,
 			ScheduleToCloseTimeout:      attrs.GetScheduleToCloseTimeout(),
 			StartToCloseTimeout:         attrs.GetStartToCloseTimeout(),
@@ -309,23 +350,43 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			Priority:                    attrs.GetPriority(),
 		},
 	}
+}
+
+// runAttempt hands the attempt to a worker and waits for it to end, as the
+// server's activity timers do.
+func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *commonpb.Payloads, pre *atItem) (attemptResult, error) {
+	attrs := a.attrs
 	q := r.f.atQueue(attrs.GetTaskQueue().GetName())
-	if !a.setCurrent(it, q) {
-		return attemptResult{Kind: "not_started", EndedAt: now}, nil
+	it := pre
+	if it == nil {
+		it = r.newAttemptItem(a, n, heartbeat, q)
+		if !a.setCurrent(it, q) {
+			return attemptResult{Kind: "not_started", EndedAt: time.Now().UTC()}, nil
+		}
+	} else {
+		a.setCurrent(it, q) // taken: a cancel request finds a started attempt
 	}
 	defer a.setCurrent(nil, nil)
-	r.f.addAT(it)
+	// A response finds nothing once the attempt ends, then its waiters
+	// (claimActivityByID) look again.
+	defer it.end()
 	defer r.f.dropAT(it)
-	defer close(it.gone)
-	q.push(it)
-	defer q.remove(it)
-	r.log.Info("activity: attempt handed to the worker", "activity", attrs.GetActivityType().GetName(), "id", attrs.GetActivityId(), "attempt", n)
+	if pre == nil {
+		r.f.addAT(it)
+		q.push(it)
+		defer q.remove(it)
+		r.log.Info("activity: attempt handed to the worker", "activity", attrs.GetActivityType().GetName(), "id", attrs.GetActivityId(), "attempt", n)
+	} else {
+		r.log.Info("activity: attempt taken by a completion by ID while it waited for its retry",
+			"activity", attrs.GetActivityType().GetName(), "id", attrs.GetActivityId(), "attempt", n)
+	}
 
 	// ended completes how the attempt ended: the worker that took it, and
 	// its heartbeat, as a Temporal server keeps it: the last one of the
 	// attempt, else the one the attempt was given.
 	ended := func(out attemptResult) attemptResult {
 		out.Identity, _, _ = it.snapshot()
+		out.Fabricated = it.isFabricated()
 		out.EndedAt = time.Now().UTC()
 		if at, details := it.heartbeat(); !at.IsZero() {
 			out.Heartbeat, out.HeartbeatAt = pj(details), at
@@ -368,15 +429,15 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			out := ended(attemptResult{ack: res.ack})
 			switch {
 			case res.completed != nil:
-				out.Kind, out.Result = "completed", pj(res.completed.GetResult())
+				out.Kind, out.Result, out.ClosedBy = "completed", pj(res.completed.GetResult()), res.completed.GetIdentity()
 			case res.failed != nil:
-				out.Kind, out.Failure = "failed", pj(res.failed.GetFailure())
+				out.Kind, out.Failure, out.ClosedBy = "failed", pj(res.failed.GetFailure()), res.failed.GetIdentity()
 				if d := res.failed.GetLastHeartbeatDetails(); d != nil {
 					// As a heartbeat, on a Temporal server.
 					out.Heartbeat, out.HeartbeatAt = pj(d), out.EndedAt
 				}
 			case res.canceled != nil:
-				out.Kind, out.Details = "canceled", pj(res.canceled.GetDetails())
+				out.Kind, out.Details, out.ClosedBy = "canceled", pj(res.canceled.GetDetails()), res.canceled.GetIdentity()
 			}
 			return out, nil
 		case <-startToClose:
@@ -583,24 +644,28 @@ func (r *run) activityEvents(a *actState, fin finalOutcome) []*historypb.History
 	if t.IsZero() {
 		t = time.Now()
 	}
+	requestID := uuid.NewString()
+	if fin.last.Fabricated {
+		requestID = "" // as the server's RespondActivityTaskCompletedById
+	}
 	started := newEvent(t, &historypb.ActivityTaskStartedEventAttributes{
-		ScheduledEventId: a.sched, Identity: fin.last.Identity, RequestId: uuid.NewString(),
+		ScheduledEventId: a.sched, Identity: fin.last.Identity, RequestId: requestID,
 		Attempt: fin.attempt, LastFailure: fin.lastFailure,
 	})
 	var closeAttrs proto.Message
 	switch fin.kind {
 	case "completed":
 		closeAttrs = &historypb.ActivityTaskCompletedEventAttributes{
-			Result: payloads(fin.last.Result), ScheduledEventId: a.sched, Identity: fin.last.Identity,
+			Result: payloads(fin.last.Result), ScheduledEventId: a.sched, Identity: fin.last.ClosedBy,
 		}
 	case "canceled":
 		closeAttrs = &historypb.ActivityTaskCanceledEventAttributes{
 			Details: payloads(fin.last.Details), LatestCancelRequestedEventId: a.cancelEventID,
-			ScheduledEventId: a.sched, Identity: fin.last.Identity,
+			ScheduledEventId: a.sched, Identity: fin.last.ClosedBy,
 		}
 	case "failed":
 		closeAttrs = &historypb.ActivityTaskFailedEventAttributes{
-			Failure: fin.failure, ScheduledEventId: a.sched, Identity: fin.last.Identity, RetryState: fin.retryState,
+			Failure: fin.failure, ScheduledEventId: a.sched, Identity: fin.last.ClosedBy, RetryState: fin.retryState,
 		}
 	case "timed_out":
 		closeAttrs = &historypb.ActivityTaskTimedOutEventAttributes{

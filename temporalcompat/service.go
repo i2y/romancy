@@ -49,11 +49,11 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 func (s *service) RespondWorkflowTaskCompleted(ctx context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
 	it := s.f.claimWT(req.GetTaskToken())
 	if it == nil {
-		return nil, serviceerror.NewNotFound("workflow task not found")
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgWorkflowTaskNotFound, false)
 	}
 	reply := &workflowservice.RespondWorkflowTaskCompletedResponse{}
 	if err := respond(ctx, it.result, it.gone, wtResult{completed: req, reply: reply, ack: make(chan error, 1)}, "workflow task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgWorkflowTaskNotFound, false)
 	}
 	return reply, nil
 }
@@ -61,7 +61,7 @@ func (s *service) RespondWorkflowTaskCompleted(ctx context.Context, req *workflo
 func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowservice.RespondWorkflowTaskFailedRequest) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
 	it := s.f.claimWT(req.GetTaskToken())
 	if it == nil {
-		return nil, serviceerror.NewNotFound("workflow task not found")
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgWorkflowTaskNotFound, true)
 	}
 	// As the server's RespondWorkflowTaskFailed: an oversized failure is
 	// replaced by a server failure whose cause is the truncated original.
@@ -73,7 +73,7 @@ func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowse
 		req.Failure = replacement
 	}
 	if err := respond(ctx, it.result, it.gone, wtResult{failed: req, ack: make(chan error, 1)}, "workflow task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgWorkflowTaskNotFound, true)
 	}
 	return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
 }
@@ -96,7 +96,7 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 		"RecordActivityTaskHeartbeat", wfID, runID); err != nil {
 		it := s.f.claimAT(req.GetTaskToken())
 		if it == nil {
-			return nil, serviceerror.NewNotFound("activity task not found")
+			return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 		}
 		failed := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken: req.GetTaskToken(),
@@ -104,15 +104,15 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, it, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true}, nil
 	}
 	it := s.f.lookupAT(req.GetTaskToken())
 	if it == nil {
-		// The execution closed or was terminated: the SDK cancels the
-		// activity's context, as with a Temporal server.
-		return nil, serviceerror.NewNotFound("activity task not found")
+		// The attempt timed out, or the execution closed: the SDK cancels
+		// the activity's context, as with a Temporal server.
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: it.beat(req.GetDetails())}, nil
 }
@@ -120,7 +120,7 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflowservice.RespondActivityTaskCompletedRequest) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
 	it := s.f.claimAT(req.GetTaskToken())
 	if it == nil {
-		return nil, serviceerror.NewNotFound("activity task not found")
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	// As the server's RespondActivityTaskCompleted: an oversized result is
 	// recorded as a non-retryable server failure of the attempt.
@@ -133,12 +133,12 @@ func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflo
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, it, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RespondActivityTaskCompletedResponse{}, nil
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{completed: req, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	return &workflowservice.RespondActivityTaskCompletedResponse{}, nil
 }
@@ -146,7 +146,7 @@ func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflo
 func (s *service) RespondActivityTaskFailed(ctx context.Context, req *workflowservice.RespondActivityTaskFailedRequest) (*workflowservice.RespondActivityTaskFailedResponse, error) {
 	it := s.f.claimAT(req.GetTaskToken())
 	if it == nil {
-		return nil, serviceerror.NewNotFound("activity task not found")
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	// As the server's RespondActivityTaskFailed: oversized heartbeat
 	// details are dropped and reported, and an oversized failure is
@@ -168,7 +168,7 @@ func (s *service) RespondActivityTaskFailed(ctx context.Context, req *workflowse
 		resp.Failures = append(resp.Failures, replacement)
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{failed: req, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	return resp, nil
 }
@@ -176,7 +176,7 @@ func (s *service) RespondActivityTaskFailed(ctx context.Context, req *workflowse
 func (s *service) RespondActivityTaskCanceled(ctx context.Context, req *workflowservice.RespondActivityTaskCanceledRequest) (*workflowservice.RespondActivityTaskCanceledResponse, error) {
 	it := s.f.claimAT(req.GetTaskToken())
 	if it == nil {
-		return nil, serviceerror.NewNotFound("activity task not found")
+		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	// As the server's RespondActivityTaskCanceled: oversized cancel details
 	// are recorded as a non-retryable server failure of the attempt.
@@ -189,12 +189,12 @@ func (s *service) RespondActivityTaskCanceled(ctx context.Context, req *workflow
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, it, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RespondActivityTaskCanceledResponse{}, nil
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{canceled: req, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
 	return &workflowservice.RespondActivityTaskCanceledResponse{}, nil
 }
@@ -210,14 +210,74 @@ type acked interface{ ackChan() chan error }
 func (r wtResult) ackChan() chan error { return r.ack }
 func (r atResult) ackChan() chan error { return r.ack }
 
+// The answers of a Temporal server to a response whose task is gone
+// (service/history/consts and the workflow task APIs).
+const (
+	msgWorkflowTaskNotFound = "Workflow task not found."
+	msgActivityTaskNotFound = "invalid activityID or activity already timed out or invoking workflow is completed"
+	msgWorkflowCompleted    = "workflow execution already completed"
+	msgQueryTaskNotFound    = "query task not found, or already expired" // matching's
+)
+
+// errTaskGone: the task a response is for stopped waiting (it timed out, or
+// its execution closed) while the response was handed over.
+var errTaskGone = errors.New("task gone")
+
+// taskGone is the server's answer to a response whose task is gone:
+// ErrWorkflowCompleted when the token's run has closed and closedToo
+// (RespondWorkflowTaskCompleted answers "Workflow task not found." either
+// way), else NotFound notFound. A token that is none of ours does not
+// deserialize.
+func (s *service) taskGone(ctx context.Context, token []byte, notFound string, closedToo bool) error {
+	wfID, runID := tokenWorkflowIDs(token)
+	if wfID == "" {
+		return errInvalid("Error deserializing task token.") // the frontend's errDeserializingToken
+	}
+	if closedToo {
+		rec, err := readRecord[wfRecord](ctx, s.store(), wfPath(s.f.opts.Namespace, wfID))
+		if err == nil && (rec == nil || !rec.Open || rec.RunID != runID) {
+			return errWorkflowCompleted()
+		}
+	}
+	return serviceerror.NewNotFound(notFound)
+}
+
+// gone answers respond's errors as a Temporal server does: errTaskGone as
+// taskGone, and so a response the run could not record because the run
+// closed meanwhile (a terminate, say), which the server's workflow lock
+// orders after the close. Other errors pass.
+func (s *service) gone(ctx context.Context, err error, token []byte, notFound string, closedToo bool) error {
+	var nr notRecorded
+	switch {
+	case errors.Is(err, errTaskGone):
+		return s.taskGone(ctx, token, notFound, closedToo)
+	case errors.As(err, &nr):
+		wfID, runID := tokenWorkflowIDs(token)
+		if rec, rerr := readRecord[wfRecord](ctx, s.store(), wfPath(s.f.opts.Namespace, wfID)); rerr == nil && (rec == nil || !rec.Open || rec.RunID != runID) {
+			return s.taskGone(ctx, token, notFound, closedToo)
+		}
+		return serviceerror.NewNotFound(nr.Error())
+	}
+	return err
+}
+
+// notRecorded: the task's waiter took the response but could not record it.
+type notRecorded struct {
+	what string
+	err  error
+}
+
+func (e notRecorded) Error() string { return e.what + " not recorded: " + e.err.Error() }
+
 // respond hands a worker's response to the task's waiter and returns once
 // the waiter recorded it. A task whose waiter is gone (timed out, execution
-// closed) is not found, as on a Temporal server.
+// closed) is errTaskGone, which the caller answers as a Temporal server
+// does (taskGone).
 func respond[T acked](ctx context.Context, ch chan<- T, gone <-chan struct{}, res T, what string) error {
 	select {
 	case ch <- res:
 	case <-gone:
-		return serviceerror.NewNotFound(what + " not found")
+		return errTaskGone
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -232,7 +292,7 @@ func respond[T acked](ctx context.Context, ch chan<- T, gone <-chan struct{}, re
 			return answered.err // a dropped refusal's own answer (badCommand.answer)
 		}
 		if err != nil {
-			return serviceerror.NewNotFound(what + " not recorded: " + err.Error())
+			return notRecorded{what: what, err: err} // the caller answers it (gone)
 		}
 		return nil
 	case <-ctx.Done():
@@ -361,6 +421,10 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 			// a request whose ID the run took is a no-op.
 			if s.f.signalsLimitReached(rec) {
 				return errSignalsLimitExceeded()
+			}
+			if s.f.workflowClosing(rec.RunID) {
+				s.f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", rec.RunID)
+				return errWorkflowClosing()
 			}
 			res = startResult{runID: rec.RunID}
 			if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
@@ -552,8 +616,8 @@ func errNotInChain() error {
 // signal puts a signal into the inbox of the run a request names, as the
 // server's history SignalWorkflowExecution: a request whose ID the run
 // already took is a no-op, even once the run closed; then a closed run is
-// NotFound, and a run that took MaximumSignalsPerExecution signals takes no
-// more.
+// NotFound, a run that took MaximumSignalsPerExecution signals takes no
+// more, and one that is closing takes none for now (workflowClosing).
 func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage, requestID string) error {
 	var sent *sentMessage
 	err := f.inTx(ctx, func(tx context.Context) error {
@@ -574,6 +638,10 @@ func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution,
 		}
 		if f.signalsLimitReached(rec) {
 			return errSignalsLimitExceeded()
+		}
+		if f.workflowClosing(runID) {
+			f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", runID)
+			return errWorkflowClosing()
 		}
 		sent, err = f.takeSignal(tx, rec, version, m, requestID)
 		return err

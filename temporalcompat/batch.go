@@ -788,7 +788,7 @@ func (s *service) StopBatchOperation(ctx context.Context, req *workflowservice.S
 			return serviceerror.NewNotFoundf("workflow execution not found for workflow ID %q", req.GetJobId())
 		}
 		if rec.State != "running" {
-			return serviceerror.NewNotFound("workflow execution already completed")
+			return errWorkflowCompleted()
 		}
 		now := time.Now().UTC()
 		rec.State, rec.CloseTime = "failed", &now

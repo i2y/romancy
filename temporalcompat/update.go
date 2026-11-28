@@ -121,8 +121,9 @@ func failureOutcome(f *failurepb.Failure) *updatepb.Outcome {
 	return &updatepb.Outcome{Value: &updatepb.Outcome_Failure{Failure: f}}
 }
 
+// errWorkflowCompleted is a Temporal server's ErrWorkflowCompleted.
 func errWorkflowCompleted() error {
-	return serviceerror.NewNotFound("workflow execution already completed")
+	return serviceerror.NewNotFound(msgWorkflowCompleted)
 }
 
 // abortedByCloseMessage is the NotFound of an update its run closed before
@@ -257,6 +258,12 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 		ur, version, err := readUpdate(tx, st, updPath(ns, runID, id))
 		if err != nil {
 			return err
+		}
+		if runID == rec.RunID && rec.Open {
+			// As on a Temporal server, before it looks for the update.
+			if err := f.updateBlocked(runID); err != nil {
+				return err
+			}
 		}
 		if ur != nil && ur.Stage != updRejected {
 			return nil // admitted before: wait for it

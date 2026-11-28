@@ -297,6 +297,7 @@ type run struct {
 	schedSticky     bool   // whether that task named a sticky queue
 	lastSticky      string // the sticky queue the last recorded round asked for
 	forceTask       bool
+	closeAttempted  bool // the server's IsWorkflowCloseAttempted (localRun)
 	cancelRequested bool
 	acts            map[int64]*actState
 	live            map[*actState]struct{} // goroutines whose outcome the run has not taken
@@ -420,6 +421,7 @@ func (r *run) execute() (Output, error) {
 		}
 		r.wtAttempt = w.Next
 	}
+	r.shareTaskState()
 	if r.k > 0 {
 		r.log.Info("replayed recorded rounds", "rounds", r.k, "events", len(r.history),
 			"pending_activities", len(r.acts), "timers", len(r.timers))
@@ -562,16 +564,18 @@ func (r *run) apply(events []*historypb.HistoryEvent) {
 			r.schedSticky = a.WorkflowTaskScheduledEventAttributes.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
 		case *historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes:
 			r.lastStarted = a.WorkflowTaskCompletedEventAttributes.GetStartedEventId()
-			r.wtAttempt = 1
+			r.wtAttempt, r.closeAttempted = 1, false
 		case *historypb.HistoryEvent_WorkflowTaskFailedEventAttributes:
 			if a.WorkflowTaskFailedEventAttributes.GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
 				// New events came while the task closed the workflow: a new
-				// task with them at once, not a failed attempt.
-				r.wtAttempt, r.forceTask = 1, true
+				// task with them at once, not a failed attempt. As on the
+				// server, signals and updates wait while it runs.
+				r.wtAttempt, r.forceTask, r.closeAttempted = 1, true, true
 				break
 			}
-			r.wtAttempt = r.schedAtt + 1
+			r.wtAttempt, r.closeAttempted = r.schedAtt+1, false
 		case *historypb.HistoryEvent_WorkflowTaskTimedOutEventAttributes:
+			r.closeAttempted = false
 			if r.schedSticky {
 				// A task on a sticky queue that timed out: the next one goes
 				// to the normal queue as attempt 1 (the CLI's dev server, s3d).
@@ -607,6 +611,16 @@ func (r *run) apply(events []*historypb.HistoryEvent) {
 		if isClose(e.EventType) {
 			r.closeEvent = e
 		}
+	}
+	r.shareTaskState()
+}
+
+// shareTaskState lets the signal and update checks of this process read
+// the run's workflow task state (localRun).
+func (r *run) shareTaskState() {
+	if r.local != nil {
+		r.local.wtAttempt.Store(r.wtAttempt)
+		r.local.closeAttempted.Store(r.closeAttempted)
 	}
 }
 
@@ -702,6 +716,10 @@ func (r *run) workflowTask() (err error) {
 	r.forceTask = false
 	retryLater := func() {
 		r.wtAttempt++ // recorded by wtRetry before this attempt went out
+		// A started task closed: as on a Temporal server, the workflow is
+		// not closing any more (UpdateWorkflowTask).
+		r.closeAttempted = false
+		r.shareTaskState()
 	}
 	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity string) error {
 		ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{

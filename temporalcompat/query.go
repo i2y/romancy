@@ -255,12 +255,15 @@ func (s *service) RespondQueryTaskCompleted(ctx context.Context, req *workflowse
 			ErrorMessage:  err.Error(),
 		}
 	}
-	it := s.f.claimWT(req.GetTaskToken())
-	if it == nil || it.resp.GetQuery() == nil {
-		return nil, serviceerror.NewNotFound("query task not found")
+	it := s.f.claimQuery(req.GetTaskToken())
+	if it == nil {
+		if wfID, _ := tokenWorkflowIDs(req.GetTaskToken()); wfID == "" {
+			return nil, errInvalid("Error deserializing task token.")
+		}
+		return nil, serviceerror.NewNotFound(msgQueryTaskNotFound)
 	}
 	if err := respond(ctx, it.result, it.gone, wtResult{query: req, ack: make(chan error, 1)}, "query task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, req.GetTaskToken(), msgQueryTaskNotFound, false)
 	}
 	return &workflowservice.RespondQueryTaskCompletedResponse{}, nil
 }

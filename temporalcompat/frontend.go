@@ -501,20 +501,33 @@ func (f *Frontend) takeWT(it *wtItem, identity string) {
 }
 
 type atItem struct {
-	token  string
-	resp   *workflowservice.PollActivityTaskQueueResponse
-	taken  chan struct{}
-	once   sync.Once
-	result chan atResult // unbuffered, as wtItem.result
-	gone   chan struct{} // closed when the attempt stops waiting
+	token    string
+	resp     *workflowservice.PollActivityTaskQueueResponse
+	q        *queue[*atItem] // where it waits until a worker or a completion by ID takes it
+	taken    chan struct{}
+	once     sync.Once
+	result   chan atResult // unbuffered, as wtItem.result
+	gone     chan struct{} // closed when the attempt stops waiting (end)
+	goneOnce sync.Once
 
-	mu        sync.Mutex
-	identity  string
-	startedAt time.Time
-	lastBeat  time.Time // the start, then the last heartbeat
-	beatAt    time.Time // the last heartbeat; zero before the first
-	details   *commonpb.Payloads
-	cancelReq bool
+	mu         sync.Mutex
+	identity   string
+	startedAt  time.Time
+	lastBeat   time.Time // the start, then the last heartbeat
+	beatAt     time.Time // the last heartbeat; zero before the first
+	details    *commonpb.Payloads
+	cancelReq  bool
+	fabricated bool // taken for a completion by ID (takeOnBehalf)
+}
+
+// end closes gone: a response for the attempt finds nothing from now on.
+func (it *atItem) end() { it.goneOnce.Do(func() { close(it.gone) }) }
+
+// isFabricated: a completion by ID took the attempt, which no worker had.
+func (it *atItem) isFabricated() bool {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.fabricated
 }
 
 type atResult struct {
@@ -633,14 +646,44 @@ func (f *Frontend) claimAT(token []byte) *atItem {
 	return it
 }
 
+// claimQuery is claimWT for a query task's token; a workflow task's token
+// stays where it is.
+func (f *Frontend) claimQuery(token []byte) *wtItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it := f.wts[string(token)]
+	if it == nil || it.resp.GetQuery() == nil {
+		return nil
+	}
+	delete(f.wts, string(token))
+	return it
+}
+
 func (f *Frontend) lookupAT(token []byte) *atItem {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.ats[string(token)]
 }
 
+// takeOnBehalf takes an attempt no worker took for a completion by ID, as a
+// Temporal server completes such an activity: no worker gets the attempt
+// from now on, and its started event is fabricated (the request's identity,
+// no request ID). False when a poller, a timeout or a cancel request got
+// the attempt first.
+func (f *Frontend) takeOnBehalf(it *atItem, identity string) bool {
+	if !it.q.remove(it) || f.claimAT([]byte(it.token)) != it {
+		return false
+	}
+	it.mu.Lock()
+	it.fabricated = true
+	it.mu.Unlock()
+	it.take(identity)
+	return true
+}
+
 // lookupATByID is the by-ID form of lookupAT: the in-flight attempt of one
-// run and activity ID, whether a worker has taken it or not.
+// run and activity ID, whether a worker has taken it or not, or the next
+// attempt of an activity waiting for its retry (waitRetry).
 func (f *Frontend) lookupATByID(wfID, runID, activityID string) *atItem {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -713,6 +756,59 @@ type localRun struct {
 	// idle is set while the run waits for inputs with none taken: no
 	// workflow task is in flight and none is due. A query waits for it.
 	idle atomic.Bool
+	// wtAttempt and closeAttempted are a Temporal server's
+	// ExecutionInfo.WorkflowTaskAttempt and IsWorkflowCloseAttempted, which
+	// its signal and update checks read (workflowClosing, updateBlocked).
+	wtAttempt      atomic.Int32
+	closeAttempted atomic.Bool
+}
+
+// workflowClosing is a Temporal server's IsWorkflowCloseAttempted() &&
+// HasStartedWorkflowTask() for a run of this process: its last workflow
+// task tried to close it and failed with UNHANDLED_COMMAND, and a worker has
+// the task after it, which most likely closes it again. Signals and updates
+// then wait (ErrWorkflowClosing), so that they do not fail that task too.
+func (f *Frontend) workflowClosing(runID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lr, it := f.runs[runID], f.inflight[runID]
+	if lr == nil || it == nil || !lr.closeAttempted.Load() {
+		return false
+	}
+	select {
+	case <-it.taken:
+		return true
+	default:
+		return false
+	}
+}
+
+// errWorkflowClosing is a Temporal server's ErrWorkflowClosing.
+func errWorkflowClosing() error {
+	return &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "workflow operation can not be applied because workflow is closing",
+	}
+}
+
+// failUpdateWorkflowTaskAttemptCount is the server's: an update to a run
+// whose workflow task keeps failing fails at once.
+const failUpdateWorkflowTaskAttemptCount = 3
+
+// updateBlocked is a Temporal server's check before it admits an update to
+// an open run of this process: none while its workflow task keeps failing
+// (the update would fail with it), nor while it closes (workflowClosing).
+func (f *Frontend) updateBlocked(runID string) error {
+	if lr := f.local(runID); lr != nil && lr.wtAttempt.Load() >= failUpdateWorkflowTaskAttemptCount {
+		f.log.Info("Fail update fast due to WorkflowTask in failed state.", "run", runID)
+		return serviceerror.NewWorkflowNotReady("Unable to perform workflow execution update due to Workflow Task in failed state.")
+	}
+	if f.workflowClosing(runID) {
+		f.log.Info("Fail update because workflow is closing.", "run", runID)
+		return errWorkflowClosing()
+	}
+	return nil
 }
 
 // register marks a run as running in this process until release.

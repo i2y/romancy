@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -311,6 +315,72 @@ func TestActivityByIDErrors(t *testing.T) {
 	requireNotFoundMessage(t, "completed workflow", completeRaw(run.GetID(), run.GetRunID(), activityID), "workflow execution already completed")
 }
 
+const activityTaskNotFound = "invalid activityID or activity already timed out or invoking workflow is completed"
+
+func byIDResult(t *testing.T, v string) *commonpb.Payloads {
+	t.Helper()
+	p, err := converter.GetDefaultDataConverter().ToPayloads(v)
+	if err != nil {
+		t.Fatalf("result payload: %v", err)
+	}
+	return p
+}
+
+// waitUntaken waits until the activity's attempt waits for a worker (or for
+// its retry): a heartbeat by ID is then ErrActivityTaskNotFound, as on a
+// Temporal server. ready, when given, must hold first.
+func waitUntaken(t *testing.T, ws workflowservice.WorkflowServiceClient, run client.WorkflowRun, activityID string, ready func() bool) {
+	t.Helper()
+	waitForCondition(t, "an activity no worker took", 10*time.Second, func() (bool, error) {
+		if ready != nil && !ready() {
+			return false, nil
+		}
+		ctx, cancel := rpcCtx(5 * time.Second)
+		defer cancel()
+		_, err := ws.RecordActivityTaskHeartbeatById(ctx, &workflowservice.RecordActivityTaskHeartbeatByIdRequest{
+			Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: activityID,
+		})
+		if err == nil {
+			return false, nil // a worker has the attempt
+		}
+		var nf *serviceerror.NotFound
+		if !errors.As(asServiceError(err), &nf) {
+			return false, fmt.Errorf("heartbeat by ID: %w", err)
+		}
+		switch {
+		case nf.Message == activityTaskNotFound:
+			return true, nil
+		case strings.HasPrefix(nf.Message, "cannot find pending activity with ActivityID "):
+			return false, nil // the round is visible before its activity goroutine queued the attempt
+		}
+		return false, fmt.Errorf("unexpected NotFound: %s", nf.Message)
+	})
+}
+
+// requireForcedCompletion: the activity's started event is the one a
+// Temporal server fabricates for a completion by ID (the request's identity,
+// no request ID), and both events have the requester's identity.
+func requireForcedCompletion(t *testing.T, events []*historypb.HistoryEvent, identity string, attempt int32) *historypb.ActivityTaskStartedEventAttributes {
+	t.Helper()
+	started := eventsOf(events, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED)
+	completed := eventsOf(events, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
+	if len(started) != 1 || len(completed) != 1 {
+		t.Fatalf("history has %d ActivityTaskStarted and %d ActivityTaskCompleted, want 1 each", len(started), len(completed))
+	}
+	st := started[0].GetActivityTaskStartedEventAttributes()
+	if st.GetIdentity() != identity || st.GetRequestId() != "" || st.GetAttempt() != attempt {
+		t.Fatalf("ActivityTaskStarted = identity %q, request ID %q, attempt %d; want %q, none, %d",
+			st.GetIdentity(), st.GetRequestId(), st.GetAttempt(), identity, attempt)
+	}
+	if got := completed[0].GetActivityTaskCompletedEventAttributes().GetIdentity(); got != identity {
+		t.Fatalf("ActivityTaskCompleted identity = %q, want %q", got, identity)
+	}
+	return st
+}
+
+// TestActivityByIDNotTaken: as on a Temporal server, a completion by ID
+// completes an activity no worker took, with a fabricated started event;
+// a heartbeat, failure or cancellation by ID finds no started attempt.
 func TestActivityByIDNotTaken(t *testing.T) {
 	t.Parallel()
 	const wfName = "byid-not-taken-workflow"
@@ -318,42 +388,143 @@ func TestActivityByIDNotTaken(t *testing.T) {
 	const activityID = "byid-not-taken-activity-id"
 	const unpolledQueue = "byid-unpolled-activity-queue"
 
-	started := make(chan struct{}, 1)
 	e := newEnv(t, func(reg worker.Registry) {
-		registerPendingActivityWorkflow(reg, wfName, actName, activityID, unpolledQueue, started)
+		registerPendingActivityWorkflow(reg, wfName, actName, activityID, unpolledQueue, make(chan struct{}, 1))
 	})
 	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "byid-not-taken"}, wfName)
 	ws := e.client.WorkflowService()
-	var completeErr error
-	complete := func() error {
-		ctx, cancel := rpcCtx(5 * time.Second)
-		defer cancel()
-		_, err := ws.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{
-			Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: activityID,
-		})
-		return err
-	}
-	waitForCondition(t, "scheduled but untaken activity", 5*time.Second, func() (bool, error) {
-		completeErr = complete()
-		if completeErr == nil {
-			return true, nil
-		}
-		var nf *serviceerror.NotFound
-		if !errors.As(asServiceError(completeErr), &nf) {
-			return false, fmt.Errorf("unexpected completion error: %w", completeErr)
-		}
-		if nf.Message == "activity task not found" {
-			return true, nil
-		}
-		if strings.HasPrefix(nf.Message, "cannot find pending activity with ActivityID ") {
-			return false, nil // the round is visible before its activity goroutine queued the attempt
-		}
-		return false, fmt.Errorf("unexpected NotFound: %s", nf.Message)
+	waitUntaken(t, ws, run, activityID, nil)
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	_, err := ws.RespondActivityTaskFailedById(ctx, &workflowservice.RespondActivityTaskFailedByIdRequest{
+		Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: activityID,
+		Failure: &failurepb.Failure{Message: "no"},
 	})
-	if completeErr == nil {
-		t.Fatal("completion of an activity no worker polled unexpectedly succeeded")
+	requireNotFoundMessage(t, "failure by ID of an untaken activity", err, activityTaskNotFound)
+	_, err = ws.RespondActivityTaskCanceledById(ctx, &workflowservice.RespondActivityTaskCanceledByIdRequest{
+		Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: activityID,
+	})
+	requireNotFoundMessage(t, "cancellation by ID of an untaken activity", err, activityTaskNotFound)
+
+	if _, err := ws.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{
+		Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), ActivityId: activityID,
+		Result: byIDResult(t, "forced"), Identity: "by-id-operator",
+	}); err != nil {
+		t.Fatalf("completion by ID of an untaken activity: %v", err)
 	}
-	requireNotFoundMessage(t, "untaken activity", completeErr, "activity task not found")
+	var out string
+	if err := getWorkflowResult(t, run, &out); err != nil || out != "forced" {
+		t.Fatalf("workflow result = %q, %v; want forced", out, err)
+	}
+	requireForcedCompletion(t, collectHistory(t, e.client, run.GetID(), run.GetRunID()), "by-id-operator", 1)
+	poll, cancelPoll := rpcCtx(time.Second)
+	defer cancelPoll()
+	task, err := ws.PollActivityTaskQueue(poll, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: temporalcompat.Namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: unpolledQueue}, Identity: "late-worker",
+	})
+	if err == nil && len(task.GetTaskToken()) > 0 {
+		t.Fatalf("a worker got the attempt the completion by ID took: %s", task.GetActivityId())
+	}
+}
+
+// TestCompleteActivityByIDWhileRetrying: as on a Temporal server, a
+// completion by ID completes an activity that waits for its retry: the
+// started event of the next attempt is fabricated, with the failure that
+// is being retried.
+func TestCompleteActivityByIDWhileRetrying(t *testing.T) {
+	t.Parallel()
+	const wfName = "byid-retrying-workflow"
+	const actName = "byid-retrying-activity"
+	const activityID = "byid-retrying-activity-id"
+	var calls atomic.Int32
+	e := newEnv(t, func(reg worker.Registry) {
+		registerWorkflow(reg, wfName, func(ctx workflow.Context) (string, error) {
+			ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+				ActivityID: activityID, StartToCloseTimeout: 10 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Hour, MaximumAttempts: 3},
+			})
+			var out string
+			err := workflow.ExecuteActivity(ctx, actName).Get(ctx, &out)
+			return out, err
+		})
+		registerActivity(reg, actName, func(context.Context) (string, error) {
+			calls.Add(1)
+			return "", errors.New("attempt failed")
+		})
+	})
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "byid-retrying"}, wfName)
+	ws := e.client.WorkflowService()
+	waitUntaken(t, ws, run, activityID, func() bool { return calls.Load() > 0 })
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	if _, err := ws.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{
+		Namespace: temporalcompat.Namespace, WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: activityID,
+		Result: byIDResult(t, "forced"), Identity: "by-id-operator",
+	}); err != nil {
+		t.Fatalf("completion by ID of an activity waiting for its retry: %v", err)
+	}
+	var out string
+	if err := getWorkflowResult(t, run, &out); err != nil || out != "forced" {
+		t.Fatalf("workflow result = %q, %v; want forced", out, err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("the activity ran %d times, want 1", n)
+	}
+	st := requireForcedCompletion(t, collectHistory(t, e.client, run.GetID(), run.GetRunID()), "by-id-operator", 2)
+	if got := st.GetLastFailure().GetMessage(); got != "attempt failed" {
+		t.Fatalf("ActivityTaskStarted last failure = %q, want the retried failure", got)
+	}
+}
+
+// TestActivityCloseIdentity: as on a Temporal server, an activity's close
+// event has the identity of the response that closed it (here a client that
+// completes it asynchronously); its started event has the worker's.
+func TestActivityCloseIdentity(t *testing.T) {
+	t.Parallel()
+	tokens := make(chan []byte, 1)
+	e := newEnv(t, func(reg worker.Registry) {
+		registerWorkflow(reg, "close-identity-workflow", func(ctx workflow.Context) (string, error) {
+			ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 10 * time.Second})
+			var out string
+			err := workflow.ExecuteActivity(ctx, "close-identity-activity").Get(ctx, &out)
+			return out, err
+		})
+		registerActivity(reg, "close-identity-activity", func(ctx context.Context) (string, error) {
+			tokens <- activity.GetInfo(ctx).TaskToken
+			return "", activity.ErrResultPending
+		})
+	})
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "close-identity"}, "close-identity-workflow")
+	var token []byte
+	select {
+	case token = <-tokens:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the activity did not start")
+	}
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	if _, err := e.client.WorkflowService().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: temporalcompat.Namespace, TaskToken: token, Result: byIDResult(t, "async"), Identity: "async-completer",
+	}); err != nil {
+		t.Fatalf("complete asynchronously: %v", err)
+	}
+	var out string
+	if err := getWorkflowResult(t, run, &out); err != nil || out != "async" {
+		t.Fatalf("workflow result = %q, %v; want async", out, err)
+	}
+	events := collectHistory(t, e.client, run.GetID(), run.GetRunID())
+	st := eventsOf(events, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED)
+	done := eventsOf(events, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
+	if len(st) != 1 || len(done) != 1 {
+		t.Fatalf("history has %d ActivityTaskStarted and %d ActivityTaskCompleted, want 1 each", len(st), len(done))
+	}
+	if who := st[0].GetActivityTaskStartedEventAttributes().GetIdentity(); who == "" || who == "async-completer" || st[0].GetActivityTaskStartedEventAttributes().GetRequestId() == "" {
+		t.Fatalf("ActivityTaskStarted = identity %q, request ID %q; want the worker's identity and a request ID",
+			who, st[0].GetActivityTaskStartedEventAttributes().GetRequestId())
+	}
+	if who := done[0].GetActivityTaskCompletedEventAttributes().GetIdentity(); who != "async-completer" {
+		t.Fatalf("ActivityTaskCompleted identity = %q, want async-completer", who)
+	}
 }
 
 func TestListTaskQueuePartitions(t *testing.T) {

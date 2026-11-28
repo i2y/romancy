@@ -10,10 +10,11 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 )
 
-// activityByID finds the started in-flight attempt a by-ID request names.
-// An empty run ID names the workflow ID's current run, as on a Temporal
-// server; only the current run can be open.
-func (s *service) activityByID(ctx context.Context, namespace, wfID, runID, activityID string) (*atItem, error) {
+// activityByID finds the in-flight attempt a by-ID request names: one a
+// worker took, or with untaken also one no worker took yet. An empty run ID
+// names the workflow ID's current run, as on a Temporal server; only the
+// current run can be open.
+func (s *service) activityByID(ctx context.Context, namespace, wfID, runID, activityID string, untaken bool) (*atItem, error) {
 	if err := s.f.checkNamespace(namespace); err != nil {
 		return nil, err
 	}
@@ -28,7 +29,7 @@ func (s *service) activityByID(ctx context.Context, namespace, wfID, runID, acti
 		return nil, err
 	}
 	if rec == nil || !rec.Open || (runID != "" && runID != rec.RunID) {
-		return nil, serviceerror.NewNotFound("workflow execution already completed")
+		return nil, errWorkflowCompleted()
 	}
 	if runID == "" {
 		runID = rec.RunID
@@ -37,43 +38,72 @@ func (s *service) activityByID(ctx context.Context, namespace, wfID, runID, acti
 	if it == nil {
 		return nil, serviceerror.NewNotFound(fmt.Sprintf("cannot find pending activity with ActivityID %s, check workflow execution history for more details", activityID))
 	}
-	select {
-	case <-it.taken:
-	default:
-		return nil, serviceerror.NewNotFound("activity task not found")
+	if !untaken {
+		select {
+		case <-it.taken:
+		default:
+			// As on a Temporal server: an activity no attempt of which has
+			// started (it is queued, or waits for its retry) has nothing to
+			// heartbeat, fail or cancel.
+			return nil, serviceerror.NewNotFound(msgActivityTaskNotFound)
+		}
 	}
 	return it, nil
 }
 
 // claimActivityByID is activityByID plus the token handlers' claim: the
 // first response removes the attempt, so a second response finds nothing.
-func (s *service) claimActivityByID(ctx context.Context, namespace, wfID, runID, activityID string) (*atItem, error) {
-	it, err := s.activityByID(ctx, namespace, wfID, runID, activityID)
-	if err != nil {
-		return nil, err
+// With untaken (RespondActivityTaskCompletedById), an attempt no worker took
+// is taken on identity's behalf, as a Temporal server completes an activity
+// no attempt of which has started.
+func (s *service) claimActivityByID(ctx context.Context, namespace, wfID, runID, activityID, identity string, untaken bool) (*atItem, error) {
+	for {
+		it, err := s.activityByID(ctx, namespace, wfID, runID, activityID, untaken)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case <-it.taken:
+			if s.f.claimAT([]byte(it.token)) != it {
+				return nil, serviceerror.NewNotFound(msgActivityTaskNotFound)
+			}
+			return it, nil
+		default:
+		}
+		if s.f.takeOnBehalf(it, identity) {
+			return it, nil
+		}
+		// A poller, a timeout or a cancel request got the attempt first:
+		// look again once it is taken or gone.
+		select {
+		case <-it.taken:
+		case <-it.gone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	if s.f.claimAT([]byte(it.token)) != it {
-		return nil, serviceerror.NewNotFound("activity task not found")
-	}
-	return it, nil
 }
 
 func (s *service) RespondActivityTaskCompletedById(ctx context.Context, req *workflowservice.RespondActivityTaskCompletedByIdRequest) (*workflowservice.RespondActivityTaskCompletedByIdResponse, error) {
-	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+	// As the server's RespondActivityTaskCompletedById: a result in the
+	// limit completes the activity, also one no attempt of which a worker
+	// took; an oversized result is recorded as a non-retryable server
+	// failure of the attempt, which fails as RespondActivityTaskFailed does
+	// when no worker took it.
+	oversized := s.f.checkBlobSize(protoSize(req.GetResult()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
+		"RespondActivityTaskCompletedById", req.GetWorkflowId(), req.GetRunId())
+	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), req.GetIdentity(), oversized == nil)
 	if err != nil {
 		return nil, err
 	}
-	// As the server's RespondActivityTaskCompletedById: an oversized result
-	// is recorded as a non-retryable server failure of the attempt.
-	if err := s.f.checkBlobSize(protoSize(req.GetResult()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
-		"RespondActivityTaskCompletedById", req.GetWorkflowId(), req.GetRunId()); err != nil {
+	if oversized != nil {
 		failed := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken: []byte(it.token),
 			Failure:   serverFailure(failureReasonCompleteResultExceedsLimit, true),
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, it, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, []byte(it.token), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RespondActivityTaskCompletedByIdResponse{}, nil
 	}
@@ -85,13 +115,13 @@ func (s *service) RespondActivityTaskCompletedById(ctx context.Context, req *wor
 		Identity:   req.GetIdentity(),
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{completed: completed, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, []byte(it.token), msgActivityTaskNotFound, true)
 	}
 	return &workflowservice.RespondActivityTaskCompletedByIdResponse{}, nil
 }
 
 func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workflowservice.RespondActivityTaskFailedByIdRequest) (*workflowservice.RespondActivityTaskFailedByIdResponse, error) {
-	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), req.GetIdentity(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -123,13 +153,13 @@ func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workfl
 		Cause:                req.GetCause(),
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{failed: failed, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, []byte(it.token), msgActivityTaskNotFound, true)
 	}
 	return resp, nil
 }
 
 func (s *service) RespondActivityTaskCanceledById(ctx context.Context, req *workflowservice.RespondActivityTaskCanceledByIdRequest) (*workflowservice.RespondActivityTaskCanceledByIdResponse, error) {
-	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), req.GetIdentity(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +173,7 @@ func (s *service) RespondActivityTaskCanceledById(ctx context.Context, req *work
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, it, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, []byte(it.token), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RespondActivityTaskCanceledByIdResponse{}, nil
 	}
@@ -156,13 +186,13 @@ func (s *service) RespondActivityTaskCanceledById(ctx context.Context, req *work
 		DeploymentOptions: req.GetDeploymentOptions(),
 	}
 	if err := respond(ctx, it.result, it.gone, atResult{canceled: canceled, ack: make(chan error, 1)}, "activity task"); err != nil {
-		return nil, err
+		return nil, s.gone(ctx, err, []byte(it.token), msgActivityTaskNotFound, true)
 	}
 	return &workflowservice.RespondActivityTaskCanceledByIdResponse{}, nil
 }
 
 func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *workflowservice.RecordActivityTaskHeartbeatByIdRequest) (*workflowservice.RecordActivityTaskHeartbeatByIdResponse, error) {
-	it, err := s.activityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+	it, err := s.activityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +200,7 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 	// fail the attempt at once, record no heartbeat, and report cancellation.
 	if err := s.f.checkBlobSize(protoSize(req.GetDetails()), s.f.opts.BlobSizeLimitWarn, s.f.opts.BlobSizeLimitError,
 		"RecordActivityTaskHeartbeatById", req.GetWorkflowId(), req.GetRunId()); err != nil {
-		claimed, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId())
+		claimed, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), req.GetIdentity(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +210,7 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 			Identity:  req.GetIdentity(),
 		}
 		if err := failActivityAttempt(ctx, claimed, failed); err != nil {
-			return nil, err
+			return nil, s.gone(ctx, err, []byte(claimed.token), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: true}, nil
 	}

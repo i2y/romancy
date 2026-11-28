@@ -176,6 +176,9 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 			has := ur != nil && ur.Stage != updRejected
 			if rec.Open && (has || rec.RequestID == start.GetRequestId() ||
 				start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
+				if err := f.updateBlocked(rec.RunID); err != nil {
+					return &updateOpError{err}
+				}
 				if !has {
 					if sent, err = admitIn(tx, st, ns, rec.RunID, upd.GetRequest(), version); err != nil {
 						return &updateOpError{err}
