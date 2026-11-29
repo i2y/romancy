@@ -44,8 +44,9 @@ func (s *service) ResetWorkflowExecution(ctx context.Context, req *workflowservi
 	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
 		return nil, err
 	}
+	//nolint:staticcheck // a Temporal server still reads the deprecated reapply type
 	if _, ok := enumspb.ResetReapplyType_name[int32(req.GetResetReapplyType())]; !ok {
-		return nil, serviceerror.NewInternalf("unknown reset reapply type: %v", req.GetResetReapplyType())
+		return nil, serviceerror.NewInternalf("unknown reset reapply type: %v", req.GetResetReapplyType()) //nolint:staticcheck // as above
 	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
@@ -330,7 +331,7 @@ func continuedAs(events []*historypb.HistoryEvent) string {
 // exclude types.
 func resetExcludes(req *workflowservice.ResetWorkflowExecutionRequest) map[enumspb.ResetReapplyExcludeType]bool {
 	ex := map[enumspb.ResetReapplyExcludeType]bool{}
-	switch req.GetResetReapplyType() {
+	switch req.GetResetReapplyType() { //nolint:staticcheck // a Temporal server still reads the deprecated reapply type
 	case enumspb.RESET_REAPPLY_TYPE_SIGNAL:
 		ex[enumspb.RESET_REAPPLY_EXCLUDE_TYPE_UPDATE] = true
 	case enumspb.RESET_REAPPLY_TYPE_NONE:

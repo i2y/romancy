@@ -113,12 +113,10 @@ func TestSrvResetWorkflow(t *testing.T) {
 				Result: payloads.EncodeString("Done"),
 			}},
 		}}, nil
-
 	}
 
 	// activity handler
 	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
-
 		return payloads.EncodeString("Activity Result"), false, nil
 	}
 
@@ -262,7 +260,6 @@ func TestSrvResetWorkflowAfterTimeout(t *testing.T) {
 		s.NotNil(historyEvents)
 
 		return lastEvent.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
-
 	}, 2*time.Second, 200*time.Millisecond)
 
 	s.EqualHistoryEvents(`
@@ -293,7 +290,6 @@ func TestSrvResetWorkflowAfterTimeout(t *testing.T) {
 		}
 
 		return closedCount > 0
-
 	}, 5*time.Second, 500*time.Millisecond)
 	s.Equal(1, closedCount)
 
@@ -367,7 +363,7 @@ type srvResetTest struct {
 	*srvSuite
 	tv                  *srvTestVars
 	reapplyExcludeTypes []enumspb.ResetReapplyExcludeType
-	reapplyType         enumspb.ResetReapplyType
+	reapplyType         enumspb.ResetReapplyType //nolint:staticcheck // as the server test
 	totalSignals        int
 	totalUpdates        int
 	wftCounter          int
@@ -438,7 +434,6 @@ func srvSendUpdateNoErrorWaitPolicyAccepted(s *srvSuite, tv *srvTestVars) <-chan
 }
 
 func (t *srvResetTest) messageHandler(_ *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
-
 	// Increment WFT counter here; messageHandler is invoked prior to wftHandler
 	t.wftCounter++
 
@@ -464,7 +459,6 @@ func (t *srvResetTest) messageHandler(_ *workflowservice.PollWorkflowTaskQueueRe
 		}, nil
 	}
 	return []*protocolpb.Message{}, nil
-
 }
 
 func (t *srvResetTest) wftHandler(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
@@ -502,7 +496,7 @@ func (t *srvResetTest) reset(eventID int64) string {
 		Reason:                    "reset execution from test",
 		WorkflowTaskFinishEventId: eventID,
 		RequestId:                 srvUUID(),
-		ResetReapplyType:          t.reapplyType,
+		ResetReapplyType:          t.reapplyType, //nolint:staticcheck // as the server test
 		ResetReapplyExcludeTypes:  t.reapplyExcludeTypes,
 	})
 	t.NoError(err)
@@ -510,7 +504,7 @@ func (t *srvResetTest) reset(eventID int64) string {
 }
 
 // srvResetExcludes is the server's resetworkflow.GetResetReapplyExcludeTypes.
-func srvResetExcludes(excludeTypes []enumspb.ResetReapplyExcludeType, includeType enumspb.ResetReapplyType) map[enumspb.ResetReapplyExcludeType]struct{} {
+func srvResetExcludes(excludeTypes []enumspb.ResetReapplyExcludeType, includeType enumspb.ResetReapplyType) map[enumspb.ResetReapplyExcludeType]struct{} { //nolint:staticcheck // as the server test
 	exclude := map[enumspb.ResetReapplyExcludeType]struct{}{}
 	switch includeType {
 	case enumspb.RESET_REAPPLY_TYPE_SIGNAL:
@@ -526,7 +520,7 @@ func srvResetExcludes(excludeTypes []enumspb.ResetReapplyExcludeType, includeTyp
 	return exclude
 }
 
-func (t *srvResetTest) run(tt *testing.T, excludeTypes []enumspb.ResetReapplyExcludeType, reapplyType enumspb.ResetReapplyType) {
+func (t *srvResetTest) run(tt *testing.T, excludeTypes []enumspb.ResetReapplyExcludeType, reapplyType enumspb.ResetReapplyType) { //nolint:staticcheck // as the server test
 	t.srvSuite = newSrvSuite(tt, nil)
 	t.tv = testvars.New(tt)
 	t.reapplyExcludeTypes, t.reapplyType = excludeTypes, reapplyType
@@ -682,7 +676,7 @@ func TestSrvResetWorkflowBufferedSignalIsDroppedOnReset(t *testing.T) {
 func srvTestResetWorkflowSignalReapplyBuffer(
 	s *srvSuite,
 	tv *srvTestVars,
-	reapplyType enumspb.ResetReapplyType,
+	reapplyType enumspb.ResetReapplyType, //nolint:staticcheck // as the server test
 ) {
 	/*
 		Test scenario:
@@ -730,7 +724,7 @@ func srvTestResetWorkflowSignalReapplyBuffer(
 					Reason:                    "reset execution from test",
 					WorkflowTaskFinishEventId: 3,
 					RequestId:                 srvUUID(),
-					ResetReapplyType:          reapplyType,
+					ResetReapplyType:          reapplyType, //nolint:staticcheck // as the server test
 				})
 			s.NoError(err)
 			resetRunID = resp.RunId
@@ -872,7 +866,6 @@ func srvTestResetWorkflowRangeScheduleToStart(
 					Result: payloads.EncodeString("Done"),
 				}},
 		}}, nil
-
 	}
 
 	poller := &srvTaskPoller{

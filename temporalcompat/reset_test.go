@@ -81,7 +81,7 @@ func TestResetRefusals(t *testing.T) {
 	}), "Execution is not set on request.")
 	var internal *serviceerror.Internal
 	if err := reset(&workflowservice.ResetWorkflowExecutionRequest{
-		WorkflowExecution: exec, WorkflowTaskFinishEventId: 3, RequestId: "r", ResetReapplyType: 99,
+		WorkflowExecution: exec, WorkflowTaskFinishEventId: 3, RequestId: "r", ResetReapplyType: 99, //nolint:staticcheck // the frontend checks the deprecated field
 	}); !errors.As(asServiceError(err), &internal) || !strings.HasPrefix(internal.Message, "something went wrong, please retry (") {
 		t.Fatalf("unknown reapply type: %v, want the masked Internal error", err) // "unknown reset reapply type: 99"
 	}
@@ -296,12 +296,7 @@ func TestResetDescribe(t *testing.T) {
 	}
 	terminateAtEnd(t, e, wfID, resetRunID)
 
-	ctx, cancel := rpcCtx(5 * time.Second)
-	defer cancel()
-	desc, err := e.client.DescribeWorkflowExecution(ctx, wfID, resetRunID)
-	if err != nil {
-		t.Fatalf("describe: %v", err)
-	}
+	desc := describeRaw(t, e, wfID, resetRunID)
 	info, ext := desc.GetWorkflowExecutionInfo(), desc.GetWorkflowExtendedInfo()
 	start := info.GetStartTime().AsTime()
 	switch {
@@ -322,10 +317,7 @@ func TestResetDescribe(t *testing.T) {
 	if len(pending) != 1 || !pending[0].GetScheduledTime().AsTime().Equal(start) {
 		t.Fatalf("pending activities: %v", pending)
 	}
-	baseDesc, err := e.client.DescribeWorkflowExecution(ctx, wfID, run.GetRunID())
-	if err != nil {
-		t.Fatalf("describe the base run: %v", err)
-	}
+	baseDesc := describeRaw(t, e, wfID, run.GetRunID())
 	if got := baseDesc.GetWorkflowExtendedInfo().GetResetRunId(); got != resetRunID {
 		t.Fatalf("base run's reset run %q, want %q", got, resetRunID)
 	}
