@@ -1176,9 +1176,42 @@ func (s *PostgresStorage) GetCompensations(ctx context.Context, instanceID strin
 // Channel Manager
 // ========================================
 
+// lockChannel takes the insert lock of channel (SEMANTICS §3, see
+// channel_lock.go) in the transaction that conn runs on.
+func (s *PostgresStorage) lockChannel(ctx context.Context, conn Executor, channel string) error {
+	_, err := conn.ExecContext(ctx, pgChannelLock, channel)
+	return err
+}
+
+// insertOnChannel runs insert, which inserts into channel_messages on
+// channel, under the channel's insert lock: in the caller's transaction, or
+// in a short transaction of its own outside one. The advisory lock is held
+// only while a transaction is open, and an autocommit statement would
+// release it before the insert.
+func (s *PostgresStorage) insertOnChannel(ctx context.Context, channel string, insert func(conn Executor) error) error {
+	if s.InTransaction(ctx) {
+		conn := s.getConn(ctx)
+		if err := s.lockChannel(ctx, conn, channel); err != nil {
+			return err
+		}
+		return insert(conn)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.lockChannel(ctx, tx, channel); err != nil {
+		return err
+	}
+	if err := insert(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // PublishToChannel publishes a message to a channel.
 func (s *PostgresStorage) PublishToChannel(ctx context.Context, channelName string, dataJSON, metadata []byte) (int64, error) {
-	conn := s.getConn(ctx)
 	var dataStr, metadataStr sql.NullString
 	if dataJSON != nil {
 		dataStr = sql.NullString{String: string(dataJSON), Valid: true}
@@ -1188,11 +1221,13 @@ func (s *PostgresStorage) PublishToChannel(ctx context.Context, channelName stri
 	}
 
 	var id int64
-	err := conn.QueryRowContext(ctx, `
-		INSERT INTO channel_messages (channel, data, metadata, message_id, data_type)
-		VALUES ($1, $2, $3, gen_random_uuid()::text, 'json')
-		RETURNING id
-	`, channelName, dataStr, metadataStr).Scan(&id)
+	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
+		return conn.QueryRowContext(ctx, `
+			INSERT INTO channel_messages (channel, data, metadata, message_id, data_type)
+			VALUES ($1, $2, $3, gen_random_uuid()::text, 'json')
+			RETURNING id
+		`, channelName, dataStr, metadataStr).Scan(&id)
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -1211,7 +1246,6 @@ func (s *PostgresStorage) PublishToChannel(ctx context.Context, channelName stri
 
 // PublishBinaryToChannel publishes a message whose data is bytes.
 func (s *PostgresStorage) PublishBinaryToChannel(ctx context.Context, channelName string, data, metadata []byte) (int64, error) {
-	conn := s.getConn(ctx)
 	var metadataStr sql.NullString
 	if metadata != nil {
 		metadataStr = sql.NullString{String: string(metadata), Valid: true}
@@ -1221,11 +1255,13 @@ func (s *PostgresStorage) PublishBinaryToChannel(ctx context.Context, channelNam
 	}
 
 	var id int64
-	err := conn.QueryRowContext(ctx, `
-		INSERT INTO channel_messages (channel, data_binary, metadata, message_id, data_type)
-		VALUES ($1, $2, $3, gen_random_uuid()::text, 'binary')
-		RETURNING id
-	`, channelName, data, metadataStr).Scan(&id)
+	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
+		return conn.QueryRowContext(ctx, `
+			INSERT INTO channel_messages (channel, data_binary, metadata, message_id, data_type)
+			VALUES ($1, $2, $3, gen_random_uuid()::text, 'binary')
+			RETURNING id
+		`, channelName, data, metadataStr).Scan(&id)
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -2341,65 +2377,8 @@ func (s *PostgresStorage) UnmonitorActor(ctx context.Context, watcherInstanceID,
 }
 
 func (s *PostgresStorage) EmitActorDownForTerminated(ctx context.Context) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
-		SELECT m.id, m.target_instance_id, m.channel, w.status
-		FROM actor_monitors m
-		JOIN workflow_instances w ON w.instance_id = m.target_instance_id
-		WHERE w.status IN `+terminalStatusList)
-	if err != nil {
-		return 0, err
-	}
-	type monitorRow struct {
-		id       int64
-		targetID string
-		channel  string
-		status   string
-	}
-	var monitors []monitorRow
-	for rows.Next() {
-		var m monitorRow
-		if err := rows.Scan(&m.id, &m.targetID, &m.channel, &m.status); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		monitors = append(monitors, m)
-	}
-	_ = rows.Close()
-
-	emitted := 0
-	for _, m := range monitors {
-		// Consume the monitor first: of two overlapping sweeps only the one
-		// whose delete takes the row emits the DOWN.
-		res, err := tx.ExecContext(ctx, `DELETE FROM actor_monitors WHERE id = $1`, m.id)
-		if err != nil {
-			return 0, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return 0, err
-		} else if n == 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel, data, message_id, data_type)
-			VALUES ($1, $2, $3, 'json')
-		`, m.channel, downPayload(m.targetID, m.status), "down-"+uuid.New().String()); err != nil {
-			return 0, err
-		}
-		emitted++
-	}
-	// A terminated actor's names are freed whether or not anyone monitored it.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM actor_names WHERE instance_id IN (
-			SELECT instance_id FROM workflow_instances WHERE status IN `+terminalStatusList+`)`); err != nil {
-		return 0, err
-	}
-	return emitted, tx.Commit()
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.db.BeginTx(ctx, nil) }
+	return emitActorDown(ctx, s.driver, s.db, begin, s.lockChannel)
 }
 
 // ========================================
@@ -2608,15 +2587,18 @@ func (s *PostgresStorage) PostTask(ctx context.Context, task *ActorTask) error {
 }
 
 // publishTaskNotice appends an event to the channel's task-event stream
-// ({channel}:tasks). Runs on the caller's conn so it joins an enclosing
+// ({channel}:tasks), under the stream's insert lock. It joins an enclosing
 // transaction when present.
 func (s *PostgresStorage) publishTaskNotice(ctx context.Context, channel, dataJSON string) error {
 	msgID := "task-notice-" + uuid.New().String()
-	_, err := s.getConn(ctx).ExecContext(ctx, `
-		INSERT INTO channel_messages (channel, data, message_id, data_type)
-		VALUES ($1, $2, $3, 'json')`,
-		channel+":tasks", dataJSON, msgID)
-	return err
+	notices := channel + ":tasks"
+	return s.insertOnChannel(ctx, notices, func(conn Executor) error {
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO channel_messages (channel, data, message_id, data_type)
+			VALUES ($1, $2, $3, 'json')`,
+			notices, dataJSON, msgID)
+		return err
+	})
 }
 
 func (s *PostgresStorage) GetTask(ctx context.Context, taskID string) (*ActorTask, error) {

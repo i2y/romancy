@@ -342,11 +342,18 @@ type CompensationManager interface {
 type ChannelManager interface {
 	// PublishToChannel publishes a message to a channel.
 	// For direct messages, use dynamic channel names (e.g., "channel:instance_id").
+	//
+	// The insert takes the channel's insert lock and holds it until its
+	// transaction ends, so the ids of one channel commit in id order
+	// (SEMANTICS §3, channel_lock.go). Inside a transaction, other publishers
+	// to the channel wait for its commit; outside one, the publish runs in a
+	// short transaction of its own.
 	PublishToChannel(ctx context.Context, channelName string, dataJSON []byte, metadata []byte) (int64, error)
 
 	// PublishBinaryToChannel publishes a message whose data is bytes: a
 	// binary message (data_type 'binary', the bytes in data_binary), which
-	// every runtime receives as its byte type (SEMANTICS §3).
+	// every runtime receives as its byte type (SEMANTICS §3). It takes the
+	// channel's insert lock as PublishToChannel does.
 	PublishBinaryToChannel(ctx context.Context, channelName string, data []byte, metadata []byte) (int64, error)
 
 	// SubscribeToChannel subscribes an instance to a channel. A broadcast
@@ -517,10 +524,12 @@ type ActorRegistryManager interface {
 	UnmonitorActor(ctx context.Context, watcherInstanceID, targetInstanceID string) error
 
 	// EmitActorDownForTerminated publishes a DOWN message to each monitor's
-	// channel for every target already in a terminal status, then removes the
-	// monitor rows and the target's actor_names bindings — all in one
-	// transaction so it is safe to run repeatedly (leader sweep).
-	// Returns the number of DOWN notifications emitted.
+	// channel for every target already in a terminal status. The transaction
+	// that publishes a DOWN also removes its monitor row and the target's
+	// actor_names bindings (up to 100 monitors per transaction, oldest
+	// first); the bindings of terminated instances nobody monitored are
+	// removed after. It is safe to run repeatedly, and overlapping (leader
+	// sweep). Returns the number of DOWN notifications emitted.
 	EmitActorDownForTerminated(ctx context.Context) (int, error)
 }
 

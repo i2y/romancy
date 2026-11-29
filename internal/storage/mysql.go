@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1267,9 +1268,62 @@ func (s *MySQLStorage) GetCompensations(ctx context.Context, instanceID string) 
 // Channel Manager
 // ========================================
 
+// lockChannel takes the insert lock of channel (SEMANTICS §3, see
+// channel_lock.go) in the transaction that conn runs on.
+func (s *MySQLStorage) lockChannel(ctx context.Context, conn Executor, channel string) error {
+	_, err := conn.ExecContext(ctx, mysqlChannelLock, channel)
+	return err
+}
+
+// maxChannelInsertAttempts bounds the short transactions insertOnChannel
+// runs for one insert outside a transaction.
+const maxChannelInsertAttempts = 5
+
+// insertOnChannel runs insert, which inserts into channel_messages on
+// channel, under the channel's insert lock: in the caller's transaction, or
+// in a short transaction of its own outside one (InnoDB releases a row lock
+// when its transaction ends, and an autocommit statement would end it before
+// the insert).
+//
+// The short transaction runs again when it is a deadlock victim. It holds
+// nothing but its lock row, but a new lock row is a fresh insert, whose
+// duplicate-key check takes gap locks: two inserters waiting on a row whose
+// inserter rolls back can deadlock.
+func (s *MySQLStorage) insertOnChannel(ctx context.Context, channel string, insert func(conn Executor) error) error {
+	if s.InTransaction(ctx) {
+		conn := s.getConn(ctx)
+		if err := s.lockChannel(ctx, conn, channel); err != nil {
+			return err
+		}
+		return insert(conn)
+	}
+	for attempt := 1; ; attempt++ {
+		err := s.insertOnChannelOnce(ctx, channel, insert)
+		if err == nil || attempt >= maxChannelInsertAttempts || !IsWriteConflict(err) {
+			return err
+		}
+	}
+}
+
+// insertOnChannelOnce runs insert in a short transaction under the
+// channel's insert lock.
+func (s *MySQLStorage) insertOnChannelOnce(ctx context.Context, channel string, insert func(conn Executor) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.lockChannel(ctx, tx, channel); err != nil {
+		return err
+	}
+	if err := insert(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // PublishToChannel publishes a message to a channel.
 func (s *MySQLStorage) PublishToChannel(ctx context.Context, channelName string, dataJSON, metadata []byte) (int64, error) {
-	conn := s.getConn(ctx)
 	var dataStr, metadataStr sql.NullString
 	if dataJSON != nil {
 		dataStr = sql.NullString{String: string(dataJSON), Valid: true}
@@ -1280,19 +1334,26 @@ func (s *MySQLStorage) PublishToChannel(ctx context.Context, channelName string,
 
 	// MySQL doesn't support RETURNING, use LastInsertId instead
 	// Must include message_id (required NOT NULL field) and data_type
-	result, err := conn.ExecContext(ctx, `
-		INSERT INTO channel_messages (channel, data, metadata, message_id, data_type)
-		VALUES (?, ?, ?, UUID(), 'json')
-	`, channelName, dataStr, metadataStr)
+	var id int64
+	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
+		result, err := conn.ExecContext(ctx, `
+			INSERT INTO channel_messages (channel, data, metadata, message_id, data_type)
+			VALUES (?, ?, ?, UUID(), 'json')
+		`, channelName, dataStr, metadataStr)
+		if err != nil {
+			return err
+		}
+		id, err = result.LastInsertId()
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	return result.LastInsertId()
+	return id, nil
 }
 
 // PublishBinaryToChannel publishes a message whose data is bytes.
 func (s *MySQLStorage) PublishBinaryToChannel(ctx context.Context, channelName string, data, metadata []byte) (int64, error) {
-	conn := s.getConn(ctx)
 	var metadataStr sql.NullString
 	if metadata != nil {
 		metadataStr = sql.NullString{String: string(metadata), Valid: true}
@@ -1300,14 +1361,22 @@ func (s *MySQLStorage) PublishBinaryToChannel(ctx context.Context, channelName s
 	if data == nil {
 		data = []byte{} // a binary message always has its bytes
 	}
-	result, err := conn.ExecContext(ctx, `
-		INSERT INTO channel_messages (channel, data_binary, metadata, message_id, data_type)
-		VALUES (?, ?, ?, UUID(), 'binary')
-	`, channelName, data, metadataStr)
+	var id int64
+	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
+		result, err := conn.ExecContext(ctx, `
+			INSERT INTO channel_messages (channel, data_binary, metadata, message_id, data_type)
+			VALUES (?, ?, ?, UUID(), 'binary')
+		`, channelName, data, metadataStr)
+		if err != nil {
+			return err
+		}
+		id, err = result.LastInsertId()
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	return result.LastInsertId()
+	return id, nil
 }
 
 // SubscribeToChannel subscribes an instance to a channel.
@@ -2119,7 +2188,49 @@ func (s *MySQLStorage) CleanupOldChannelMessages(ctx context.Context, olderThan 
 	_, err := conn.ExecContext(ctx, `
 		DELETE FROM channel_messages WHERE published_at < ?
 	`, threshold)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.cleanupChannelLocks(ctx, conn)
+}
+
+// channelLockCleanupBatch bounds how many lock rows one cleanup removes.
+const channelLockCleanupBatch = 1000
+
+// cleanupChannelLocks removes the insert lock rows (channel_lock.go) of
+// channels without a message: there is a row for every channel ever
+// published to, and a direct channel belongs to one instance. Removing a row
+// never lets two inserters of its channel overlap: the delete waits for the
+// transaction that holds the row, and the next inserter creates the row
+// again once the delete commits. The candidates are read without locks and
+// each row is deleted by a statement of its own, so the cleanup holds one
+// lock row at a time and cannot deadlock with a publisher.
+func (s *MySQLStorage) cleanupChannelLocks(ctx context.Context, conn Executor) error {
+	rows, err := conn.QueryContext(ctx, `
+		SELECT l.channel FROM channel_publish_locks l
+		WHERE NOT EXISTS (SELECT 1 FROM channel_messages m WHERE m.channel = l.channel)
+		LIMIT `+strconv.Itoa(channelLockCleanupBatch))
+	if err != nil {
+		return err
+	}
+	var channels []string
+	for rows.Next() {
+		var channel string
+		if err := rows.Scan(&channel); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		channels = append(channels, channel)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, channel := range channels {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM channel_publish_locks WHERE channel = ?`, channel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FindExpiredChannelSubscriptions finds channel subscriptions that have timed out.
@@ -2431,65 +2542,8 @@ func (s *MySQLStorage) UnmonitorActor(ctx context.Context, watcherInstanceID, ta
 }
 
 func (s *MySQLStorage) EmitActorDownForTerminated(ctx context.Context) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
-		SELECT m.id, m.target_instance_id, m.channel, w.status
-		FROM actor_monitors m
-		JOIN workflow_instances w ON w.instance_id = m.target_instance_id
-		WHERE w.status IN `+terminalStatusList)
-	if err != nil {
-		return 0, err
-	}
-	type monitorRow struct {
-		id       int64
-		targetID string
-		channel  string
-		status   string
-	}
-	var monitors []monitorRow
-	for rows.Next() {
-		var m monitorRow
-		if err := rows.Scan(&m.id, &m.targetID, &m.channel, &m.status); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		monitors = append(monitors, m)
-	}
-	_ = rows.Close()
-
-	emitted := 0
-	for _, m := range monitors {
-		// Consume the monitor first: of two overlapping sweeps only the one
-		// whose delete takes the row emits the DOWN.
-		res, err := tx.ExecContext(ctx, `DELETE FROM actor_monitors WHERE id = ?`, m.id)
-		if err != nil {
-			return 0, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return 0, err
-		} else if n == 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel, data, message_id, data_type)
-			VALUES (?, ?, ?, 'json')
-		`, m.channel, downPayload(m.targetID, m.status), "down-"+uuid.New().String()); err != nil {
-			return 0, err
-		}
-		emitted++
-	}
-	// A terminated actor's names are freed whether or not anyone monitored it.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM actor_names WHERE instance_id IN (
-			SELECT instance_id FROM workflow_instances WHERE status IN `+terminalStatusList+`)`); err != nil {
-		return 0, err
-	}
-	return emitted, tx.Commit()
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.db.BeginTx(ctx, nil) }
+	return emitActorDown(ctx, s.driver, s.db, begin, s.lockChannel)
 }
 
 // ========================================
@@ -2706,15 +2760,18 @@ func (s *MySQLStorage) PostTask(ctx context.Context, task *ActorTask) error {
 }
 
 // publishTaskNotice appends an event to the channel's task-event stream
-// ({channel}:tasks). Runs on the caller's conn so it joins an enclosing
+// ({channel}:tasks), under the stream's insert lock. It joins an enclosing
 // transaction when present.
 func (s *MySQLStorage) publishTaskNotice(ctx context.Context, channel, dataJSON string) error {
 	msgID := "task-notice-" + uuid.New().String()
-	_, err := s.getConn(ctx).ExecContext(ctx, `
-		INSERT INTO channel_messages (channel, data, message_id, data_type)
-		VALUES (?, ?, ?, 'json')`,
-		channel+":tasks", dataJSON, msgID)
-	return err
+	notices := channel + ":tasks"
+	return s.insertOnChannel(ctx, notices, func(conn Executor) error {
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO channel_messages (channel, data, message_id, data_type)
+			VALUES (?, ?, ?, 'json')`,
+			notices, dataJSON, msgID)
+		return err
+	})
 }
 
 func (s *MySQLStorage) GetTask(ctx context.Context, taskID string) (*ActorTask, error) {

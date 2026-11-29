@@ -127,25 +127,6 @@ func (s *SQLiteStorage) getConn(ctx context.Context) Executor {
 
 // --- Transaction Manager ---
 
-// sqliteBusy is SQLITE_BUSY (5), the primary code of SQLITE_BUSY_SNAPSHOT
-// (517) and the other extended busy codes.
-const sqliteBusy = 5
-
-// IsWriteConflict reports whether err is SQLite's SQLITE_BUSY or one of its
-// extended codes: the transaction lost the race for the write lock.
-//
-// A deferred transaction that reads before it writes, such as an activity
-// whose body reads first (FSRead, a query through ctx.Session()), holds a
-// read snapshot when it first writes. In WAL mode that write fails at once,
-// without the busy timeout: with SQLITE_BUSY while another connection holds
-// the write lock, and with SQLITE_BUSY_SNAPSHOT once another connection has
-// committed since the snapshot. Waiting inside the transaction cannot help;
-// it can only be rolled back and run again from the start.
-func IsWriteConflict(err error) bool {
-	var sqErr *sqlite3.Error
-	return errors.As(err, &sqErr) && sqErr.Code()&0xff == sqliteBusy
-}
-
 // BeginTransaction starts a new transaction.
 func (s *SQLiteStorage) BeginTransaction(ctx context.Context) (context.Context, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -2417,66 +2398,12 @@ func (s *SQLiteStorage) UnmonitorActor(ctx context.Context, watcherInstanceID, t
 	return err
 }
 
+// EmitActorDownForTerminated sends the DOWNs of terminated targets. SQLite
+// takes no channel insert lock (channel_lock.go), and each batch reads
+// before it writes, so it begins IMMEDIATE (see beginImmediate).
 func (s *SQLiteStorage) EmitActorDownForTerminated(ctx context.Context) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
-		SELECT m.id, m.target_instance_id, m.channel, w.status
-		FROM actor_monitors m
-		JOIN workflow_instances w ON w.instance_id = m.target_instance_id
-		WHERE w.status IN `+terminalStatusList)
-	if err != nil {
-		return 0, err
-	}
-	type monitorRow struct {
-		id       int64
-		targetID string
-		channel  string
-		status   string
-	}
-	var monitors []monitorRow
-	for rows.Next() {
-		var m monitorRow
-		if err := rows.Scan(&m.id, &m.targetID, &m.channel, &m.status); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		monitors = append(monitors, m)
-	}
-	_ = rows.Close()
-
-	emitted := 0
-	for _, m := range monitors {
-		// Consume the monitor first: of two overlapping sweeps only the one
-		// whose delete takes the row emits the DOWN.
-		res, err := tx.ExecContext(ctx, `DELETE FROM actor_monitors WHERE id = ?`, m.id)
-		if err != nil {
-			return 0, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return 0, err
-		} else if n == 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel, data, message_id, data_type)
-			VALUES (?, ?, ?, 'json')
-		`, m.channel, downPayload(m.targetID, m.status), "down-"+uuid.New().String()); err != nil {
-			return 0, err
-		}
-		emitted++
-	}
-	// A terminated actor's names are freed whether or not anyone monitored it.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM actor_names WHERE instance_id IN (
-			SELECT instance_id FROM workflow_instances WHERE status IN `+terminalStatusList+`)`); err != nil {
-		return 0, err
-	}
-	return emitted, tx.Commit()
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.immediate.BeginTx(ctx, nil) }
+	return emitActorDown(ctx, s.driver, s.db, begin, noChannelLock)
 }
 
 // ========================================
