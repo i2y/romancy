@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -55,10 +56,23 @@ var SystemAttributes = map[string]Type{
 	"BuildIds":                           enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
 }
 
+// internalNames are the names a Temporal server keeps for its own fields
+// (searchattribute's reserved).
+var internalNames = map[string]bool{"NamespaceId": true, "MemoEncoding": true, "Memo": true, "VisibilityTaskKey": true}
+
+// IsReserved reports whether name is one a Temporal server keeps for itself
+// (searchattribute.IsReserved): a system or predefined search attribute, an
+// internal field, or a name with the prefix Temporal.
+func IsReserved(name string) bool {
+	_, system := SystemAttributes[name]
+	return system || internalNames[name] || strings.HasPrefix(name, "Temporal")
+}
+
 // Query is a parsed list filter.
 type Query struct {
-	root  expressionNode
-	order []orderKey
+	root   expressionNode
+	order  []orderKey
+	fields []string // the attributes the query names, in the order it names them first
 }
 
 type orderKey struct {
@@ -93,7 +107,17 @@ func Parse(query string, types map[string]Type) (*Query, error) {
 	if p.peek().kind != tokenEOF {
 		return nil, invalidQueryf("unexpected trailing token %s", describeToken(p.peek()))
 	}
+	parsed.fields = p.fields
 	return parsed, nil
+}
+
+// Fields are the attributes the query names, in its filter or its order,
+// each once, in the order it names them first.
+func (q *Query) Fields() []string {
+	if q == nil {
+		return nil
+	}
+	return slices.Clone(q.fields)
 }
 
 // Match reports whether rec satisfies the filter.
@@ -132,6 +156,7 @@ type parser struct {
 	tokens []token
 	pos    int
 	types  map[string]Type
+	fields []string // the attributes named so far, each once
 }
 
 func (p *parser) peek() token {
@@ -356,6 +381,9 @@ func (p *parser) parseOrderBy() ([]orderKey, error) {
 }
 
 func (p *parser) attributeType(name string) (Type, error) {
+	if !slices.Contains(p.fields, name) {
+		p.fields = append(p.fields, name)
+	}
 	typ, ok := p.types[name]
 	if !ok {
 		return enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED, invalidQueryf("unknown search attribute %q", name)

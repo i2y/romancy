@@ -278,6 +278,25 @@ func loadTimezone(spec *schedulepb.ScheduleSpec) (*time.Location, error) {
 	return loc, nil
 }
 
+// CleanSpec fills in the range fields that the canonical spec leaves at
+// their defaults, as a Temporal server does to the spec of a schedule it
+// describes or lists (scheduler.CleanSpec): a range ends no earlier than it
+// starts, and steps by at least 1.
+func CleanSpec(spec *schedulepb.ScheduleSpec) {
+	for _, cals := range [][]*schedulepb.StructuredCalendarSpec{spec.GetStructuredCalendar(), spec.GetExcludeStructuredCalendar()} {
+		for _, c := range cals {
+			for _, ranges := range [][]*schedulepb.Range{c.Second, c.Minute, c.Hour, c.DayOfMonth, c.Month, c.Year, c.DayOfWeek} {
+				for _, r := range ranges {
+					r.End = max(r.End, r.Start)
+					if r.Step == 0 {
+						r.Step = 1
+					}
+				}
+			}
+		}
+	}
+}
+
 // Canonical returns the canonical spec the Spec was compiled from.
 func (s *Spec) Canonical() *schedulepb.ScheduleSpec {
 	if s == nil || s.canonical == nil {

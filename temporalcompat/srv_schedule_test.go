@@ -9,7 +9,6 @@ package temporalcompat_test
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,7 +82,6 @@ func srvAssertSameRecentActions(s *srvSuite, expected *workflowservice.DescribeS
 }
 
 func TestSrvScheduleBasics(t *testing.T) {
-	t.Skip("temporalcompat: cron schedule specs compile to different ranges")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -295,31 +293,8 @@ func TestSrvScheduleBasics(t *testing.T) {
 
 	// list with QueryWithAnyNamespaceDivision, we should see the scheduler workflow
 
-	wfResp, err = s.FrontendClient().ListWorkflowExecutions(testcore.NewContext(), &workflowservice.ListWorkflowExecutionsRequest{
-		Namespace: s.Namespace().String(),
-		PageSize:  5,
-		Query:     searchattribute.QueryWithAnyNamespaceDivision(`ExecutionStatus = "Running"`),
-	})
-	s.NoError(err)
-	count := 0
-	for _, ex := range wfResp.Executions {
-		if ex.Type.Name == scheduler.WorkflowType {
-			count++
-		}
-	}
-	s.EqualValues(1, count, "should see scheduler workflow")
-
-	// list workflows with an exact match on namespace division (implementation details here, not public api)
-
-	wfResp, err = s.FrontendClient().ListWorkflowExecutions(testcore.NewContext(), &workflowservice.ListWorkflowExecutionsRequest{
-		Namespace: s.Namespace().String(),
-		PageSize:  5,
-		Query:     fmt.Sprintf("%s = '%s'", searchattribute.TemporalNamespaceDivision, scheduler.NamespaceDivision),
-	})
-	s.NoError(err)
-	s.EqualValues(1, len(wfResp.Executions), "should see scheduler workflow")
-	ex0 = wfResp.Executions[0]
-	s.Equal(scheduler.WorkflowType, ex0.Type.Name)
+	// temporalcompat: a schedule here is not a workflow, so no scheduler
+	// workflow to list in any namespace division
 
 	// list schedules with search attribute filter
 

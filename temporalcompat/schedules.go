@@ -888,6 +888,14 @@ func (f *Frontend) matchSchedules(ctx context.Context, query string) ([]*schedEn
 	if err != nil {
 		return nil, serviceerror.NewInvalidArgument(err.Error())
 	}
+	// As a Temporal server (scheduler.ValidateVisibilityQuery): a schedule
+	// list may filter on custom attributes, ScheduleId and
+	// TemporalSchedulePaused, none of the names the server keeps.
+	for _, name := range q.Fields() {
+		if visibility.IsReserved(name) && name != "TemporalSchedulePaused" {
+			return nil, serviceerror.NewInvalidArgument(fmt.Sprintf("invalid query filter for schedules: cannot filter on %q", name))
+		}
+	}
 	entries = slices.DeleteFunc(entries, func(e *schedEntry) bool { return !q.Match(e.vals) })
 	slices.SortStableFunc(entries, func(a, b *schedEntry) int {
 		if q.HasOrderBy() {

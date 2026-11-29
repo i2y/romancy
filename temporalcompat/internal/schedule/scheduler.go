@@ -746,6 +746,7 @@ func (s *Scheduler) Identity() string {
 // FutureActionTimes), and the conflict token.
 func (s *Scheduler) Describe() (sched *schedulepb.Schedule, info *schedulepb.ScheduleInfo, conflictToken []byte) {
 	sched = cloneMessage(s.Schedule)
+	CleanSpec(sched.GetSpec())
 	info = cloneMessage(s.Info)
 	info.BufferSize = int64(len(s.Buffer))
 	info.FutureActionTimes = s.futureActionTimes()
@@ -756,6 +757,7 @@ func (s *Scheduler) Describe() (sched *schedulepb.Schedule, info *schedulepb.Sch
 func (s *Scheduler) ListInfo() *schedulepb.ScheduleListInfo {
 	spec := s.spec.Canonical()
 	spec.TimezoneData = nil
+	CleanSpec(spec)
 
 	infoCopy := cloneMessage(s.Info)
 	recentCount := len(infoCopy.RecentActions)
