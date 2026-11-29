@@ -313,7 +313,7 @@ func TestTransientTaskSizeLeavesOutItsEvents(t *testing.T) {
 	requireHistory(t, "the retry", events, evStarted, evWTSched, evWTStarted, evWTFailed, evWTSched, evWTStarted)
 	requireHistorySize(t, events[5], events[:4])
 	if a := events[5].GetWorkflowTaskStartedEventAttributes(); a.GetSuggestContinueAsNew() {
-		t.Fatalf("the retry suggests continue-as-new (%v) at 5 events, below the limit of 6", a.GetSuggestContinueAsNewReasons())
+		t.Fatal("the retry suggests continue-as-new at 5 events, below the limit of 6")
 	}
 }
 

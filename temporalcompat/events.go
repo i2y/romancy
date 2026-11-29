@@ -399,18 +399,13 @@ func eventBytes(e *historypb.HistoryEvent) int64 {
 	return int64(protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(e)))
 }
 
-// continueAsNewReasons are why a workflow task whose started event has ID
-// startedID, after size bytes of history, suggests continue-as-new: as on a
-// Temporal server, a size or a length at the frontend's limit.
-func (f *Frontend) continueAsNewReasons(size, startedID int64) []enumspb.SuggestContinueAsNewReason {
-	var reasons []enumspb.SuggestContinueAsNewReason
-	if size >= f.opts.HistorySizeSuggestContinueAsNew {
-		reasons = append(reasons, enumspb.SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE)
-	}
-	if startedID >= f.opts.HistoryCountSuggestContinueAsNew {
-		reasons = append(reasons, enumspb.SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_HISTORY_EVENTS)
-	}
-	return reasons
+// suggestContinueAsNew reports whether a workflow task whose started event
+// has ID startedID, after size bytes of history, suggests continue-as-new:
+// as on a Temporal server (getHistorySizeInfo), a size or a length at the
+// frontend's limit. A Temporal server v1.28 gives no reasons
+// (SuggestContinueAsNewReasons).
+func (f *Frontend) suggestContinueAsNew(size, startedID int64) bool {
+	return size >= f.opts.HistorySizeSuggestContinueAsNew || startedID >= f.opts.HistoryCountSuggestContinueAsNew
 }
 
 // encodeString is the server's payloads.EncodeString: s in a json/plain

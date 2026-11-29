@@ -183,6 +183,9 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 					return &updateOpError{err}
 				}
 				if !has {
+					if err := f.checkUpdateLimits(tx, ns, rec.RunID, upd.GetRequest()); err != nil {
+						return &updateOpError{err}
+					}
 					if sent, err = admitIn(tx, st, ns, rec.RunID, upd.GetRequest(), version); err != nil {
 						return &updateOpError{err}
 					}

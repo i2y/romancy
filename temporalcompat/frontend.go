@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"slices"
 	"sync"
@@ -101,6 +102,19 @@ type Options struct {
 	// limit.historyCount.suggestContinueAsNew.
 	HistorySizeSuggestContinueAsNew  int64
 	HistoryCountSuggestContinueAsNew int64
+	// MaxInFlightUpdates and MaxTotalUpdates are the most updates a run
+	// takes in flight (10) and in all (2000), MaxInFlightUpdatePayloads
+	// the most bytes its updates in flight take (20 MiB), and
+	// MaxTotalUpdatesSuggestContinueAsNew the share of MaxTotalUpdates
+	// (0.9) from which its workflow tasks suggest continue-as-new: a
+	// Temporal server's history.maxInFlightUpdates,
+	// history.maxTotalUpdates, history.maxInFlightUpdatePayloads and
+	// history.maxTotalUpdates.suggestContinueAsNewThreshold. A negative
+	// value turns the limit or the suggestion off.
+	MaxInFlightUpdates                  int
+	MaxTotalUpdates                     int
+	MaxInFlightUpdatePayloads           int
+	MaxTotalUpdatesSuggestContinueAsNew float64
 	// BlobSizeLimitError and BlobSizeLimitWarn are the per-event blob size
 	// limits in bytes (2 MiB and 512 KiB): a Temporal server's
 	// limit.blobSize.error and limit.blobSize.warn.
@@ -225,6 +239,13 @@ type Frontend struct {
 	// reuseInterval is Options.WorkflowIDReuseMinimalInterval, none when
 	// not positive; tests change it, as a Temporal server's dynamic config.
 	reuseInterval atomic.Int64
+	// maxInFlightUpdates, maxTotalUpdates, maxUpdatePayloads and
+	// suggestUpdatesShare (the bits of a float64) are the update options
+	// (updateLimits); tests change them.
+	maxInFlightUpdates  atomic.Int64
+	maxTotalUpdates     atomic.Int64
+	maxUpdatePayloads   atomic.Int64
+	suggestUpdatesShare atomic.Uint64
 	// requestIDRefLinks is Options.EnableRequestIdRefLinks; tests change
 	// it.
 	requestIDRefLinks atomic.Bool
@@ -380,6 +401,10 @@ func New(app *romancy.App, opts Options) *Frontend {
 	}
 	f.reuseInterval.Store(int64(opts.WorkflowIDReuseMinimalInterval))
 	f.requestIDRefLinks.Store(opts.EnableRequestIdRefLinks)
+	f.maxInFlightUpdates.Store(int64(cmp.Or(opts.MaxInFlightUpdates, 10)))
+	f.maxTotalUpdates.Store(int64(cmp.Or(opts.MaxTotalUpdates, 2000)))
+	f.maxUpdatePayloads.Store(int64(cmp.Or(opts.MaxInFlightUpdatePayloads, 20*1024*1024)))
+	f.suggestUpdatesShare.Store(math.Float64bits(cmp.Or(opts.MaxTotalUpdatesSuggestContinueAsNew, 0.9)))
 	f.schedRecurAfter.Store(scheduleRecurAfter)
 	f.schedRecurMax.Store(scheduleRecurMax)
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))

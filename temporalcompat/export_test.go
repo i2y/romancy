@@ -2,6 +2,7 @@ package temporalcompat
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"go.temporal.io/api/workflowservice/v1"
@@ -33,6 +34,46 @@ func SetBeforeAttemptRecorded(f *Frontend, fn func(activityID string, attempt in
 func SetWorkflowIDReuseMinimalInterval(f *Frontend, d time.Duration) func() {
 	old := f.reuseInterval.Swap(int64(d))
 	return func() { f.reuseInterval.Store(old) }
+}
+
+// SetMaxTotalUpdates changes Options.MaxTotalUpdates, as a Temporal
+// server's dynamic config (0 turns the limit off).
+func SetMaxTotalUpdates(f *Frontend, n int) func() {
+	old := f.maxTotalUpdates.Swap(int64(cmpOrOff(n)))
+	return func() { f.maxTotalUpdates.Store(old) }
+}
+
+// SetMaxInFlightUpdates changes Options.MaxInFlightUpdates, as a Temporal
+// server's dynamic config (0 turns the limit off).
+func SetMaxInFlightUpdates(f *Frontend, n int) func() {
+	old := f.maxInFlightUpdates.Swap(int64(cmpOrOff(n)))
+	return func() { f.maxInFlightUpdates.Store(old) }
+}
+
+// SetMaxInFlightUpdatePayloads changes Options.MaxInFlightUpdatePayloads,
+// as a Temporal server's dynamic config (0 turns the limit off).
+func SetMaxInFlightUpdatePayloads(f *Frontend, n int) func() {
+	old := f.maxUpdatePayloads.Swap(int64(cmpOrOff(n)))
+	return func() { f.maxUpdatePayloads.Store(old) }
+}
+
+// SetMaxTotalUpdatesSuggestContinueAsNew changes
+// Options.MaxTotalUpdatesSuggestContinueAsNew, as a Temporal server's
+// dynamic config (0 turns the suggestion off).
+func SetMaxTotalUpdatesSuggestContinueAsNew(f *Frontend, share float64) func() {
+	if share == 0 {
+		share = -1
+	}
+	old := f.suggestUpdatesShare.Swap(math.Float64bits(share))
+	return func() { f.suggestUpdatesShare.Store(old) }
+}
+
+// cmpOrOff is a dynamic config's limit as an option: 0 is off (-1).
+func cmpOrOff(n int) int {
+	if n == 0 {
+		return -1
+	}
+	return n
 }
 
 // SetEnableRequestIdRefLinks changes Options.EnableRequestIdRefLinks, as a

@@ -8,8 +8,6 @@ package temporalcompat_test
 // TestSpeculativeWorkflowTask_StartToCloseTimeout, and TestUpdateWithStart.
 // Tests depending on the admin service or on server shard close/loss and
 // update-registry finalization also skip as unsupported.
-// TestContinueAsNew_Suggestion needs WorkflowExecutionMaxTotalUpdates, for
-// which temporalcompat has no option.
 
 import (
 	"context"
@@ -1197,7 +1195,55 @@ func TestSrvUpdateWorkflowStaleSpeculativeWorkflowTask_Fail_NewWorkflowTaskWith2
 }
 
 func TestSrvUpdateWorkflowContinueAsNew_Suggestion(t *testing.T) {
-	t.Skip("temporalcompat: no option for WorkflowExecutionMaxTotalUpdates")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	// setup CAN suggestion to be at 2nd Update
+	cleanup1 := s.OverrideDynamicConfig(dynamicconfig.WorkflowExecutionMaxTotalUpdates, 3)
+	defer cleanup1()
+	cleanup2 := s.OverrideDynamicConfig(dynamicconfig.WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold, 0.5)
+	defer cleanup2()
+
+	// start workflow
+	tv := testvars.New(s.T())
+	s.startWorkflow(tv)
+	_, err := s.TaskPoller().PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+	s.NoError(err)
+
+	// send Update #1 - no CAN suggested
+	tv1 := tv.WithUpdateIDNumber(1)
+	updateResultCh := s.sendUpdateNoError(tv1)
+	_, err = s.TaskPoller().PollAndHandleWorkflowTask(tv1,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.EqualHistoryEvents(`
+			  1 WorkflowExecutionStarted
+			  2 WorkflowTaskScheduled
+			  3 WorkflowTaskStarted {"SuggestContinueAsNew": false}
+  			  4 WorkflowTaskCompleted
+			  5 WorkflowTaskScheduled
+			  6 WorkflowTaskStarted {"SuggestContinueAsNew": false}`, task.History.Events)
+
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Messages: s.UpdateAcceptCompleteMessages(tv1, task.Messages[0]),
+			}, nil
+		})
+	s.NoError(err)
+	<-updateResultCh
+
+	// send Update #2 - CAN suggested
+	tv2 := tv.WithUpdateIDNumber(2)
+	updateResultCh = s.sendUpdateNoError(tv2)
+	_, err = s.TaskPoller().PollAndHandleWorkflowTask(tv2,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.EqualHistoryEventsSuffix(`
+			  WorkflowTaskStarted {"SuggestContinueAsNew": true}`, task.History.Events)
+
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Messages: s.UpdateAcceptCompleteMessages(tv2, task.Messages[0]),
+			}, nil
+		})
+	s.NoError(err)
+	<-updateResultCh
 }
 
 func TestSrvUpdateWorkflowUpdateWithStart(t *testing.T) {
@@ -1205,7 +1251,6 @@ func TestSrvUpdateWorkflowUpdateWithStart(t *testing.T) {
 }
 
 func TestSrvUpdateWorkflowRunningWorkflowTask_NewNotEmptySpeculativeWorkflowTask_Rejected(t *testing.T) {
-	t.Skip("temporalcompat: update lifecycle")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -1348,7 +1393,6 @@ func TestSrvUpdateWorkflowRunningWorkflowTask_NewNotEmptySpeculativeWorkflowTask
 }
 
 func TestSrvUpdateWorkflowValidateWorkerMessages(t *testing.T) {
-	t.Skip("temporalcompat: worker-message validation errors do not abort updates, and valid commandless messages are refused")
 	t.Parallel()
 	s := newSrvSuite(t, nil,
 		"srv-validate-tq-0", "srv-validate-tq-1", "srv-validate-tq-2", "srv-validate-tq-3",
@@ -2111,7 +2155,6 @@ func TestSrvUpdateWorkflow1stAccept_2ndAccept_2ndComplete_1stComplete(t *testing
 }
 
 func TestSrvUpdateWorkflow1stAccept_2ndReject_1stComplete(t *testing.T) {
-	t.Skip("temporalcompat: update lifecycle")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -2867,7 +2910,6 @@ func TestSrvUpdateWorkflowCompleteWorkflow_AbortUpdates(t *testing.T) {
 }
 
 func TestSrvUpdateWorkflowSpeculativeWorkflowTask_Heartbeat(t *testing.T) {
-	t.Skip("temporalcompat: a workflow-task heartbeat loses the admitted update")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -3138,7 +3180,6 @@ func TestSrvUpdateWorkflowStartedSpeculativeWorkflowTask_DeduplicateID(t *testin
 }
 
 func TestSrvUpdateWorkflowSpeculativeWorkflowTask_WorkerSkippedProcessing_RejectByServer(t *testing.T) {
-	t.Skip("temporalcompat: update lifecycle")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 

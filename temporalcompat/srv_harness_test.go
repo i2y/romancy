@@ -481,15 +481,23 @@ type srvDynamicConfigSetting struct{ name string }
 func (s srvDynamicConfigSetting) Key() srvDynamicConfigSetting { return s }
 
 var dynamicconfig = srvDynamicConfigShim{
-	EnableRequestIdRefLinks:        srvDynamicConfigSetting{"EnableRequestIdRefLinks"},
-	MaxCallbacksPerWorkflow:        srvDynamicConfigSetting{"MaxCallbacksPerWorkflow"},
-	WorkflowIdReuseMinimalInterval: srvDynamicConfigSetting{"WorkflowIdReuseMinimalInterval"},
+	EnableRequestIdRefLinks:                                       srvDynamicConfigSetting{"EnableRequestIdRefLinks"},
+	MaxCallbacksPerWorkflow:                                       srvDynamicConfigSetting{"MaxCallbacksPerWorkflow"},
+	WorkflowIdReuseMinimalInterval:                                srvDynamicConfigSetting{"WorkflowIdReuseMinimalInterval"},
+	WorkflowExecutionMaxInFlightUpdates:                           srvDynamicConfigSetting{"WorkflowExecutionMaxInFlightUpdates"},
+	WorkflowExecutionMaxInFlightUpdatePayloads:                    srvDynamicConfigSetting{"WorkflowExecutionMaxInFlightUpdatePayloads"},
+	WorkflowExecutionMaxTotalUpdates:                              srvDynamicConfigSetting{"WorkflowExecutionMaxTotalUpdates"},
+	WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold: srvDynamicConfigSetting{"WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold"},
 }
 
 type srvDynamicConfigShim struct {
-	EnableRequestIdRefLinks        srvDynamicConfigSetting
-	MaxCallbacksPerWorkflow        srvDynamicConfigSetting
-	WorkflowIdReuseMinimalInterval srvDynamicConfigSetting
+	EnableRequestIdRefLinks                                       srvDynamicConfigSetting
+	MaxCallbacksPerWorkflow                                       srvDynamicConfigSetting
+	WorkflowIdReuseMinimalInterval                                srvDynamicConfigSetting
+	WorkflowExecutionMaxInFlightUpdates                           srvDynamicConfigSetting
+	WorkflowExecutionMaxInFlightUpdatePayloads                    srvDynamicConfigSetting
+	WorkflowExecutionMaxTotalUpdates                              srvDynamicConfigSetting
+	WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold srvDynamicConfigSetting
 }
 
 var worker_versioning = srvWorkerVersioningShim{UnversionedSearchAttribute: "unversioned"}
@@ -677,6 +685,22 @@ func (s *srvSuite) OverrideDynamicConfig(setting srvDynamicConfigSetting, value 
 		on, ok := value.(bool)
 		require.True(s.t, ok, "EnableRequestIdRefLinks takes a bool")
 		return temporalcompat.SetEnableRequestIdRefLinks(s.env.frontend, on)
+	case dynamicconfig.WorkflowExecutionMaxInFlightUpdates.name:
+		n, ok := value.(int)
+		require.True(s.t, ok, "WorkflowExecutionMaxInFlightUpdates takes an int")
+		return temporalcompat.SetMaxInFlightUpdates(s.env.frontend, n)
+	case dynamicconfig.WorkflowExecutionMaxInFlightUpdatePayloads.name:
+		n, ok := value.(int)
+		require.True(s.t, ok, "WorkflowExecutionMaxInFlightUpdatePayloads takes an int")
+		return temporalcompat.SetMaxInFlightUpdatePayloads(s.env.frontend, n)
+	case dynamicconfig.WorkflowExecutionMaxTotalUpdates.name:
+		n, ok := value.(int)
+		require.True(s.t, ok, "WorkflowExecutionMaxTotalUpdates takes an int")
+		return temporalcompat.SetMaxTotalUpdates(s.env.frontend, n)
+	case dynamicconfig.WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold.name:
+		share, ok := value.(float64)
+		require.True(s.t, ok, "WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold takes a float64")
+		return temporalcompat.SetMaxTotalUpdatesSuggestContinueAsNew(s.env.frontend, share)
 	}
 	return func() {}
 }

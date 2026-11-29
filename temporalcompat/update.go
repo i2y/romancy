@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -84,6 +85,9 @@ type updRecord struct {
 	// with no inbox message (a reset reapplied it, with an UpdateAdmitted
 	// event).
 	Msg int64 `json:"msg,omitempty"`
+	// Size is what the update counts toward the payload of the updates in
+	// flight (updateSize), from its admission.
+	Size int `json:"size,omitempty"`
 }
 
 // gone reports whether a Temporal server's update registry no longer has
@@ -356,6 +360,9 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 			}
 			return errWorkflowCompleted()
 		}
+		if err := f.checkUpdateLimits(tx, ns, runID, upd); err != nil {
+			return err
+		}
 		sent, err = admitIn(tx, st, ns, runID, upd, version)
 		return err
 	})
@@ -366,6 +373,95 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
 	}
 	return runID, nil
+}
+
+// updateLimits are the update options in force, 0 for a limit that is
+// off.
+type updateLimits struct {
+	inFlight, total, payload int
+	// suggestAt is how many updates in flight and completed make a run's
+	// workflow tasks suggest continue-as-new (a Temporal server's
+	// registry.maxTotalSuggestContinueAsNew); 0 is never.
+	suggestAt int
+}
+
+func (f *Frontend) updateLimits() updateLimits {
+	l := updateLimits{
+		inFlight: max(int(f.maxInFlightUpdates.Load()), 0),
+		total:    max(int(f.maxTotalUpdates.Load()), 0),
+		payload:  max(int(f.maxUpdatePayloads.Load()), 0),
+	}
+	if share := math.Float64frombits(f.suggestUpdatesShare.Load()); l.total > 0 && share > 0 {
+		l.suggestAt = int(math.Ceil(float64(l.total) * share))
+	}
+	return l
+}
+
+// errTotalUpdates is a Temporal server's refusal of an update over
+// MaxTotalUpdates (registry.checkTotalLimit).
+func errTotalUpdates(maxTotal int) error {
+	return serviceerror.NewFailedPrecondition(fmt.Sprintf("The limit on the total number of distinct updates in this workflow has been reached (%v). "+
+		"Make sure any duplicate updates share an Update ID so the server can deduplicate them, and consider rejecting updates that you aren't going to process", maxTotal))
+}
+
+// updateSize is what an admitted update counts toward the payload of a
+// run's updates in flight, as a Temporal server's registry.GetSize counts
+// it: its ID, as the registry's key and in the update, and its request in
+// an Any.
+func updateSize(upd *updatepb.Request) int {
+	a, err := anypb.New(upd)
+	if err != nil {
+		return 2*len(upd.GetMeta().GetUpdateId()) + proto.Size(upd)
+	}
+	return 2*len(upd.GetMeta().GetUpdateId()) + proto.Size(a)
+}
+
+// checkUpdateLimits is a Temporal server's check of a new update upd: the
+// registry's (checkLimits) for a run that takes at most MaxInFlightUpdates
+// admitted or accepted, and at most MaxTotalUpdates with the completed
+// ones, then the update's (Admit) for MaxInFlightUpdatePayloads. Rejected
+// updates do not count, nor do those a failed workflow task aborted.
+func (f *Frontend) checkUpdateLimits(tx context.Context, ns, runID string, upd *updatepb.Request) error {
+	l := f.updateLimits()
+	if l.inFlight == 0 && l.total == 0 && l.payload == 0 {
+		return nil
+	}
+	objs, err := f.app.Storage().FSListData(tx, "/temporal/"+nsKey(ns)+"/upd/"+runID+"/")
+	if err != nil {
+		return err
+	}
+	inFlight, completed, size := 0, 0, 0
+	for _, o := range objs {
+		var ur updRecord
+		if json.Unmarshal(o.Data, &ur) != nil {
+			continue
+		}
+		switch ur.Stage {
+		case updAdmitted, updAccepted:
+			inFlight++
+			size += ur.Size
+		case updCompleted:
+			completed++
+		}
+	}
+	if l.inFlight > 0 && inFlight >= l.inFlight {
+		return &serviceerror.ResourceExhausted{
+			Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+			Message: fmt.Sprintf("limit on number of concurrent in-flight updates has been reached (%v)", l.inFlight),
+		}
+	}
+	if l.total > 0 && inFlight+completed >= l.total {
+		return errTotalUpdates(l.total)
+	}
+	// The new update is in the registry, with its ID and no request, when
+	// Admit checks its request's size.
+	if l.payload > 0 && size+2*len(upd.GetMeta().GetUpdateId())+proto.Size(upd) >= l.payload {
+		return &serviceerror.ResourceExhausted{
+			Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+			Message: fmt.Sprintf("limit on total payload size of in-flight updates has been reached (%v bytes)", l.payload),
+		}
+	}
+	return nil
 }
 
 // readUpdate reads an update's record and its version (0 when there is
@@ -392,7 +488,7 @@ func admitIn(tx context.Context, st storage.Storage, ns, runID string, upd *upda
 	if err != nil {
 		return nil, err
 	}
-	if err := writeRecord(tx, st, updPath(ns, runID, id), updRecord{UpdateID: id, Stage: updAdmitted, Msg: msgID}, version); err != nil {
+	if err := writeRecord(tx, st, updPath(ns, runID, id), updRecord{UpdateID: id, Stage: updAdmitted, Msg: msgID, Size: updateSize(upd)}, version); err != nil {
 		return nil, err
 	}
 	return &sentMessage{runID: runID, id: msgID, data: data}, nil
@@ -817,14 +913,23 @@ func (t *taskMessages) message(m *protocolpb.Message, closed bool, add func(prot
 	if protoType != "temporal.api.update.v1" { // the server's update.ProtocolV1
 		return badCommandf(badUpdateMessage, "unsupported protocol type %s", protoType)
 	}
+	id := m.GetProtocolInstanceId()
+	st := t.state(id)
+	if st == "" {
+		// As the server's Registry.TryResurrect, first: its error is no
+		// InvalidArgument, so the worker hears it as it is
+		// (failWorkflowTaskOnInvalidArgument).
+		if l := t.r.f.updateLimits(); l.total > 0 && len(t.r.updates)+len(t.resurrected)+len(t.r.completedUpdates) >= l.total {
+			err := errTotalUpdates(l.total)
+			return &badCommand{msg: err.Error(), drop: true, answer: err}
+		}
+	}
 	// As the server's TryResurrect and Update.OnProtocolMessage, which both
 	// word it so.
 	body, err := m.GetBody().UnmarshalNew()
 	if err != nil {
 		return badCommandf(badUpdateMessage, "unable to unmarshal request: %v", err)
 	}
-	id := m.GetProtocolInstanceId()
-	st := t.state(id)
 	if st == "" {
 		// As the server's Registry.TryResurrect: an acceptance or a
 		// rejection that carries the request brings back, as admitted, an

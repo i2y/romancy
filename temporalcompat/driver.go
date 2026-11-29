@@ -908,12 +908,11 @@ func (r *run) layout(b *wtBuild) {
 	if !b.written() {
 		size, count = size-eventBytes(sched), sched.EventId
 	}
-	reasons := r.f.continueAsNewReasons(size, count)
 	started := proto.Clone(b.started).(*historypb.HistoryEvent)
 	started.EventId = id
 	a := started.GetWorkflowTaskStartedEventAttributes()
 	a.ScheduledEventId, a.HistorySizeBytes = sched.EventId, size
-	a.SuggestContinueAsNew, a.SuggestContinueAsNewReasons = len(reasons) > 0, reasons
+	a.SuggestContinueAsNew = r.f.suggestContinueAsNew(size, count) || r.manyUpdates()
 	events = append(events, started)
 	b.sched, b.started, b.events = sched, started, events
 }
@@ -1560,6 +1559,14 @@ func isUpdateMessage(data []byte) bool {
 		Kind string `json:"kind"`
 	}
 	return json.Unmarshal(data, &m) == nil && m.Kind == "update"
+}
+
+// manyUpdates reports whether the run has as many updates in flight and
+// completed as make a Temporal server suggest continue-as-new
+// (registry.SuggestContinueAsNew).
+func (r *run) manyUpdates() bool {
+	at := r.f.updateLimits().suggestAt
+	return at > 0 && len(r.updates)+len(r.completedUpdates) >= at
 }
 
 // discardSpeculativeMaxEvents is the server's

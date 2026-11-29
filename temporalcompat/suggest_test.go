@@ -3,7 +3,6 @@ package temporalcompat_test
 import (
 	"cmp"
 	"context"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,8 +45,8 @@ func hintWorkflow(ctx workflow.Context, limit int) (hintsSeen, error) {
 // TestContinueAsNewSuggested checks the started event of each workflow task
 // against a Temporal server's: it carries the size of the history before it
 // and, once the history is as large or as long as the limits, suggests
-// continue-as-new with the reasons. The workflow sees the same, also on
-// replay.
+// continue-as-new. A Temporal server v1.28 gives no reasons (its API has no
+// SuggestContinueAsNewReasons). The workflow sees the same, also on replay.
 func TestContinueAsNewSuggested(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -85,27 +84,17 @@ func TestContinueAsNewSuggested(t *testing.T) {
 					continue
 				}
 				size := int64(proto.Size(&historypb.History{Events: events[:i]}))
-				var want []workflow.ContinueAsNewSuggestedReason
-				if size >= sizeLimit {
-					want = append(want, workflow.ContinueAsNewSuggestedReasonHistorySizeTooLarge)
-				}
-				if ev.GetEventId() >= countLimit {
-					want = append(want, workflow.ContinueAsNewSuggestedReasonTooManyHistoryEvents)
-				}
-				got := make([]workflow.ContinueAsNewSuggestedReason, 0, len(a.GetSuggestContinueAsNewReasons()))
-				for _, r := range a.GetSuggestContinueAsNewReasons() {
-					got = append(got, workflow.ContinueAsNewSuggestedReason(r))
-				}
-				if a.GetHistorySizeBytes() != size || a.GetSuggestContinueAsNew() != (len(want) > 0) || !slices.Equal(got, want) {
-					t.Errorf("started event %d: size %d, suggested %v %v; want %d, %v %v", ev.GetEventId(),
-						a.GetHistorySizeBytes(), a.GetSuggestContinueAsNew(), got, size, len(want) > 0, want)
+				want := size >= sizeLimit || ev.GetEventId() >= countLimit
+				if a.GetHistorySizeBytes() != size || a.GetSuggestContinueAsNew() != want || len(a.GetSuggestContinueAsNewReasons()) > 0 {
+					t.Errorf("started event %d: size %d, suggested %v %v; want %d, %v and no reasons", ev.GetEventId(),
+						a.GetHistorySizeBytes(), a.GetSuggestContinueAsNew(), a.GetSuggestContinueAsNewReasons(), size, want)
 				}
 				if task >= len(seen.Sizes) {
 					t.Fatalf("started event %d: the workflow saw only %d tasks", ev.GetEventId(), len(seen.Sizes))
 				}
-				if seen.Sizes[task] != int(size) || seen.Suggested[task] != (len(want) > 0) || !slices.Equal(seen.Reasons[task], want) {
-					t.Errorf("task %d: the workflow saw size %d, suggested %v %v; want %d, %v %v", task,
-						seen.Sizes[task], seen.Suggested[task], seen.Reasons[task], size, len(want) > 0, want)
+				if seen.Sizes[task] != int(size) || seen.Suggested[task] != want || len(seen.Reasons[task]) > 0 {
+					t.Errorf("task %d: the workflow saw size %d, suggested %v %v; want %d, %v and no reasons", task,
+						seen.Sizes[task], seen.Suggested[task], seen.Reasons[task], size, want)
 				}
 				task++
 			}

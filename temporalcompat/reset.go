@@ -148,7 +148,7 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 	}
 	now := time.Now().UTC()
 	events, updates := resetEvents(prefix, task, later, resetExcludes(req), req.GetReason(), baseRunID, resetRunID,
-		now, f.continueAsNewReasons)
+		now, f.suggestContinueAsNew)
 	attrs := events[0].GetWorkflowExecutionStartedEventAttributes()
 	in := StartInput{
 		Namespace: ns, WorkflowID: wfID, RunID: resetRunID, Attrs: pj(attrs), StartTime: now,
@@ -372,7 +372,7 @@ func excludesAll(ex map[enumspb.ResetReapplyExcludeType]bool) bool {
 // task), though the run's attempts start again all the same.
 func resetEvents(prefix []*historypb.HistoryEvent, task *resetTask, later []*historypb.HistoryEvent,
 	ex map[enumspb.ResetReapplyExcludeType]bool, reason, baseRunID, resetRunID string, now time.Time,
-	suggest func(size, count int64) []enumspb.SuggestContinueAsNewReason,
+	suggest func(size, count int64) bool,
 ) (events []*historypb.HistoryEvent, updates []string) {
 	events = make([]*historypb.HistoryEvent, 0, len(prefix)+2)
 	var size int64
@@ -387,7 +387,7 @@ func resetEvents(prefix []*historypb.HistoryEvent, task *resetTask, later []*his
 		id++
 		added = append(added, e)
 	}
-	reasons := suggest(size, id) // before a converted retry's scheduled event
+	suggested := suggest(size, id) // before a converted retry's scheduled event
 	sched, started := task.sched, task.started
 	if task.retry {
 		a := prefix[0].GetWorkflowExecutionStartedEventAttributes()
@@ -401,7 +401,7 @@ func resetEvents(prefix []*historypb.HistoryEvent, task *resetTask, later []*his
 		if started == nil {
 			add(newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{
 				ScheduledEventId: sched.GetEventId(), Identity: identityHistoryService, RequestId: "emptyUuid",
-				HistorySizeBytes: size, SuggestContinueAsNew: len(reasons) > 0, SuggestContinueAsNewReasons: reasons,
+				HistorySizeBytes: size, SuggestContinueAsNew: suggested,
 			}))
 			started = added[len(added)-1]
 		}
