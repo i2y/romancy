@@ -16,7 +16,6 @@ import (
 )
 
 func TestSrvDescribeTaskQueueNonRoot(t *testing.T) {
-	t.Skip("temporalcompat: DescribeTaskQueue accepts ReportStats on a non-root partition")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	resp, err := s.FrontendClient().DescribeTaskQueue(context.Background(), &workflowservice.DescribeTaskQueueRequest{

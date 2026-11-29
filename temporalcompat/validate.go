@@ -3,6 +3,7 @@ package temporalcompat
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +83,13 @@ func validateSignalName(name string) error {
 // validateTaskQueue is the server's tqid.NormalizeAndValidate: it also
 // sets an unspecified kind to NORMAL.
 func validateTaskQueue(tq *taskqueuepb.TaskQueue) error {
+	return validatePartition(tq, true)
+}
+
+// validatePartition is validateTaskQueue when root is set, and the
+// server's tqid.NormalizeAndValidatePartition when not: the name may then
+// be a partition's (/_sys/<task queue>/<n>).
+func validatePartition(tq *taskqueuepb.TaskQueue, root bool) error {
 	if tq == nil {
 		return serviceerror.NewInvalidArgument("taskQueue is not set")
 	}
@@ -91,13 +99,35 @@ func validateTaskQueue(tq *taskqueuepb.TaskQueue) error {
 	if tq.GetName() == "" {
 		return serviceerror.NewInvalidArgument("missing task queue name")
 	}
-	if err := validateTaskQueueName(tq.GetName(), true); err != nil {
+	if err := validateTaskQueueName(tq.GetName(), root); err != nil {
 		return err
 	}
 	if tq.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY && tq.GetNormalName() != "" {
 		return validateTaskQueueName(tq.GetNormalName(), false)
 	}
 	return nil
+}
+
+// partitionOf is the server's tqid parseRpcName: the task queue a
+// partition's name belongs to, and the partition's number (0 for the
+// root partition, whose name is the task queue's).
+func partitionOf(name string) (string, int, error) {
+	base, n := name, 0
+	if strings.HasPrefix(name, reservedTaskQueuePrefix) {
+		off := strings.LastIndex(name, "/")
+		if off <= len(reservedTaskQueuePrefix) {
+			return "", 0, serviceerror.NewInvalidArgument("invalid task queue partition name " + name)
+		}
+		base = name[len(reservedTaskQueuePrefix):off]
+		var err error
+		if n, err = strconv.Atoi(name[off+1:]); err != nil || n <= 0 {
+			return "", 0, serviceerror.NewInvalidArgument("invalid task queue partition name " + name)
+		}
+	}
+	if strings.HasPrefix(base, reservedTaskQueuePrefix) {
+		return "", 0, serviceerror.NewInvalidArgument("task queue family name cannot have prefix /_sys/ " + base)
+	}
+	return base, n, nil
 }
 
 func validateTaskQueueName(name string, root bool) error {

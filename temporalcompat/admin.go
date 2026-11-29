@@ -102,27 +102,56 @@ func (s *service) RegisterNamespace(_ context.Context, req *workflowservice.Regi
 // TaskQueueStatus and the enhanced mode's VersionsInfo. There is no
 // cluster-wide poller registry: pollers of another frontend process are not
 // listed.
+//
+// The current form takes a partition's name, as a Temporal server's does.
+// A task queue here has one partition, its root: every poller and task is
+// there, and another partition (/_sys/<task queue>/<n>) is empty.
 func (s *service) DescribeTaskQueue(_ context.Context, req *workflowservice.DescribeTaskQueueRequest) (*workflowservice.DescribeTaskQueueResponse, error) {
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	name := req.GetTaskQueue().GetName()
-	if name == "" {
-		return nil, serviceerror.NewInvalidArgument("task queue name is required")
+	enhanced := req.GetApiMode() == enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED //nolint:staticcheck // deprecated, and tools still send it
+	// As a Temporal server's frontend (DescribeTaskQueue).
+	if err := validatePartition(req.GetTaskQueue(), enhanced); err != nil {
+		return nil, err
 	}
-	if req.GetApiMode() == enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED { //nolint:staticcheck // deprecated, and tools still send it
+	tq := req.GetTaskQueue()
+	name := tq.GetName()
+	if enhanced {
+		switch {
+		case tq.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY:
+			return nil, serviceerror.NewInvalidArgument("Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.")
+		case tq.GetNormalName() != "":
+			return nil, serviceerror.NewInvalidArgument("Task Queue Partition invalid, use a different Task Queue or Task Queue Type")
+		}
 		return s.f.describeTaskQueueEnhanced(req, name), nil
+	}
+	// As a Temporal server's matching service (DescribeTaskQueue, from
+	// tqid.PartitionFromProto on).
+	base, partition, err := partitionOf(name)
+	if err != nil {
+		return nil, err
+	}
+	if tq.GetNormalName() != "" && tq.GetKind() != enumspb.TASK_QUEUE_KIND_STICKY {
+		return nil, serviceerror.NewInvalidArgumentf("only sticky queues can have normal name. tq: %s, normal name: %s", base, tq.GetNormalName())
 	}
 	typ := req.GetTaskQueueType()
 	if typ == enumspb.TASK_QUEUE_TYPE_UNSPECIFIED {
 		typ = enumspb.TASK_QUEUE_TYPE_WORKFLOW
 	}
-	res := &workflowservice.DescribeTaskQueueResponse{Pollers: s.f.pollerInfos(name, typ)}
-	if req.GetReportStats() {
-		res.Stats = s.f.queueStats(name, typ)
+	res := &workflowservice.DescribeTaskQueueResponse{}
+	var backlog int64
+	if partition == 0 {
+		res.Pollers, backlog = s.f.pollerInfos(name, typ), s.f.backlog(name, typ)
 	}
 	if req.GetIncludeTaskQueueStatus() { //nolint:staticcheck // deprecated, and legacy tools ask for it
-		res.TaskQueueStatus = &taskqueuepb.TaskQueueStatus{BacklogCountHint: s.f.backlog(name, typ)} //nolint:staticcheck // as above
+		res.TaskQueueStatus = &taskqueuepb.TaskQueueStatus{BacklogCountHint: backlog} //nolint:staticcheck // as above
+	}
+	if req.GetReportStats() {
+		if partition != 0 {
+			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition")
+		}
+		res.Stats = s.f.queueStats(name, typ)
 	}
 	return res, nil
 }
