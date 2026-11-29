@@ -29,13 +29,13 @@ func (h *handWorker) startTerminatingExisting(wfID, requestID string) error {
 }
 
 // TestRestartTooSoonIsBusy: as on a Temporal server
-// (resolveDuplicateWorkflowStart), a start that would terminate a run
-// started within WorkflowIDReuseMinimalInterval fails with
-// ResourceExhausted (BUSY_WORKFLOW); once the interval has passed, it
+// (resolveDuplicateWorkflowStart), with start time validation, a start that
+// would terminate a run started within WorkflowIDReuseMinimalInterval fails
+// with ResourceExhausted (BUSY_WORKFLOW); once the interval has passed, it
 // terminates the run.
 func TestRestartTooSoonIsBusy(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t, func(worker.Registry) {})
+	e := newEnvWith(t, func(o *temporalcompat.Options) { o.EnableWorkflowIDReuseStartTimeValidation = true }, worker.Options{}, func(worker.Registry) {})
 	h := newHandWorker(t, e)
 	const wfID = "restart-too-soon"
 	first := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "reuse-workflow")
@@ -51,6 +51,21 @@ func TestRestartTooSoonIsBusy(t *testing.T) {
 	time.Sleep(time.Until(started.Add(1100 * time.Millisecond)))
 	if err := h.startTerminatingExisting(wfID, "third"); err != nil {
 		t.Fatalf("a restart after the interval: %v", err)
+	}
+	requireHistory(t, "the terminated run", collectHistory(t, e.client, wfID, first.GetRunID()), evStarted, evWTSched, evTerminated)
+}
+
+// TestRestartSoonWithoutValidation: without start time validation, the
+// default on a Temporal server, a start may terminate a run that has just
+// started.
+func TestRestartSoonWithoutValidation(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	h := newHandWorker(t, e)
+	const wfID = "restart-soon"
+	first := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "reuse-workflow")
+	if err := h.startTerminatingExisting(wfID, "second"); err != nil {
+		t.Fatalf("a restart at once: %v", err)
 	}
 	requireHistory(t, "the terminated run", collectHistory(t, e.client, wfID, first.GetRunID()), evStarted, evWTSched, evTerminated)
 }

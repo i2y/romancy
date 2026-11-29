@@ -813,10 +813,13 @@ func alreadyStarted(msg string, rec *wfRecord) error {
 // checkRestart refuses, as a Temporal server does
 // (resolveDuplicateWorkflowStart), a start that would terminate the open
 // run of rec when that run started no longer than
-// Options.WorkflowIDReuseMinimalInterval ago.
+// Options.WorkflowIDReuseMinimalInterval ago: only with
+// Options.EnableWorkflowIDReuseStartTimeValidation, without which a
+// Temporal server takes the run's start time as zero
+// (Starter.resolveDuplicateWorkflowID).
 func (f *Frontend) checkRestart(tx context.Context, rec *wfRecord) error {
 	interval := f.minimalReuseInterval()
-	if interval == 0 {
+	if interval == 0 || !f.opts.EnableWorkflowIDReuseStartTimeValidation {
 		return nil
 	}
 	rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(rec.Namespace, rec.RunID))

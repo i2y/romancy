@@ -167,12 +167,17 @@ type Options struct {
 	WorkflowTaskHeartbeatTimeout time.Duration
 	// WorkflowIDReuseMinimalInterval is how soon a workflow ID may have its
 	// next run (1 second, none when negative): a Temporal server's
-	// history.workflowIdReuseMinimalInterval. A start that would terminate
-	// a run started no longer ago fails with ResourceExhausted
-	// (BUSY_WORKFLOW). The run that continues a run as new, as its retry or
-	// as its cron schedule's next waits before its first task until the
-	// interval has passed since the run's execution time.
+	// history.workflowIdReuseMinimalInterval. The run that continues a run
+	// as new, as its retry or as its cron schedule's next waits before its
+	// first task until the interval has passed since the run's execution
+	// time. With EnableWorkflowIDReuseStartTimeValidation, a start that
+	// would terminate a run started no longer ago fails with
+	// ResourceExhausted (BUSY_WORKFLOW).
 	WorkflowIDReuseMinimalInterval time.Duration
+	// EnableWorkflowIDReuseStartTimeValidation is a Temporal server's
+	// history.enableWorkflowIdReuseStartTimeValidation, off by default as
+	// there: a start may then terminate a run however recently it started.
+	EnableWorkflowIDReuseStartTimeValidation bool
 	// EnableRequestIdRefLinks makes the link of a start that a run took
 	// with OnConflictOptions.AttachRequestId a reference to its request ID
 	// (RequestIdRef, to the run's WorkflowExecutionOptionsUpdated event):
