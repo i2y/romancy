@@ -223,7 +223,7 @@ func TestHistoryCountLimitTerminatesOnAnActivityOutcome(t *testing.T) {
 
 // TestHistorySizeLimitTerminatesOnAHeartbeat: as on a Temporal server
 // (enforceHistorySizeCheck), the size is what the server persisted before
-// the change: the completion that scheduled a large activity is written,
+// the change: a large signal to the run whose activity runs is written,
 // and the activity's next heartbeat terminates the run.
 func TestHistorySizeLimitTerminatesOnAHeartbeat(t *testing.T) {
 	t.Parallel()
@@ -231,17 +231,20 @@ func TestHistorySizeLimitTerminatesOnAHeartbeat(t *testing.T) {
 	h := newHandWorker(t, e)
 	const wfID = "history-size-heartbeat"
 	runID := startLimited(t, e, wfID)
-	big := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: make([]byte, 3000)}}}
-	if err := h.complete(h.poll(1), scheduleActivityCommand("a1", big)); err != nil {
+	if err := h.complete(h.poll(1), scheduleActivityCommand("a1", nil)); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
+	at := h.pollActivity(1)
+	if err := e.client.SignalWorkflow(h.ctx, wfID, runID, "s", strings.Repeat("x", 3000)); err != nil {
+		t.Fatalf("a large signal under the limit: %v", err)
+	}
 	_, err := h.ws.RecordActivityTaskHeartbeat(h.ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
-		Namespace: temporalcompat.Namespace, TaskToken: h.pollActivity(1).GetTaskToken(), Identity: handIdentity,
+		Namespace: temporalcompat.Namespace, TaskToken: at.GetTaskToken(), Identity: handIdentity,
 	})
 	requireLimitError(t, "the heartbeat", err, reasonHistorySize)
 	events := collectHistory(t, e.client, wfID, runID)
-	requireHistory(t, "after the heartbeat", events, evStarted, evWTSched, evWTStarted, evWTDone, evATSched, evTerminated)
-	requireLimitTerminated(t, events[5], reasonHistorySize)
+	requireHistory(t, "after the heartbeat", events, evStarted, evWTSched, evWTStarted, evWTDone, evATSched, evSignaled, evWTSched, evTerminated)
+	requireLimitTerminated(t, events[7], reasonHistorySize)
 }
 
 // TestHistorySizeLimitTerminatesOnACompletion: the size a completion is

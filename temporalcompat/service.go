@@ -130,6 +130,18 @@ func (s *service) PollActivityTaskQueue(ctx context.Context, req *workflowservic
 		if s.f.atTerminated(it) {
 			continue // its attempt ends when the driver stops
 		}
+		// As on a Temporal server (RecordActivityTaskStarted), the start is
+		// a change to the run, which numbers nothing (the started event
+		// waits for the attempt's end): past a history limit the run is
+		// terminated instead, and the poll goes on without the task.
+		if err := s.f.activityHistoryLimit(ctx, it, whenIdle(0)); err != nil {
+			var breach *serviceerror.InvalidArgument
+			if errors.As(err, &breach) {
+				continue
+			}
+			s.f.atQueue(req.GetTaskQueue().GetName()).push(it) // the next poll takes it
+			return nil, err
+		}
 		it.take(req.GetIdentity())
 		return it.resp, nil
 	}

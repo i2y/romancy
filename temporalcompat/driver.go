@@ -394,8 +394,19 @@ type run struct {
 	// bufferedUpTo is the last recorded round's Buffered, and quiet are
 	// the events of the options updates after it that the run took: they
 	// came while the run had no workflow task, and need none (needsTask).
-	bufferedUpTo    int64
-	quiet           map[*historypb.HistoryEvent]bool
+	bufferedUpTo int64
+	quiet        map[*historypb.HistoryEvent]bool
+	// changes numbers the inputs the driver made by itself (madeHere), one
+	// number a change, which a Temporal server checks against the history
+	// limits as it makes them (checkMade). idleChecks is set while the run
+	// waits with no workflow task for an input that schedules one
+	// (collect), and afterRound until the first look at the inputs after a
+	// round: what came while its task ran, which the round's change flushed
+	// (completionOverLimit checked it).
+	changes         map[*historypb.HistoryEvent]int
+	lastChange      int
+	idleChecks      bool
+	afterRound      bool
 	wtAttempt       int32
 	schedAtt        int32  // attempt of the last WorkflowTaskScheduled
 	schedSticky     bool   // whether that task ran on the sticky queue it named: the server's IsStickyTaskQueueSet
@@ -449,6 +460,7 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 		externals: map[int64]*externalState{},
 		updates:   map[string]*updState{},
 		quiet:     map[*historypb.HistoryEvent]bool{},
+		changes:   map[*historypb.HistoryEvent]int{},
 		done:      make(chan actDone, 64),
 		closedCh:  make(chan struct{}),
 
@@ -600,6 +612,7 @@ func (r *run) execute() (Output, error) {
 		r.wtAttempt = w.Next
 	}
 	r.shareTaskState()
+	r.afterRound = r.k > 0 // what came while the last recorded task ran waits now
 	if r.k > 0 {
 		r.log.Info("replayed recorded rounds", "rounds", r.k, "events", len(r.history),
 			"pending_activities", len(r.acts), "timers", len(r.timers))
@@ -626,9 +639,9 @@ func (r *run) execute() (Output, error) {
 		// (IsWorkflowPendingOnWorkflowTaskBackoff); SignalWithStart's signal
 		// to the run ends the wait (InboxMessage.SkipDelay), its own does not.
 		if b := r.attrs.GetFirstWorkflowTaskBackoff().AsDuration(); b > 0 {
-			r.skipDelay, r.inBackoff = false, true
+			r.skipDelay, r.inBackoff, r.idleChecks = false, true, true
 			inputs, err := r.collect(r.in.StartTime.Add(b), false)
-			r.skipDelay, r.inBackoff = false, false
+			r.skipDelay, r.inBackoff, r.idleChecks = false, false, false
 			r.carry = append(r.carry, inputs...)
 			if err != nil {
 				return r.endOn(err, nil)
@@ -649,7 +662,9 @@ func (r *run) execute() (Output, error) {
 			// timed out, on the CLI's dev server).
 			inputs, err = r.collect(time.Now(), false)
 		default:
+			r.idleChecks = true
 			inputs, err = r.collect(time.Time{}, true)
+			r.idleChecks = false
 		}
 		r.carry = append(r.carry, inputs...)
 		if err != nil {
@@ -692,6 +707,9 @@ func (r *run) terminated() (Output, error) {
 func (r *run) endOn(err error, round []*historypb.HistoryEvent) (Output, error) {
 	if errors.Is(err, errTerminated) {
 		return r.terminated()
+	}
+	if errors.Is(err, errLimitTerminated) {
+		return r.finish() // the driver terminated the run (limitTerminate)
 	}
 	if !errors.Is(err, errRunTimedOut) {
 		return Output{}, err
@@ -1027,6 +1045,13 @@ func (r *run) workflowTask() (err error) {
 		return err
 	}
 	if res.schedTimedOut {
+		// As the server's timer queue: the timeout, with the events of a
+		// speculative task it writes, and the scheduled event of the task
+		// that replaces it are a change to the run.
+		written := r.forceClosedTask(b, false, speculative)
+		if reason := r.changeOverLimit(written, int64(len(round)-1-len(written))+2); reason != "" {
+			return r.terminateUntaken(b, reason)
+		}
 		return r.scheduleToStartTimedOut(round[:len(round)-1], sched, started.EventId)
 	}
 	// The worker's RPC returns once its response is handled: with the
@@ -1066,9 +1091,12 @@ func (r *run) workflowTask() (err error) {
 		if r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
 			last = sched.EventId - 1
 		}
-		if reason, err := r.completionOverLimit(b, speculative, last, false); err != nil || reason != "" {
+		// The next task is not transient after a sticky task, or after an
+		// UNHANDLED_COMMAND failure: its scheduled event is written then.
+		newTask := (named && !r.taskUnstuck) || cause == enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND
+		if reason, err := r.completionOverLimit(b, speculative, last, newTask, false); err != nil || reason != "" {
 			if err == nil {
-				refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+				refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, true, speculative, reason)
 			}
 			return err
 		}
@@ -1212,9 +1240,9 @@ func (r *run) workflowTask() (err error) {
 					// The server's rule: a task that closes the workflow while
 					// new events wait fails, and a new task delivers them.
 					r.log.Info("workflow task closed the workflow while new events waited: UNHANDLED_COMMAND", "new_inputs", n)
-					if reason, err := r.completionOverLimit(b, speculative, id, true); err != nil || reason != "" {
+					if reason, err := r.completionOverLimit(b, speculative, id, true, false); err != nil || reason != "" {
 						if err == nil {
-							refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+							refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, true, speculative, reason)
 						}
 						return err
 					}
@@ -1229,9 +1257,9 @@ func (r *run) workflowTask() (err error) {
 				newTask := c.GetForceCreateNewWorkflowTask() || slices.ContainsFunc(cmdEvents, func(e *historypb.HistoryEvent) bool {
 					return e.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED
 				})
-				if reason, err := r.completionOverLimit(b, speculative, id+int64(len(cmdEvents)), newTask); err != nil || reason != "" {
+				if reason, err := r.completionOverLimit(b, speculative, id+int64(len(cmdEvents)), newTask, c.GetReturnNewWorkflowTask()); err != nil || reason != "" {
 					if err == nil {
-						refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+						refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, true, speculative, reason)
 					}
 					return err
 				}
@@ -1276,6 +1304,21 @@ func (r *run) workflowTask() (err error) {
 				"failure", res.failed.GetFailure().GetMessage())
 			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity(), res.failed.GetBinaryChecksum(), nil) //nolint:staticcheck // as the server
 		case res.timedOut:
+			// As the server's timer queue: the timeout (a transient
+			// attempt's is not written), the inputs that came meanwhile and
+			// the scheduled event of a task that is not transient (one
+			// after a sticky task's, or after inputs) are a change to the
+			// run.
+			last := id
+			if r.wtAttempt > 1 {
+				last = sched.EventId - 1
+			}
+			if reason, err := r.completionOverLimit(b, speculative, last, named && !r.taskUnstuck, false); err != nil || reason != "" {
+				if err == nil {
+					err = r.forceTerminate(b, true, speculative, reason)
+				}
+				return err
+			}
 			return r.taskTimedOut(round, sched, started, id, retryLater)
 		}
 		return nil
@@ -1844,6 +1887,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			if err := r.lateInputs(it, b, partial); err != nil {
 				return wtResult{}, it, err
 			}
+			if reason := r.startOverLimit(b); reason != "" {
+				return wtResult{}, it, r.terminateUntaken(b, reason)
+			}
 			if err := r.takeTask(it, b, partial, tr); err != nil {
 				return wtResult{}, it, err
 			}
@@ -1855,6 +1901,9 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		case d := <-doneC:
 			in, err := r.onDone(d)
 			if err == nil && len(in) > 0 {
+				err = r.checkLate(b, in)
+			}
+			if err == nil && len(in) > 0 {
 				err = r.addLate(it, b, partial, in)
 			}
 			if err != nil {
@@ -1862,7 +1911,11 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			}
 		case <-timerC:
 			if due := r.dueTimers(); len(due) > 0 {
-				if err := r.addLate(it, b, partial, due); err != nil {
+				err := r.checkLate(b, due)
+				if err == nil {
+					err = r.addLate(it, b, partial, due)
+				}
+				if err != nil {
 					return wtResult{}, it, err
 				}
 			}
@@ -1971,6 +2024,11 @@ func (r *run) taskEvents(full []*historypb.HistoryEvent, partial bool) []*histor
 func (r *run) lateInputs(it *wtItem, b *wtBuild, partial bool) error {
 	admitted := len(r.admitted)
 	inputs, err := r.inputsNow()
+	if err == nil {
+		if err := r.checkLate(b, inputs); err != nil {
+			return err
+		}
+	}
 	if len(inputs) > 0 || len(r.admitted) != admitted {
 		if lerr := r.addLate(it, b, partial, inputs); err == nil {
 			err = lerr
@@ -2550,6 +2608,8 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	}
 	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout, r.bufferedUpTo = k, 0, nil, sticky, stickyTimeout, got.Buffered
 	clear(r.quiet) // what the run took is in the round now
+	clear(r.changes)
+	r.afterRound = !closed && !quiet
 	r.apply(events, unstuck)
 	if attempt > 0 {
 		r.wtAttempt = attempt
@@ -2720,13 +2780,24 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 	if err != nil {
 		return nil, err
 	}
+	// What is there at the first look after a round came while its task
+	// ran: the round's change flushed it (checkIdle checks it not).
+	flushed := r.afterRound
+	r.afterRound = false
 	for {
 		// What is there now.
+		from := len(inputs)
 		in, err := r.inputsNow()
 		inputs = append(inputs, in...)
 		if err != nil {
 			return inputs, err
 		}
+		if !flushed {
+			if err := r.checkIdle(inputs, from); err != nil {
+				return inputs, err
+			}
+		}
+		flushed = false
 		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 			return inputs, errRunTimedOut
 		}
@@ -2765,7 +2836,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 				if err != nil {
 					return nil, err
 				}
+				from := len(inputs)
 				inputs = append(inputs, in...)
+				if err := r.checkIdle(inputs, from); err != nil {
+					return inputs, err
+				}
 			}
 			continue
 		}
@@ -2789,7 +2864,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			if err != nil {
 				return inputs, err
 			}
+			from := len(inputs)
 			inputs = append(inputs, in...)
+			if err := r.checkIdle(inputs, from); err != nil {
+				return inputs, err
+			}
 		}
 	}
 }
@@ -2883,6 +2962,11 @@ func (r *run) take(m InboxMessage) ([]*historypb.HistoryEvent, error) {
 		return nil, errTerminated
 	case "update":
 		return nil, r.takeUpdate(m) // no event: the next task delivers it as a message
+	}
+	if m.Kind == "child" || m.External != nil {
+		// A child's close, and a signal or cancel request another workflow
+		// or a parent close policy sent: no request checked them.
+		return r.madeHere(r.inboxEvent(m)), nil
 	}
 	return r.inboxEvent(m), nil
 }
@@ -3008,7 +3092,23 @@ func (r *run) dueTimers() []*historypb.HistoryEvent {
 		t.fired = true
 		out = append(out, newEvent(now, &historypb.TimerFiredEventAttributes{TimerId: t.id, StartedEventId: t.startedID}))
 	}
-	return out
+	// One change: the server's timer task fires every timer that is due.
+	return r.madeHere(out)
+}
+
+// madeHere marks events as one change the driver made by itself (a timer
+// that fired, an activity attempt that timed out, a child's close, a
+// signal or cancel request from another workflow or a parent close
+// policy), which the server checks against the history limits as it makes
+// it (checkMade): the changes requests make were checked by their requests.
+func (r *run) madeHere(events []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+	if len(events) > 0 {
+		r.lastChange++
+		for _, e := range events {
+			r.changes[e] = r.lastChange
+		}
+	}
+	return events
 }
 
 // onDone takes the outcome of an activity's goroutine.
@@ -3025,5 +3125,8 @@ func (r *run) onDone(d actDone) ([]*historypb.HistoryEvent, error) {
 		return nil, nil // closed already (canceled before it started) or abandoned
 	}
 	d.a.delivered = true
+	if d.fin.kind == "timed_out" {
+		return r.madeHere(r.activityEvents(d.a, d.fin)), nil // the server's timer task
+	}
 	return r.activityEvents(d.a, d.fin), nil
 }
