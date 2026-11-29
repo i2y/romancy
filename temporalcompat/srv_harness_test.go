@@ -12,6 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"math"
+	"math/rand"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -205,9 +208,14 @@ func (srvUtilShim) InterruptibleSleep(ctx context.Context, d time.Duration) {
 	}
 }
 
-var srvCommon = srvCommonShim{}
+var srvCommon = srvCommonShim{MinLongPollTimeout: 2 * time.Second}
 
-type srvCommonShim struct{}
+type srvCommonShim struct {
+	// MinLongPollTimeout is the server's common.MinLongPollTimeout. The
+	// unqualified package name is occupied in this test package, so a ported
+	// test that needs the server's spelling uses a local `common := srvCommon`.
+	MinLongPollTimeout time.Duration
+}
 
 // IsContextDeadlineExceededErr is the server's common.IsContextDeadlineExceededErr.
 func (srvCommonShim) IsContextDeadlineExceededErr(err error) bool {
@@ -359,8 +367,14 @@ type srvSearchAttributeShim struct {
 	TemporalScheduledStartTime         string
 }
 
+// QueryWithAnyNamespaceDivision is the server's: the query matches every
+// namespace division. An empty query is the namespace-division clause alone.
 func (srvSearchAttributeShim) QueryWithAnyNamespaceDivision(query string) string {
-	return query
+	const matchAnyNamespaceDivision = "TemporalNamespaceDivision IS NULL OR TemporalNamespaceDivision IS NOT NULL"
+	if strings.TrimSpace(query) == "" {
+		return matchAnyNamespaceDivision
+	}
+	return fmt.Sprintf(`(%s) AND (%s)`, query, matchAnyNamespaceDivision)
 }
 
 // srvSearchAttributeMetadataType is searchattribute.MetadataType.
@@ -520,7 +534,7 @@ func (srvWorkerVersioningShim) VersionedBuildIdSearchAttribute(buildID string) s
 
 var scheduler = srvSchedulerShim{
 	WorkflowIDPrefix:  "temporal-sys-scheduler:",
-	WorkflowType:      "temporal-sys-scheduler",
+	WorkflowType:      "temporal-sys-scheduler-workflow",
 	NamespaceDivision: "TemporalScheduler",
 }
 
@@ -567,6 +581,20 @@ type srvCallbacksShim struct {
 	AllowedAddresses srvDynamicConfigSetting
 }
 
+// testhooks names the server test hooks that ported tests refer to. They do
+// not exist in temporalcompat; subtests that need one skip before InjectHook.
+var testhooks = srvTesthooksShim{
+	UpdateWithStartInBetweenLockAndStart:  srvTesthooksKey("UpdateWithStartInBetweenLockAndStart"),
+	UpdateWithStartOnClosingWorkflowRetry: srvTesthooksKey("UpdateWithStartOnClosingWorkflowRetry"),
+}
+
+type srvTesthooksKey string
+
+type srvTesthooksShim struct {
+	UpdateWithStartInBetweenLockAndStart  srvTesthooksKey
+	UpdateWithStartOnClosingWorkflowRetry srvTesthooksKey
+}
+
 // --- suite/environment --------------------------------------------------------
 
 type srvNamespace string
@@ -586,7 +614,16 @@ type srvSuite struct {
 	taskQueue string
 	worker    worker.Worker
 	history   srvHistoryRequire
+	// updates counts the update requests the suite sends in the background
+	// (sendUpdateInternal), which its cleanup lets finish before the frontend
+	// closes: a server's test cluster outlives the test, so a request still on
+	// its way when the test returns completes there.
+	updates *sync.WaitGroup
 }
+
+// srvUpdateDrain bounds how long a suite's cleanup waits for its update
+// requests still on their way.
+const srvUpdateDrain = 3 * time.Second
 
 func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...string) *srvSuite {
 	t.Helper()
@@ -624,6 +661,15 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 		t.Fatalf("start SDK worker on %q: %v", sdkQueue, err)
 	}
 	t.Cleanup(w.Stop)
+	updates := &sync.WaitGroup{}
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() { updates.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(srvUpdateDrain):
+		}
+	})
 
 	return &srvSuite{
 		Assertions: require.New(t),
@@ -632,6 +678,7 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 		taskQueue:  sdkQueue,
 		worker:     w,
 		history:    newSrvHistoryRequire(t),
+		updates:    updates,
 	}
 }
 
@@ -678,6 +725,10 @@ func (s *srvSuite) ForeignNamespace() srvNamespace { return "foreign-namespace" 
 func (s *srvSuite) SdkClient() client.Client { return s.env.client }
 func (s *srvSuite) Worker() worker.Worker    { return s.worker }
 func (s *srvSuite) TaskQueue() string        { return s.taskQueue }
+
+// InjectHook is the shape of the server harness hook injection. There are no
+// hooks behind it; every ported subtest that uses one skips first.
+func (s *srvSuite) InjectHook(srvTesthooksKey, any) func() { return func() {} }
 
 // OverrideDynamicConfig changes the frontend's setting that stands for a
 // server's dynamic config. A setting with no such counterpart is left as it
@@ -952,13 +1003,15 @@ func (tv *srvTestVars) stringValue(key string) string {
 func (tv *srvTestVars) uuidValue(key string) string {
 	tv.mu.Lock()
 	defer tv.mu.Unlock()
+	if _, numbered := tv.numbers[key]; numbered {
+		// testvars' uuidNSetter: a numbered clone gets a new UUID, not a
+		// number appended to the unnumbered value.
+		return srvUUID()
+	}
 	v, ok := tv.values[key]
 	if !ok {
 		v = srvUUID()
 		tv.values[key] = v
-	}
-	if n, ok := tv.numbers[key]; ok && n != 0 {
-		return fmt.Sprintf("%s_%d", v.(string), n)
 	}
 	return v.(string)
 }
@@ -1075,19 +1128,76 @@ func (tv *srvTestVars) QueryType() string      { return tv.stringValue("query_ty
 func (tv *srvTestVars) Query() *querypb.WorkflowQuery {
 	return &querypb.WorkflowQuery{QueryType: tv.QueryType(), QueryArgs: tv.Any().Payloads()}
 }
-func (tv *srvTestVars) Any() srvAny { return srvAny{} }
+func (tv *srvTestVars) Any() srvAny {
+	return srvAny{testName: tv.testName, testHash: srvTestVarsHash(tv.testName)}
+}
 
-type srvAny struct{}
+type srvAny struct {
+	testName string
+	testHash uint32
+}
 
-func (srvAny) Payloads() *commonpb.Payloads          { return srvMustPayloads("test") }
-func (srvAny) String() string                        { return "test" }
-func (srvAny) Int() int                              { return 1 }
-func (srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(10 * time.Hour) }
-func (srvAny) ApplicationFailure() *failurepb.Failure {
+// srvTestVarsHash is the testvars test-name hash used in generated numbers.
+func srvTestVarsHash(testName string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(testName))
+	return h.Sum32()
+}
+
+// srvRandInt and srvRandString are testvars' randInt and randString.
+func srvRandInt(testHash uint32, hashLen, padLen, randomLen int) int {
+	testID := int(testHash) % int(math.Pow10(hashLen))
+	pad := int(math.Pow10(padLen + randomLen))
+	random := rand.Int() % int(math.Pow10(randomLen))
+	return testID*pad + random
+}
+
+func srvRandString(n int) string {
+	const letterBytes = "abcdefghijklmnopqrstuvwxyz"
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = letterBytes[rand.Intn(len(letterBytes))]
+	}
+	return string(b)
+}
+
+func (a srvAny) String() string {
+	return a.testName + "_any_random_string_" + srvRandString(5)
+}
+
+func (a srvAny) Payload() *commonpb.Payload {
+	return payload.EncodeString(a.String())
+}
+
+func (a srvAny) Payloads() *commonpb.Payloads {
+	return payloads.EncodeString(a.String())
+}
+
+func (a srvAny) Int() int {
+	// This produces number in XXX000YYY format, where XXX is unique for every test and YYY is a random number.
+	return srvRandInt(a.testHash, 3, 3, 3)
+}
+
+func (a srvAny) Int64() int64 {
+	return int64(a.Int())
+}
+
+func (a srvAny) EventID() int64 {
+	// This produces EventID in XX0YY format, where XX is unique for every test and YY is a random number.
+	return int64(srvRandInt(a.testHash, 2, 1, 2))
+}
+
+func (a srvAny) RunID() string {
+	return srvUUID()
+}
+
+func (a srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(10 * time.Hour) }
+func (a srvAny) ApplicationFailure() *failurepb.Failure {
 	return &failurepb.Failure{
-		Message: "test",
+		Message: a.String(),
 		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
-			Type: "test",
+			Type:         a.String(),
+			NonRetryable: false,
 		}},
 	}
 }
@@ -1251,8 +1361,10 @@ func (s *srvSuite) waitUpdateAdmitted(tv *srvTestVars) {
 func (s *srvSuite) sendUpdateInternal(ctx context.Context, tv *srvTestVars, waitPolicy *updatepb.WaitPolicy, requireNoError bool) <-chan srvUpdateResponseErr {
 	s.t.Helper()
 	updateResultCh := make(chan srvUpdateResponseErr)
+	s.updates.Add(1)
 	go func() {
 		updateResp, updateErr := s.FrontendClient().UpdateWorkflowExecution(ctx, s.updateWorkflowRequest(tv, waitPolicy))
+		s.updates.Done()
 		// It is important to do assert here (before writing to channel which doesn't have readers yet)
 		// to fail fast without trying to process update in wtHandler.
 		if requireNoError {
@@ -1292,6 +1404,19 @@ func (s *srvSuite) sendUpdateNoError(tv *srvTestVars) <-chan *workflowservice.Up
 func (s *srvSuite) sendUpdateNoErrorWaitPolicyAccepted(tv *srvTestVars) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
 	s.t.Helper()
 	return s.sendUpdateNoErrorInternal(tv, &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED})
+}
+
+// pollUpdate is the update suite base's PollWorkflowExecutionUpdate call.
+func (s *srvSuite) pollUpdate(tv *srvTestVars, waitPolicy *updatepb.WaitPolicy) (*workflowservice.PollWorkflowExecutionUpdateResponse, error) {
+	s.t.Helper()
+	return s.FrontendClient().PollWorkflowExecutionUpdate(testcore.NewContext(), &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace: s.Namespace().String(),
+		UpdateRef: &updatepb.UpdateRef{
+			WorkflowExecution: tv.WorkflowExecution(),
+			UpdateId:          tv.UpdateID(),
+		},
+		WaitPolicy: waitPolicy,
+	})
 }
 
 // --- TaskPoller subset ---------------------------------------------------------

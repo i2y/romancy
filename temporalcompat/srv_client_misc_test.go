@@ -9,6 +9,7 @@ package temporalcompat_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -610,7 +611,69 @@ func TestSrvClientMiscInvalidCommandAttribute(t *testing.T) {
 }
 
 func TestSrvClientMisc_BufferedQuery(t *testing.T) {
-	t.Skip("not supported: admin service (DescribeMutableState)")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	localActivityFn := func(ctx context.Context) error {
+		//nolint:forbidigo
+		time.Sleep(5 * time.Second) // use local activity sleep to block workflow task to force query to be buffered
+		return nil
+	}
+
+	wfStarted := sync.WaitGroup{}
+	wfStarted.Add(1)
+	workflowFn := func(ctx workflow.Context) error {
+		wfStarted.Done()
+		status := "init"
+		if err := workflow.SetQueryHandler(ctx, "foo", func() (string, error) {
+			return status, nil
+		}); err != nil {
+			return err
+		}
+		ctx1 := workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{
+			ScheduleToCloseTimeout: 10 * time.Second,
+		})
+		status = "calling"
+		f1 := workflow.ExecuteLocalActivity(ctx1, localActivityFn)
+		status = "waiting"
+		err1 := f1.Get(ctx1, nil)
+		status = "done"
+
+		return multierr.Combine(err1, workflow.Sleep(ctx, 5*time.Second))
+	}
+
+	s.Worker().RegisterWorkflow(workflowFn)
+
+	id := "functional-test-buffered-query"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:                 id,
+		TaskQueue:          s.TaskQueue(),
+		WorkflowRunTimeout: 20 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	// wait until first wf task started
+	wfStarted.Wait()
+
+	// temporalcompat: no mutable state to check
+
+	// this query will be buffered in mutable state because workflow task is in-flight.
+	encodedQueryResult, err := s.SdkClient().QueryWorkflow(ctx, id, workflowRun.GetRunID(), "foo")
+
+	s.NoError(err)
+	var queryResult string
+	err = encodedQueryResult.Get(&queryResult)
+	s.NoError(err)
+	s.Equal("done", queryResult)
+
+	err = workflowRun.Get(ctx, nil)
+	s.NoError(err)
 }
 
 func srvAssertHistory(s *srvSuite, wid, rid string, expected []enumspb.EventType) {

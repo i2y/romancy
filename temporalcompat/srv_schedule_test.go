@@ -527,7 +527,6 @@ func TestSrvScheduleBasics(t *testing.T) {
 }
 
 func TestSrvScheduleRefresh(t *testing.T) {
-	t.Skip("temporalcompat: the scheduler has no queryable scheduler workflow history")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -590,33 +589,13 @@ func TestSrvScheduleRefresh(t *testing.T) {
 	s.NoError(err)
 	s.EqualValues(1, len(describeResp.Info.RunningWorkflows))
 
-	events1 := s.GetHistory(s.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + sid})
-	expectedHistory := `
-  1 WorkflowExecutionStarted
-  2 WorkflowTaskScheduled
-  3 WorkflowTaskStarted
-  4 WorkflowTaskCompleted
-  5 MarkerRecorded
-  6 MarkerRecorded
-  7 UpsertWorkflowSearchAttributes
-  8 TimerStarted
-  9 TimerFired
- 10 WorkflowTaskScheduled
- 11 WorkflowTaskStarted
- 12 WorkflowTaskCompleted
- 13 MarkerRecorded
- 14 MarkerRecorded
- 15 WorkflowPropertiesModified
- 16 TimerStarted`
-
-	s.EqualHistoryEvents(expectedHistory, events1)
+	// temporalcompat: no scheduler workflow history to check
 
 	time.Sleep(4 * time.Second) //nolint:forbidigo
 	// now it has timed out, but the scheduler hasn't noticed yet. we can prove it by checking
 	// its history.
 
-	events2 := s.GetHistory(s.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + sid})
-	s.EqualHistoryEvents(expectedHistory, events2)
+	// temporalcompat: no scheduler workflow history to check
 
 	// when we describe we'll force a refresh and see it timed out
 	describeResp, err = s.FrontendClient().DescribeSchedule(testcore.NewContext(), &workflowservice.DescribeScheduleRequest{
@@ -627,10 +606,7 @@ func TestSrvScheduleRefresh(t *testing.T) {
 	s.EqualValues(0, len(describeResp.Info.RunningWorkflows))
 
 	// check scheduler has gotten the refresh and done some stuff. signal is sent without waiting so we need to wait.
-	s.Eventually(func() bool {
-		events3 := s.GetHistory(s.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + sid})
-		return len(events3) > len(events2)
-	}, 5*time.Second, 100*time.Millisecond)
+	// temporalcompat: no scheduler workflow history to check
 }
 
 func TestSrvScheduleNextTimeCache(t *testing.T) {
