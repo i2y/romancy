@@ -804,7 +804,7 @@ if err != nil {
 go fe.Serve(lis)
 ```
 
-- It is experimental. It has been checked mainly with the Go SDK, and only on SQLite: PostgreSQL and MySQL have not been tested with it yet.
+- It is experimental. It has been checked mainly with the Go SDK. Its tests run on SQLite. On PostgreSQL 16 and MySQL 8.0, only the 12 scenarios of `temporalcompat/internal/scenarios` and the docs' Quick Start have been run.
 - [`temporalcompat/COMPATIBILITY.md`](temporalcompat/COMPATIBILITY.md) lists what is not implemented and every known difference from the server, including how task queues are spread over several processes.
 - The frontend has no TLS and no authorization, like a server with the default config. Serve it only on a trusted network.
 - Temporal is a trademark of Temporal Technologies Inc. Romancy is not affiliated with or endorsed by Temporal Technologies Inc. Parts of `temporalcompat` are ported from the Temporal server (MIT license); see [`temporalcompat/NOTICE.md`](temporalcompat/NOTICE.md).

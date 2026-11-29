@@ -8,7 +8,7 @@ The `temporalcompat` package serves Temporal's `WorkflowService` over gRPC on to
 Its reference is **Temporal server v1.28.1 with its default dynamic config**, as the Go SDK v1.52.0 sees it. The goal is the server's behavior, not just its API: the same responses and errors, and the same histories, including event IDs, attributes and the order of events that concurrent requests write.
 
 {{< callout type="warning" >}}
-`temporalcompat` is experimental. It has been checked mainly with the Go SDK, and only on SQLite: PostgreSQL and MySQL have not been tested with it yet. The frontend has no TLS and no authorization, like a server with the default config, so serve it only on a trusted network.
+`temporalcompat` is experimental. It has been checked mainly with the Go SDK. Its tests run on SQLite. On PostgreSQL 16 and MySQL 8.0, only the Quick Start below and the scenarios ([How Compatibility Is Checked](#how-compatibility-is-checked)) have been run. The frontend has no TLS and no authorization, like a server with the default config, so serve it only on a trusted network.
 {{< /callout >}}
 
 ## Quick Start
@@ -134,7 +134,7 @@ Several frontends behind a load balancer for the same task queue do not work, be
 
 - Hand-driven tests send the RPCs the way an SDK does, and compare the histories with what the server writes. Each behavior was read from the v1.28.1 server source.
 - The `srv_*_test.go` tests are ports of tests from the server's functional test suite.
-- `internal/scenarios` runs the same workflows against a Temporal CLI dev server and against `temporalcompat`, and diffs the histories.
+- `internal/scenarios` runs the same workflows against a Temporal CLI dev server and against `temporalcompat`, and diffs the histories. Its 12 scenarios include workers killed mid-run whose runs resume in another process. They pass on SQLite, PostgreSQL 16 and MySQL 8.0 (`-db` takes the URL of an empty database).
 - The Temporal integration tests of Google's Agent Development Kit for Go pass against it.
 
 ## License and Trademark

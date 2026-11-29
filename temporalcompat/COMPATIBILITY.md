@@ -22,7 +22,8 @@ difference is a bug.
   server's own functional test suite.
 - **Scenarios.** `internal/scenarios` runs the same workflows against a
   Temporal CLI dev server and against `temporalcompat`, then diffs the
-  histories.
+  histories. They run on a SQLite file by default, and with `-db` on an
+  empty PostgreSQL or MySQL database. The other tests run on SQLite only.
 - **Third-party suites.** The Temporal integration tests of Google's Agent
   Development Kit pass against it.
 
