@@ -210,16 +210,20 @@ func (a *App) Shutdown(ctx context.Context) error {
 		return fmt.Errorf("shutdown timed out after %v", a.config.shutdownTimeout)
 	}
 
-	// Release the leader lock if we held it. Without this, a fresh
-	// process starting after a graceful shutdown has to wait the full
-	// leader-lease TTL (default 45s) before it can become leader and
-	// resume timer / channel / recur checks. The TTL is the safety
-	// net for crash scenarios; clean shutdowns should release the
-	// lock symmetrically with TryAcquireSystemLock.
+	// Release the leader lock. Without this, a fresh process starting
+	// after a graceful shutdown has to wait the full leader-lease TTL
+	// (default 45s) before it can become leader and resume timer /
+	// channel / recur checks. The TTL is the safety net for crash
+	// scenarios; clean shutdowns should release the lock symmetrically
+	// with TryAcquireSystemLock.
 	//
-	// Background tasks have already stopped at this point so
-	// a.isLeader is stable.
-	if a.isLeader.Load() && a.storage != nil {
+	// It is released even when a.isLeader is false: an acquisition that
+	// the shutdown's cancel interrupted can have committed and still
+	// returned the context's error (the SQLite driver reports a cancel
+	// that arrives after the statement ran), leaving the lock ours while
+	// the app never knew it led. The release matches only this worker's
+	// row. Background tasks have already stopped at this point.
+	if a.storage != nil {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := a.storage.ReleaseSystemLock(releaseCtx, "romancy_leader", a.config.workerID); err != nil {
 			slog.Debug("failed to release leader lock on shutdown", "error", err)
@@ -950,8 +954,9 @@ func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscr
 
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(
+	acquired, err := storage.AcquireLockOrRelease(
 		a.ctx,
+		a.storage,
 		timer.InstanceID,
 		lockID,
 		int(a.config.staleLockTimeout.Seconds()),
@@ -1415,8 +1420,9 @@ func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) err
 
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(
+	acquired, err := storage.AcquireLockOrRelease(
 		ctx,
+		a.storage,
 		instanceID,
 		lockID,
 		int(a.config.staleLockTimeout.Seconds()),
@@ -1832,7 +1838,7 @@ func (a *App) resumeWaitOnTypeAlone(ctx context.Context, instanceID, eventType s
 		return
 	}
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(ctx, instanceID, lockID, int(a.config.staleLockTimeout.Seconds()))
+	acquired, err := storage.AcquireLockOrRelease(ctx, a.storage, instanceID, lockID, int(a.config.staleLockTimeout.Seconds()))
 	if err != nil || !acquired {
 		return // a delivery or a run has the instance; its next WaitEvent reads the event
 	}
@@ -2099,8 +2105,9 @@ func signalDeadlineLoop(ch chan<- struct{}) {
 // the restart.
 func (a *App) restartRecurredInstance(ctx context.Context, instanceID string) {
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(
+	acquired, err := storage.AcquireLockOrRelease(
 		ctx,
+		a.storage,
 		instanceID,
 		lockID,
 		int(a.config.staleLockTimeout.Seconds()),
@@ -2257,8 +2264,9 @@ func (a *App) checkChannelTimeouts() error {
 func (a *App) handleChannelTimeout(sub *storage.ChannelSubscription) error {
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(
+	acquired, err := storage.AcquireLockOrRelease(
 		a.ctx,
+		a.storage,
 		sub.InstanceID,
 		lockID,
 		int(a.config.staleLockTimeout.Seconds()),
@@ -2431,8 +2439,9 @@ func (a *App) checkRecurredWorkflows() error {
 func (a *App) handleRecurredWorkflow(ctx context.Context, instance *storage.WorkflowInstance) error {
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
-	acquired, err := a.storage.TryAcquireLock(
+	acquired, err := storage.AcquireLockOrRelease(
 		a.ctx,
+		a.storage,
 		instance.InstanceID,
 		lockID,
 		int(a.config.staleLockTimeout.Seconds()),
@@ -2604,7 +2613,12 @@ func (a *App) resumeResumableWorkflows() (int, error) {
 		return 0, nil
 	}
 	claimEpoch := storage.NewLockIdentity(a.config.workerID)
-	workflows, err := a.storage.ClaimResumableWorkflows(a.ctx, claimEpoch, versions, replay.LockLeaseSeconds, a.config.maxWorkflowsPerBatch)
+	// The claim runs apart from the app's cancel: a claim cut short at
+	// shutdown can have committed, and only claims the app sees can be handed
+	// back (below) instead of staying leased until the lease expires.
+	claimCtx, cancelClaim := storage.Detached(a.ctx)
+	workflows, err := a.storage.ClaimResumableWorkflows(claimCtx, claimEpoch, versions, replay.LockLeaseSeconds, a.config.maxWorkflowsPerBatch)
+	cancelClaim()
 	if err != nil {
 		return 0, fmt.Errorf("failed to claim resumable workflows: %w", err)
 	}

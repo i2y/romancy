@@ -142,3 +142,47 @@ func TestEngine_LockStealFencedWrites(t *testing.T) {
 	assert.Equal(t, storage.StatusCompleted, got.Status)
 	assert.JSONEq(t, `"B-output"`, string(got.OutputData))
 }
+
+// A run handed a lock its caller already holds (a batch claim, a lock taken
+// with the instance) owns that lock even when it cannot start: a run whose
+// context was cancelled before its first statement, as at shutdown, hands
+// the lock back instead of leaving the instance leased for the lease.
+func TestEngine_RunThatCannotStartReleasesTheCallersLock(t *testing.T) {
+	store := setupTestStorage(t)
+	ctx := context.Background()
+	engine := NewEngine(store, &hooks.NoOpHooks{}, "worker-1")
+	runner := func(ec *ExecutionContext) (any, error) { return "never", nil }
+
+	starts := map[string]func(context.Context, string, string) error{
+		"resume": func(ctx context.Context, instanceID, lockID string) error {
+			return engine.ResumeWorkflowWithLockID(ctx, instanceID, lockID, runner)
+		},
+		"start": func(ctx context.Context, instanceID, lockID string) error {
+			return engine.StartWorkflowWithLockID(ctx, instanceID, "wf", nil, runner, lockID)
+		},
+	}
+	for name, start := range starts {
+		t.Run(name, func(t *testing.T) {
+			instanceID := "cannot-start-" + name
+			require.NoError(t, store.CreateInstance(ctx, &storage.WorkflowInstance{
+				InstanceID:   instanceID,
+				WorkflowName: "wf",
+				Status:       storage.StatusRunning,
+				InputData:    []byte(`{}`),
+			}))
+			lockID := storage.NewLockIdentity("worker-1")
+			acquired, err := store.TryAcquireLock(ctx, instanceID, lockID, LockLeaseSeconds)
+			require.NoError(t, err)
+			require.True(t, acquired)
+
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			require.Error(t, start(cancelled, instanceID, lockID))
+
+			got, err := store.GetInstance(ctx, instanceID)
+			require.NoError(t, err)
+			assert.Empty(t, got.LockedBy, "the claimed lock outlived the run that could not start")
+			assert.Equal(t, storage.StatusRunning, got.Status)
+		})
+	}
+}

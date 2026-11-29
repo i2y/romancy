@@ -210,6 +210,64 @@ func TestLeaderElection_PostShutdownTakeover(t *testing.T) {
 	}
 }
 
+// A first acquisition that the shutdown's cancel interrupts can commit
+// and still return the context's error, so the app never learns it led.
+// Shutdown releases the lock anyway: the next process leads at once.
+func TestLeaderElection_ShutdownReleasesLockTheAppDidNotKnowItHeld(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "leader.db")
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("create storage: %v", err)
+	}
+	if err := storage.InitializeTestSchema(context.Background(), store); err != nil {
+		_ = store.Close()
+		t.Fatalf("init schema: %v", err)
+	}
+	_ = store.Close()
+
+	mkApp := func(workerID string, heartbeat time.Duration) *App {
+		return NewApp(
+			WithDatabase(dbPath),
+			WithAutoMigrate(false),
+			WithWorkerID(workerID),
+			WithLeaderHeartbeatInterval(heartbeat),
+			WithLeaderLeaseDuration(time.Hour),
+		)
+	}
+	ctx := context.Background()
+	app1 := mkApp("worker-1", time.Hour)
+	if err := app1.Start(ctx); err != nil {
+		t.Fatalf("start app1: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !app1.isLeader.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !app1.isLeader.Load() {
+		_ = app1.Shutdown(ctx)
+		t.Fatal("app1 did not become leader")
+	}
+	// The lock row is app1's, but app1 does not know it, as after an
+	// acquisition whose error was the shutdown's cancel.
+	app1.isLeader.Store(false)
+	if err := app1.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown app1: %v", err)
+	}
+
+	app2 := mkApp("worker-2", 50*time.Millisecond)
+	if err := app2.Start(ctx); err != nil {
+		t.Fatalf("start app2: %v", err)
+	}
+	defer func() { _ = app2.Shutdown(ctx) }()
+	deadline = time.Now().Add(2 * time.Second)
+	for !app2.isLeader.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !app2.isLeader.Load() {
+		t.Fatal("app2 did not become leader: app1's shutdown left the lock it did not know it held, for the hour-long lease")
+	}
+}
+
 func TestLeaderElection_GracefulShutdown(t *testing.T) {
 	app, cleanup := createTestApp(t,
 		WithLeaderHeartbeatInterval(50*time.Millisecond),

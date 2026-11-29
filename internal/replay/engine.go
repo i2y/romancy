@@ -314,7 +314,10 @@ func (e *Engine) StartWorkflowWithLockID(
 	if lockID == "" {
 		lockID = storage.NewLockIdentity(e.workerID)
 	}
-	acquired, err := e.storage.TryAcquireLock(ctx, instanceID, lockID, LockLeaseSeconds)
+	// A caller may already hold the lock under lockID (a batch claim, a lock
+	// taken with the instance): a run that cannot take it, its context
+	// cancelled at shutdown say, hands it back.
+	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, LockLeaseSeconds)
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
@@ -362,7 +365,10 @@ func (e *Engine) ResumeWorkflowWithLockID(
 	runner WorkflowRunner,
 ) error {
 	// Try to acquire lock
-	acquired, err := e.storage.TryAcquireLock(ctx, instanceID, lockID, LockLeaseSeconds)
+	// A caller may already hold the lock under lockID (a batch claim, a lock
+	// taken with the instance): a run that cannot take it, its context
+	// cancelled at shutdown say, hands it back.
+	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, LockLeaseSeconds)
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
