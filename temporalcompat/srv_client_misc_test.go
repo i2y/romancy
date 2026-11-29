@@ -309,7 +309,6 @@ func TestSrvClientMiscStickyAutoReset(t *testing.T) {
 }
 
 func TestSrvClientMiscWorkflowCanBeCompletedDespiteAdmittedUpdate(t *testing.T) {
-	t.Skip("temporalcompat: an update admitted while the workflow completes returns success instead of NotFound/workflow-closing")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

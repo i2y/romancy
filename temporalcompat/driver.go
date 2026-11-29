@@ -144,6 +144,8 @@ type InboxMessage struct {
 	// waits out its first task's backoff starts the task at once, as on a
 	// Temporal server ("Skipped workflow start delay for signalWithStart").
 	SkipDelay bool `json:"skip_delay,omitempty"`
+
+	seq int64 // the inbox message's ID, set when the run receives it (not stored)
 }
 
 // roundInput is what recording a round needs besides the round itself.
@@ -159,8 +161,11 @@ type roundInput struct {
 	// waits in the inbox: the task fails with UNHANDLED_COMMAND, as on a
 	// Temporal server, and a new task delivers the message.
 	Unhandled *Round `json:"unhandled,omitempty"`
-	// Updates are the update records the round changes.
-	Updates []updChange `json:"updates,omitempty"`
+	// Updates are the update records the round changes, and
+	// UnhandledUpdates those the Unhandled round changes when it is
+	// recorded instead.
+	Updates          []updChange `json:"updates,omitempty"`
+	UnhandledUpdates []updChange `json:"unhandled_updates,omitempty"`
 }
 
 // closeSpec is how a round closes its run.
@@ -197,7 +202,13 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 		if err != nil {
 			return Round{}, abort(err)
 		}
-		if len(pending) > 0 {
+		// As the server's hasBufferedEventsOrMessages, which counts the
+		// buffered events only: an update the run has not taken does not
+		// keep the workflow from closing (the close aborts it).
+		if slices.ContainsFunc(pending, func(m *storage.ChannelMessage) bool { return !isUpdateMessage(m.Data) }) {
+			if err := writeUpdates(ctx, st, in.Namespace, in.RunID, in.UnhandledUpdates); err != nil {
+				return Round{}, abort(err)
+			}
 			unhandled := *in.Unhandled
 			unhandled.Buffered = rec.Options
 			return unhandled, writeInbox(ctx, st, path, rec, version, in.Unhandled.Inbox)
@@ -227,7 +238,7 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 		}
 	}
 	if c := in.Close; c != nil {
-		if err := closeRun(ctx, st, in.Namespace, in.RunID, c.Status, c.At, c.HistoryLength); err != nil {
+		if err := closeRun(ctx, st, in.Namespace, in.RunID, c.Status, c.At, c.HistoryLength, nextRunID(c.Next)); err != nil {
 			return Round{}, abort(err)
 		}
 		if c.Next == nil && len(events) > 0 {
@@ -396,7 +407,10 @@ type run struct {
 	externals       map[int64]*externalState // signals and cancel requests sent, by initiated event ID
 	updates         map[string]*updState     // updates taken and not completed, by update ID
 	admitted        []string                 // of which neither accepted nor rejected, in the order taken
-	closeEvent      *historypb.HistoryEvent
+	// completedUpdates are the updates the run completed (an
+	// UpdateCompleted event), which a Temporal server still finds.
+	completedUpdates map[string]bool
+	closeEvent       *historypb.HistoryEvent
 	// inline is a completion whose RPC waits to return the next workflow
 	// task (ReturnNewWorkflowTask).
 	inline *inlineTask
@@ -431,6 +445,8 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 		quiet:     map[*historypb.HistoryEvent]bool{},
 		done:      make(chan actDone, 64),
 		closedCh:  make(chan struct{}),
+
+		completedUpdates: map[string]bool{},
 	}
 	r.deadline, r.expires = runDeadline(in, attrs)
 	local, release := f.register(r.runID)
@@ -833,8 +849,11 @@ type wtBuild struct {
 	speculative bool
 	// s2sAt is when the task times out if no worker started it (zero:
 	// never).
-	s2sAt  time.Time
-	events []*historypb.HistoryEvent // the round in flight, numbered
+	s2sAt time.Time
+	// newOnly: the task goes to its worker in the response to a heartbeat
+	// (updateMessages).
+	newOnly bool
+	events  []*historypb.HistoryEvent // the round in flight, numbered
 }
 
 // written reports whether the task's scheduled event is in the history
@@ -947,6 +966,7 @@ func (r *run) workflowTask() (err error) {
 	if !r.heartbeat || r.origScheduled == nil {
 		r.origScheduled = sched.EventTime
 	}
+	newOnly := r.heartbeat && r.inline != nil
 	r.heartbeat = false
 	// A task that only delivers updates is speculative: a Temporal server
 	// keeps none of its events when the worker only rejects them.
@@ -954,7 +974,7 @@ func (r *run) workflowTask() (err error) {
 	b := &wtBuild{
 		carry: r.numbered(r.carry, r.nextID), sched: sched,
 		started:   newEvent(now, &historypb.WorkflowTaskStartedEventAttributes{RequestId: uuid.NewString()}),
-		afterLate: r.wtAttempt > 1, speculative: speculative,
+		afterLate: r.wtAttempt > 1, speculative: speculative, newOnly: newOnly,
 	}
 	// As on a Temporal server (TaskQueueScheduleToStartTimeout), a task
 	// scheduled while the run is sticky times out if no worker starts it in
@@ -967,7 +987,7 @@ func (r *run) workflowTask() (err error) {
 		b.s2sAt = sched.EventTime.AsTime().Add(speculativeScheduleToStart)
 	}
 	r.layout(b)
-	msgs, err := r.updateMessages(b.started.EventId)
+	msgs, err := r.updateMessages(b.started.EventId, b.newOnly)
 	if err != nil {
 		return err
 	}
@@ -1030,7 +1050,9 @@ func (r *run) workflowTask() (err error) {
 		r.closeAttempted = false
 		r.shareTaskState()
 	}
-	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity string) error {
+	// failTask records the task's failure: the worker's (u is nil), or the
+	// server's, which does u to updates (taskFailedUpdates).
+	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity string, u *roundUpdates) error {
 		// As the server's UpdateWorkflowExecutionAsActive: past a history
 		// limit, with the failed event (not written for a transient
 		// attempt) and the inputs that came meanwhile, which the scheduled
@@ -1054,7 +1076,7 @@ func (r *run) workflowTask() (err error) {
 		if r.wtAttempt == 1 || cause == enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
 			// The first failure is recorded; later attempts are transient,
 			// as on a Temporal server (the SDK does not even report them).
-			_, err := r.record(append(round, ev), "", nil, nil, nil)
+			_, err := r.record(append(round, ev), "", nil, nil, u)
 			return err
 		}
 		retryLater()
@@ -1145,7 +1167,7 @@ func (r *run) workflowTask() (err error) {
 				sticky = c.GetStickyAttributes().GetWorkerTaskQueue().GetName()
 				r.stickyTimeout = c.GetStickyAttributes().GetScheduleToStartTimeout().AsDuration()
 			}
-			if speculative && len(c.GetCommands()) == 0 && len(cmdEvents) == 0 && !c.GetForceCreateNewWorkflowTask() {
+			if speculative && len(c.GetCommands()) == 0 && len(cmdEvents) == 0 && !c.GetForceCreateNewWorkflowTask() && r.discardable(c) {
 				n, err := r.newInputs(false)
 				if err != nil {
 					return err
@@ -1154,11 +1176,21 @@ func (r *run) workflowTask() (err error) {
 					if err := r.dropSpeculative(sticky, &tm.out, res.reply); err != nil {
 						return err
 					}
-					_, err := r.answerQueries(c, false)
-					return err
+					due, err := r.answerQueries(c, false)
+					if err != nil {
+						return err
+					}
+					// The task the server schedules then (an update that came
+					// meanwhile) goes to the worker in the response.
+					if c.GetReturnNewWorkflowTask() && due {
+						r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
+						ack = nil
+					}
+					return nil
 				}
 			}
-			unhandled := func() []*historypb.HistoryEvent {
+			var alt *unhandledRound
+			if closing != nil {
 				ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 					ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 					Cause:    enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
@@ -1166,12 +1198,11 @@ func (r *run) workflowTask() (err error) {
 					Identity: c.GetIdentity(),
 				})
 				ev.EventId = id
-				return append(slices.Clone(round), ev)
-			}
-			var alt []*historypb.HistoryEvent
-			if closing != nil {
-				alt = unhandled()
-				n, err := r.newInputs(true)
+				alt = &unhandledRound{events: append(slices.Clone(round), ev), u: r.taskFailedUpdates()}
+				// As the server's hasBufferedEventsOrMessages, which counts
+				// buffered events only: an update that came meanwhile does not
+				// keep the workflow from closing (the close aborts it).
+				n, err := r.newInputs(false)
 				if err != nil {
 					return err
 				}
@@ -1188,7 +1219,7 @@ func (r *run) workflowTask() (err error) {
 					r.f.forgetSticky(r.runID)
 					r.f.clearQueries(r.runID) // as failWorkflowTask clears the run's mutable state
 					refused = unhandledRefusal()
-					_, err := r.record(alt, "", nil, nil, nil)
+					_, err := r.record(alt.events, "", nil, nil, alt.u)
 					return err
 				}
 			}
@@ -1241,7 +1272,7 @@ func (r *run) workflowTask() (err error) {
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
 				"failure", res.failed.GetFailure().GetMessage())
-			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity())
+			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity(), nil)
 		case res.timedOut:
 			return r.taskTimedOut(round, sched, started, id, retryLater)
 		}
@@ -1411,7 +1442,7 @@ func (r *run) heartbeatTimedOut(c *workflowservice.RespondWorkflowTaskCompletedR
 // the task stays started. It returns what the worker hears.
 func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskCompletedRequest, round []*historypb.HistoryEvent,
 	sched, started *historypb.HistoryEvent, id int64,
-	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string) error,
+	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string, *roundUpdates) error,
 ) (refused error, dropped bool, _ error) {
 	cause, terminate, drop, reason := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false, false, err
 	var bad *badCommand
@@ -1430,13 +1461,22 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	if bad != nil && bad.answer != nil {
 		refused = taskAnswer{bad.answer}
 	}
-	// The server's "drop this workflow task if it keeps failing" for a
-	// later attempt, before it fails or terminates anything.
-	if drop || (r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND) {
+	if drop {
+		// The server returns the error as it is: clearing its workflow
+		// context aborts the updates with a retryable error, which admits
+		// them again, as if nothing happened to them.
 		return refused, true, nil
 	}
+	// The server fails the task: first it aborts the updates the task
+	// delivered (taskFailedUpdates), then for a later attempt it drops the
+	// task ("drop this workflow task if it keeps failing"), before it
+	// fails or terminates anything.
+	aborts := r.taskFailedUpdates()
+	if r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
+		return refused, true, r.abortApart(aborts)
+	}
 	if !terminate {
-		return refused, false, failTask(cause, serverFailure(msg, false), c.GetIdentity())
+		return refused, false, failTask(cause, serverFailure(msg, false), c.GetIdentity(), aborts)
 	}
 	failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 		ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
@@ -1455,7 +1495,7 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 	})
 	term.EventId = id + 1 + int64(len(inputs))
 	r.f.forgetSticky(r.runID)
-	_, err = r.record(append(events, term), "", &closeSpec{Status: statusTerminated}, nil, nil)
+	_, err = r.record(append(events, term), "", &closeSpec{Status: statusTerminated}, nil, aborts)
 	return refused, false, err
 }
 
@@ -1469,9 +1509,10 @@ func unhandledRefusal() error {
 // closeRefused is the refusal of a command that closes the workflow. A
 // Temporal server first checks that nothing came while the task ran: if
 // something did, the task fails with UNHANDLED_COMMAND instead, and a new
-// task delivers it.
+// task delivers it. An update does not count (hasBufferedEventsOrMessages
+// counts buffered events only).
 func (r *run) closeRefused(err error) error {
-	n, perr := r.newInputs(true)
+	n, perr := r.newInputs(false)
 	if perr != nil {
 		return perr
 	}
@@ -1513,6 +1554,24 @@ func isUpdateMessage(data []byte) bool {
 		Kind string `json:"kind"`
 	}
 	return json.Unmarshal(data, &m) == nil && m.Kind == "update"
+}
+
+// discardSpeculativeMaxEvents is the server's
+// DiscardSpeculativeWorkflowTaskMaximumEventsCount.
+const discardSpeculativeMaxEvents = 10
+
+// discardable reports whether the server may drop a speculative task the
+// worker answered with rejections only (skipWorkflowTaskCompletedEvent),
+// for the events it delivered after the last completed task: none, or with
+// the DiscardSpeculativeWorkflowTaskWithEvents capability (which the SDK
+// has) no more than discardSpeculativeMaxEvents. The task's own events do
+// not count: the server's next event ID does not move for them.
+func (r *run) discardable(c *workflowservice.RespondWorkflowTaskCompletedRequest) bool {
+	interleaved := r.nextID - (r.lastStarted + 2)
+	if c.GetCapabilities().GetDiscardSpeculativeWorkflowTaskWithEvents() {
+		return interleaved <= discardSpeculativeMaxEvents
+	}
+	return interleaved <= 0
 }
 
 // dropSpeculative records a speculative task the worker answered with
@@ -1675,6 +1734,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		if timeoutTimer != nil {
 			return
 		}
+		r.markSent(it.resp.Messages)
 		taken, takeC, doneC, timerC, s2sC = nil, nil, nil, nil, nil
 		if !r.f.speculativeWT(it) {
 			buffering()
@@ -1882,7 +1942,7 @@ func (r *run) lateInputs(it *wtItem, b *wtBuild, partial bool) error {
 func (r *run) addLate(it *wtItem, b *wtBuild, partial bool, inputs []*historypb.HistoryEvent) error {
 	b.late = append(b.late, inputs...)
 	r.layout(b)
-	msgs, err := r.updateMessages(b.started.EventId)
+	msgs, err := r.updateMessages(b.started.EventId, b.newOnly)
 	if err != nil {
 		return err
 	}
@@ -1924,7 +1984,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 	b.sched = sched
 	r.layout(b)
 	b.sched.TaskId = nextTaskID() // the start writes it, after the late inputs
-	msgs, err := r.updateMessages(b.started.EventId)
+	msgs, err := r.updateMessages(b.started.EventId, b.newOnly)
 	if err != nil {
 		return err
 	}
@@ -2371,7 +2431,7 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 		}
 	}
 	meta = nil
-	if err := tm.rest(closing != nil, add); err != nil {
+	if err := tm.rest(closing != nil, c.GetForceCreateNewWorkflowTask(), add); err != nil {
 		return nil, nil, err
 	}
 	// An activity whose attempt no worker has yet is canceled in the same
@@ -2392,12 +2452,24 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 	return out, closing, nil
 }
 
+// unhandledRound is the round recorded instead of a closing one when a
+// message waits in the inbox (roundInput.Unhandled): its events, and what
+// the task the server fails then does to updates (taskFailedUpdates).
+type unhandledRound struct {
+	events []*historypb.HistoryEvent
+	u      *roundUpdates
+}
+
 // record writes round k+1 and applies it. A round that closes the run
 // passes how (cl) and the round recorded instead if a message waits in the
-// inbox (unhandled); closed reports which one was recorded. u is what the
-// task did to updates; the unhandled round does nothing to them.
-func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
+// inbox (alt); closed reports which one was recorded. u is what the task
+// did to updates, or what its failure does to them.
+func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, alt *unhandledRound, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
+	var unhandled []*historypb.HistoryEvent
+	if alt != nil {
+		unhandled = alt.events
+	}
 	events, unhandled = withTaskIDs(events), withTaskIDs(unhandled)
 	unstuck, stickyTimeout, attempt, quiet := r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound
 	r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound = false, 0, 0, false
@@ -2419,6 +2491,9 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		in.Close = cl
 		if unhandled != nil {
 			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
+			if alt.u != nil {
+				in.UnhandledUpdates = alt.u.changes
+			}
 		}
 	}
 	if in.Unhandled != nil && r.f.beforeCloseRound != nil {
@@ -2431,7 +2506,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	closed = cl != nil
 	if got.Unhandled {
 		r.log.Info("a message reached the inbox while the task closed the workflow: UNHANDLED_COMMAND")
-		events, sticky, stickyTimeout, closed, u = unhandled, "", 0, false, nil
+		events, sticky, stickyTimeout, closed, u = unhandled, "", 0, false, alt.u
 	}
 	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout, r.bufferedUpTo = k, 0, nil, sticky, stickyTimeout, got.Buffered
 	clear(r.quiet) // what the run took is in the round now
@@ -2442,6 +2517,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	}
 	if u != nil {
 		r.rejectUpdates(u.rejected)
+		r.rejectUpdates(u.aborted)
 	}
 	if closed {
 		r.restedFinal() // a history read finds the close event from now on
@@ -2564,7 +2640,9 @@ func (r *run) replayReceives(n int) error {
 		}
 		if msg != nil && msg.Kind == "update" {
 			// The round's events and rejections say what became of it.
-			r.takeUpdate(*msg)
+			if err := r.takeUpdate(*msg); err != nil {
+				return err
+			}
 		}
 	}
 	r.sinceRound = 0
@@ -2585,6 +2663,7 @@ func (r *run) receive(opts ...romancy.ReceiveOption) (*InboxMessage, bool, error
 	}
 	r.inboxSeq = max(r.inboxSeq, msg.ID)
 	m := msg.Data
+	m.seq = msg.ID
 	return &m, false, nil
 }
 
@@ -2763,8 +2842,7 @@ func (r *run) take(m InboxMessage) ([]*historypb.HistoryEvent, error) {
 	case "terminated":
 		return nil, errTerminated
 	case "update":
-		r.takeUpdate(m) // no event: the next task delivers it as a message
-		return nil, nil
+		return nil, r.takeUpdate(m) // no event: the next task delivers it as a message
 	}
 	return r.inboxEvent(m), nil
 }

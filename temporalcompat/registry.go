@@ -90,6 +90,9 @@ type runRecord struct {
 	RootRunID        string          `json:"root_run_id,omitempty"`
 	// ResetRunID is the run that the last reset of this run created.
 	ResetRunID string `json:"reset_run_id,omitempty"`
+	// NewRunID is the run that this run's close started: continue-as-new,
+	// a retry, the next cron run (updateStage).
+	NewRunID string `json:"new_run_id,omitempty"`
 }
 
 // Status names, as Temporal's visibility spells them.
@@ -275,15 +278,16 @@ func createRun(tx context.Context, st storage.Storage, nr newRun) error {
 	return writeRecord(tx, st, runPath(in.Namespace, in.RunID), rr, 0)
 }
 
-// closeRun marks a run's visibility record closed, in tx.
-func closeRun(tx context.Context, st storage.Storage, ns, runID, status string, at time.Time, historyLength int64) error {
+// closeRun marks a run's visibility record closed, in tx; newRunID is the
+// run the close started, if any.
+func closeRun(tx context.Context, st storage.Storage, ns, runID, status string, at time.Time, historyLength int64, newRunID string) error {
 	path := runPath(ns, runID)
 	rr, version, err := lockRecord[runRecord](tx, st, path)
 	if err != nil || rr == nil {
 		return err
 	}
 	at = at.UTC()
-	rr.Status, rr.CloseTime, rr.HistoryLength = status, &at, historyLength
+	rr.Status, rr.CloseTime, rr.HistoryLength, rr.NewRunID = status, &at, historyLength, newRunID
 	return writeRecord(tx, st, path, rr, version)
 }
 

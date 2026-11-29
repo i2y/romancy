@@ -188,7 +188,6 @@ func TestSrvUpdateWorkflowSdkTerminateWorkflowAfterUpdateAccepted(t *testing.T) 
 }
 
 func TestSrvUpdateWorkflowSdkContinueAsNewAfterUpdateAdmitted(t *testing.T) {
-	t.Skip("temporalcompat: an admitted update makes the continue-as-new workflow task fail before it is carried over")
 	/*
 		Start Workflow and send Update to itself from LA to make sure it is admitted
 		by server while WFT is running. This WFT does CAN. For test simplicity,
@@ -275,7 +274,6 @@ WorkflowExecutionUpdateCompleted`, hist2)
 }
 
 func TestSrvUpdateWorkflowSdkTimeoutWithRetryAfterUpdateAdmitted(t *testing.T) {
-	t.Skip("temporalcompat: an admitted update is not retried on the retry run after workflow timeout")
 	/*
 		Test ensures that admitted Updates are aborted with retriable error
 		when WF times out with retries and carried over to the new run.

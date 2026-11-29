@@ -421,8 +421,10 @@ func TestUpdateAfterWorkerRestart(t *testing.T) {
 }
 
 // TestUpdateAtClose admits an update while the task that completes the
-// workflow is being recorded: the task fails with UNHANDLED_COMMAND, and the
-// next task delivers the update.
+// workflow is being recorded: as on a Temporal server, whose
+// hasBufferedEventsOrMessages counts buffered events only, the workflow
+// completes, and the close aborts the update the worker never saw with
+// AbortedByWorkflowClosingErr.
 func TestUpdateAtClose(t *testing.T) {
 	t.Parallel()
 	e := newCounterEnv(t)
@@ -453,36 +455,20 @@ func TestUpdateAtClose(t *testing.T) {
 		t.Fatalf("the late update was refused: %v", admitErr)
 	}
 	events := collectHistory(t, e.client, id, "")
-	var unhandled int
-	for _, ev := range eventsOf(events, enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED) {
-		if ev.GetWorkflowTaskFailedEventAttributes().GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
-			unhandled++
-		}
+	if n := len(eventsOf(events, enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED)); n != 0 {
+		t.Fatalf("%d workflow tasks failed, want none", n)
 	}
-	if unhandled != 1 {
-		t.Fatalf("%d UNHANDLED_COMMAND failures, want 1", unhandled)
+	if n := len(eventsOf(events, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)); n != 0 {
+		t.Fatalf("%d updates accepted, want none", n)
 	}
-	// The update was delivered: the worker accepted or rejected it, and its
-	// outcome is there for the caller.
 	ctx, cancel := rpcCtx(5 * time.Second)
 	defer cancel()
-	resp, err := e.client.WorkflowService().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+	_, err := e.client.WorkflowService().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
 		Namespace:  temporalcompat.Namespace,
 		UpdateRef:  &updatepb.UpdateRef{WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()}, UpdateId: "late"},
 		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
 	})
-	if err != nil {
-		var nf *serviceerror.NotFound
-		if !errors.As(err, &nf) {
-			t.Fatalf("poll the late update: %v", err)
-		}
-		t.Logf("the late update was rejected (no record left): %v", err)
-		return
-	}
-	t.Logf("late update: stage %s, outcome %v; events %d", resp.GetStage(), resp.GetOutcome(), len(events))
-	if resp.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED {
-		t.Fatalf("late update stage %s", resp.GetStage())
-	}
+	requireNotFoundMessage(t, "poll the late update", err, "workflow update was aborted by closing workflow")
 }
 
 // TestUpdateErrors checks the RPCs' refusals.

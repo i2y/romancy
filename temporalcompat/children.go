@@ -463,7 +463,7 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 		}
 		afterCommit(tx, st, func(context.Context) { f.poke(runID) })
 	}
-	return closeRun(tx, st, ns, runID, statusTerminated, at, historyLength)
+	return closeRun(tx, st, ns, runID, statusTerminated, at, historyLength, "")
 }
 
 // notifyParent tells a run's parent that the run closed, in the transaction

@@ -173,7 +173,7 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 				startResp = &workflowservice.StartWorkflowExecutionResponse{RunId: rec.RunID, Status: statusEnums[rec.Status]}
 				return decodeInto(ur.Outcome, outcome)
 			}
-			has := ur != nil && ur.Stage != updRejected
+			has := ur != nil && !ur.gone()
 			if rec.Open && (has || rec.RequestID == start.GetRequestId() ||
 				start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
 				if err := f.updateBlocked(rec.RunID); err != nil {

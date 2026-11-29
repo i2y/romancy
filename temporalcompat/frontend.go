@@ -233,6 +233,7 @@ type Frontend struct {
 	roundAct       *romancy.Activity[roundInput, Round]
 	transferAct    *romancy.Activity[transferIn, transferOut]
 	parentCloseAct *romancy.Activity[parentCloseIn, struct{}]
+	updAbortAct    *romancy.Activity[updAbortIn, struct{}]
 	// The step of a schedule's instance (schedules.go).
 	schedStepAct *romancy.Activity[schedStepIn, schedStepOut]
 	// The step of a batch job's instance (batch.go). Unlike the other
@@ -385,6 +386,8 @@ func New(app *romancy.App, opts Options) *Frontend {
 	f.transferAct = romancy.DefineActivity("temporal_transfer", f.transfer, romancy.WithRetryPolicy[transferIn, transferOut](kernelRetry))
 	f.parentCloseAct = romancy.DefineActivity("temporal_parent_close", f.parentClose,
 		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry))
+	f.updAbortAct = romancy.DefineActivity("temporal_update_abort", f.abortUpdates,
+		romancy.WithRetryPolicy[updAbortIn, struct{}](kernelRetry))
 	f.schedStepAct = romancy.DefineActivity("temporal_schedule_step", f.scheduleStep,
 		romancy.WithRetryPolicy[schedStepIn, schedStepOut](kernelRetry))
 	f.batchStepAct = romancy.DefineActivity("temporal_batch_step", f.batchStep,

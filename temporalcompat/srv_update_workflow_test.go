@@ -536,7 +536,6 @@ func TestSrvUpdateWorkflowEmptySpeculativeWorkflowTask_Reject(t *testing.T) {
 }
 
 func TestSrvUpdateWorkflowNotEmptySpeculativeWorkflowTask_Reject(t *testing.T) {
-	t.Skip("temporalcompat: rejecting an update on a non-empty speculative workflow task drops the task instead of persisting it")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	tv := testvars.New(s.T())
@@ -983,7 +982,6 @@ func TestSrvUpdateWorkflowWaitAccepted_GotCompleted(t *testing.T) {
 }
 
 func TestSrvUpdateWorkflowSpeculativeWorkflowTask_Fail(t *testing.T) {
-	t.Skip("temporalcompat: a bad update message fails the speculative workflow task but does not abort the admitted update")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	tv := testvars.New(s.T())
