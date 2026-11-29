@@ -417,12 +417,15 @@ func TestActivityByIDNotTaken(t *testing.T) {
 		t.Fatalf("workflow result = %q, %v; want forced", out, err)
 	}
 	requireForcedCompletion(t, collectHistory(t, e.client, run.GetID(), run.GetRunID()), "by-id-operator", 1)
-	poll, cancelPoll := rpcCtx(time.Second)
+	poll, cancelPoll := rpcCtx(2100 * time.Millisecond)
 	defer cancelPoll()
 	task, err := ws.PollActivityTaskQueue(poll, &workflowservice.PollActivityTaskQueueRequest{
 		Namespace: temporalcompat.Namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: unpolledQueue}, Identity: "late-worker",
 	})
-	if err == nil && len(task.GetTaskToken()) > 0 {
+	if err != nil {
+		t.Fatalf("a poll of %s: %v", unpolledQueue, err)
+	}
+	if len(task.GetTaskToken()) > 0 {
 		t.Fatalf("a worker got the attempt the completion by ID took: %s", task.GetActivityId())
 	}
 }

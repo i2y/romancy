@@ -31,15 +31,20 @@ func (h *handWorker) completeSticky(wt *workflowservice.PollWorkflowTaskQueueRes
 	}
 }
 
-// pollNothing polls a queue for a short while and fails if it gets a task.
+// pollNothing polls a queue for the shortest while a Temporal server takes
+// (MinLongPollTimeout, and it answers a second before the deadline) and
+// fails if it gets a task.
 func (h *handWorker) pollNothing(queue string, kind enumspb.TaskQueueKind) {
 	h.t.Helper()
-	ctx, cancel := context.WithTimeout(h.ctx, 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(h.ctx, 2100*time.Millisecond)
 	defer cancel()
 	wt, err := h.ws.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: temporalcompat.Namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: queue, Kind: kind}, Identity: handIdentity,
 	})
-	if err == nil && len(wt.GetTaskToken()) > 0 {
+	if err != nil {
+		h.t.Fatalf("a poll of %s: %v", queue, err)
+	}
+	if len(wt.GetTaskToken()) > 0 {
 		h.t.Fatalf("a poll of %s got a task: %s", queue, compact(wt.GetHistory().GetEvents()))
 	}
 }

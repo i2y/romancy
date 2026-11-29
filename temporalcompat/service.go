@@ -38,7 +38,29 @@ func (s *service) store() storage.Storage { return s.f.app.Storage() }
 
 // --- workers -------------------------------------------------------------------
 
+// longPollWait is how long a long poll waits for a task, as on a Temporal
+// server (common.ValidateLongPollContextTimeout, then the matching
+// service's newChildContext): the poll needs a deadline at least
+// MinLongPollTimeout (2s) away, and it answers empty a second
+// (returnEmptyTaskTimeBudget) before the deadline, so that a task handed
+// over at the last moment still reaches the poller; pollWait at most.
+func longPollWait(ctx context.Context) (time.Duration, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, serviceerror.NewInvalidArgument("Context timeout is not set.")
+	}
+	left := time.Until(deadline)
+	if left < 2*time.Second {
+		return 0, serviceerror.NewFailedPrecondition("Context timeout is too short.")
+	}
+	return min(pollWait, left-time.Second), nil
+}
+
 func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
+	wait, err := longPollWait(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW, req.GetIdentity(), time.Now().UTC())
 	// As on a Temporal server (tqid.NormalizeAndValidate), a poll that
 	// names no kind polls a normal queue.
@@ -46,7 +68,7 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 	if tq.GetKind() == enumspb.TASK_QUEUE_KIND_UNSPECIFIED {
 		tq.Kind = enumspb.TASK_QUEUE_KIND_NORMAL
 	}
-	deadline := time.Now().Add(pollWait)
+	deadline := time.Now().Add(wait)
 	for {
 		it, ok := s.f.wtQueue(tq.GetName()).pop(ctx, time.Until(deadline))
 		if !ok {
@@ -94,8 +116,12 @@ func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowse
 }
 
 func (s *service) PollActivityTaskQueue(ctx context.Context, req *workflowservice.PollActivityTaskQueueRequest) (*workflowservice.PollActivityTaskQueueResponse, error) {
+	wait, err := longPollWait(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY, req.GetIdentity(), time.Now().UTC())
-	deadline := time.Now().Add(pollWait)
+	deadline := time.Now().Add(wait)
 	for {
 		it, ok := s.f.atQueue(req.GetTaskQueue().GetName()).pop(ctx, time.Until(deadline))
 		if !ok {
