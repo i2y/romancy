@@ -425,11 +425,13 @@ func New(app *romancy.App, opts Options) *Frontend {
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))
 	f.transferAct = romancy.DefineActivity("temporal_transfer", f.transfer, romancy.WithRetryPolicy[transferIn, transferOut](kernelRetry))
 	f.parentCloseAct = romancy.DefineActivity("temporal_parent_close", f.parentClose,
-		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry))
+		romancy.WithRetryPolicy[parentCloseIn, struct{}](kernelRetry),
+		romancy.WithTransactional[parentCloseIn, struct{}](false)) // its own transaction, with the child held still
 	f.updAbortAct = romancy.DefineActivity("temporal_update_abort", f.abortUpdates,
 		romancy.WithRetryPolicy[updAbortIn, struct{}](kernelRetry))
 	f.schedStepAct = romancy.DefineActivity("temporal_schedule_step", f.scheduleStep,
-		romancy.WithRetryPolicy[schedStepIn, schedStepOut](kernelRetry))
+		romancy.WithRetryPolicy[schedStepIn, schedStepOut](kernelRetry),
+		romancy.WithTransactional[schedStepIn, schedStepOut](false)) // its own transaction, with a run it terminates held still
 	f.batchStepAct = romancy.DefineActivity("temporal_batch_step", f.batchStep,
 		romancy.WithRetryPolicy[batchStepIn, batchStepOut](kernelRetry),
 		romancy.WithTransactional[batchStepIn, batchStepOut](false))

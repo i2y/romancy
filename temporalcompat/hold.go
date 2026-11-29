@@ -190,6 +190,29 @@ func (fz *frozenRun) heldEvents(tx context.Context, st storage.Storage) (*heldRo
 	return &fz.cur, nil
 }
 
+// holdFirstError fails a transaction that would terminate runID, which a
+// driver of this process runs, without holding it still (askHold): the
+// caller tries again with the run held (withFrozen).
+type holdFirstError struct{ runID string }
+
+func (e *holdFirstError) Error() string {
+	return fmt.Sprintf("temporalcompat: the terminate of run %s holds it still first", e.runID)
+}
+
+// holdAskedKey marks a transaction tried again after a holdFirstError: it
+// does not ask again, held or not.
+type holdAskedKey struct{}
+
+// askHold is the holdFirstError of a terminate of runID in tx, a
+// transaction that may be tried again with the run held: nil when the run
+// is held, a hold was asked already, or no driver here runs it.
+func (f *Frontend) askHold(tx context.Context, runID string) error {
+	if frozenIn(tx, runID) != nil || tx.Value(holdAskedKey{}) != nil || f.local(runID) == nil {
+		return nil
+	}
+	return &holdFirstError{runID: runID}
+}
+
 // openRunID is the ID of the open run exec names, read outside a
 // transaction, for a terminate that holds the run still (withFrozen):
 // empty when there is none.

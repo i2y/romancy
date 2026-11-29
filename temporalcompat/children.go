@@ -375,29 +375,43 @@ type parentCloseIn struct {
 }
 
 // parentClose terminates a child, or asks it to cancel, when the run the
-// parent started is still the first run of the child's open chain.
-func (f *Frontend) parentClose(tx context.Context, in parentCloseIn) (struct{}, error) {
+// parent started is still the first run of the child's open chain. A
+// terminate holds the child's driver still (withFrozen), as a terminate
+// request does: the task in flight and the inputs it took are written
+// before the terminated event, as a Temporal server writes them. The
+// transaction is therefore the activity's own, which is idempotent: a
+// replay finds the child closed.
+func (f *Frontend) parentClose(ctx context.Context, in parentCloseIn) (struct{}, error) {
+	held := ""
+	if enumspb.ParentClosePolicy(in.Policy) == enumspb.PARENT_CLOSE_POLICY_TERMINATE {
+		held = f.openRunID(ctx, &commonpb.WorkflowExecution{WorkflowId: in.WorkflowID})
+	}
+	err := f.withFrozen(ctx, held, func(ctx context.Context) error {
+		return f.inTx(ctx, func(tx context.Context) error { return f.parentCloseIn(tx, in) })
+	})
+	return struct{}{}, abortOn("parent close policy", err)
+}
+
+// parentCloseIn is parentClose's transaction.
+func (f *Frontend) parentCloseIn(tx context.Context, in parentCloseIn) error {
 	st := f.app.Storage()
 	path := wfPath(in.Namespace, in.WorkflowID)
 	rec, version, err := lockRecord[wfRecord](tx, st, path)
-	if err != nil {
-		return struct{}{}, abortOn("parent close policy", err)
-	}
-	if rec == nil || !rec.Open || rec.FirstRunID != in.FirstRunID {
-		return struct{}{}, nil
+	if err != nil || rec == nil || !rec.Open || rec.FirstRunID != in.FirstRunID {
+		return err
 	}
 	switch enumspb.ParentClosePolicy(in.Policy) {
 	case enumspb.PARENT_CLOSE_POLICY_TERMINATE:
 		if err := f.terminateIn(tx, rec, "by parent close policy", identityHistoryService, nil, nil); err != nil {
-			return struct{}{}, abortOn("parent close policy", err)
+			return err
 		}
 		rec.Open, rec.Status = false, statusTerminated
-		err = writeRecord(tx, st, path, rec, version)
+		return writeRecord(tx, st, path, rec, version)
 	case enumspb.PARENT_CLOSE_POLICY_REQUEST_CANCEL:
 		parent := in.Parent
-		err = f.sendIn(tx, rec.RunID, InboxMessage{Kind: "cancel", Identity: identityHistoryService, External: &parent})
+		return f.sendIn(tx, rec.RunID, InboxMessage{Kind: "cancel", Identity: identityHistoryService, External: &parent})
 	}
-	return struct{}{}, abortOn("parent close policy", err)
+	return nil
 }
 
 // terminateIn terminates the current run of a workflow ID whose record tx
@@ -536,7 +550,14 @@ func (r *run) transfer(id int64, afterClose bool) (*historypb.HistoryEvent, erro
 	if root := r.attrs.GetRootWorkflowExecution(); root.GetWorkflowId() != "" {
 		in.Root = &execRef{WorkflowID: root.GetWorkflowId(), RunID: root.GetRunId()}
 	}
-	res, err := r.f.transferAct.Execute(r.ctx, in, romancy.WithActivityID(transferID(id)))
+	act := r.ctx
+	if c != nil {
+		if fz := r.freezeForChild(initiated, id); fz != nil {
+			defer fz.end()
+			act = r.ctx.WithContext(context.WithValue(r.ctx.Context(), frozenKey{}, fz))
+		}
+	}
+	res, err := r.f.transferAct.Execute(act, in, romancy.WithActivityID(transferID(id)))
 	if err != nil {
 		return nil, err
 	}
@@ -599,6 +620,31 @@ func (r *run) closeSteps() error {
 		r.log.Info("parent close policy applied", "child", c.attrs.GetWorkflowId(), "policy", policy.String())
 	}
 	return nil
+}
+
+// freezeForChild holds still the run a child's start terminates (the open
+// run of the child's workflow ID, when the start's reuse policy is
+// TERMINATE_IF_RUNNING), as a start request that terminates a run does
+// (withFrozen), unless the transfer is recorded (a replay) or that run is
+// this one. The transfer's transaction cannot be tried again with a new
+// snapshot: it writes the one it has, stale or not (frozenRun.last).
+func (r *run) freezeForChild(initiated *historypb.HistoryEvent, id int64) *frozenRun {
+	a := initiated.GetStartChildWorkflowExecutionInitiatedEventAttributes()
+	if a.GetWorkflowIdReusePolicy() != enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING { //nolint:staticcheck // deprecated, still sent by older clients
+		return nil
+	}
+	if _, recorded := r.ctx.GetCachedResult(transferID(id)); recorded {
+		return nil
+	}
+	runID := r.f.openRunID(r.ctx.Context(), &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId()})
+	if runID == "" || runID == r.runID {
+		return nil
+	}
+	fz := r.f.freezeRun(r.ctx.Context(), runID)
+	if fz != nil {
+		fz.last = true
+	}
+	return fz
 }
 
 // childEvent is the event of a child's close message, or nil when the run

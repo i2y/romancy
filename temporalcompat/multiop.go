@@ -160,58 +160,62 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 	var sent *sentMessage
 	var startResp *workflowservice.StartWorkflowExecutionResponse
 	var outcome *updatepb.Outcome // the update had completed
-	err := f.inTx(ctx, func(tx context.Context) error {
-		res, sent, startResp, outcome = startResult{}, nil, nil, nil
-		rec, _, err := lockRecord[wfRecord](tx, st, wfPath(ns, wfID))
-		if err != nil {
-			return err
-		}
-		if rec != nil {
-			ur, version, err := readUpdate(tx, st, updPath(ns, rec.RunID, id))
+	// A start that terminates the open run holds its driver still, as
+	// StartWorkflowExecution does.
+	err := f.withFrozen(ctx, f.terminatedByStart(ctx, start), func(ctx context.Context) error {
+		return f.inTx(ctx, func(tx context.Context) error {
+			res, sent, startResp, outcome = startResult{}, nil, nil, nil
+			rec, _, err := lockRecord[wfRecord](tx, st, wfPath(ns, wfID))
 			if err != nil {
 				return err
 			}
-			if ur != nil && ur.Stage == updCompleted {
-				outcome = &updatepb.Outcome{}
-				startResp = &workflowservice.StartWorkflowExecutionResponse{RunId: rec.RunID, Status: statusEnums[rec.Status]}
-				return decodeInto(ur.Outcome, outcome)
-			}
-			has := ur != nil && !ur.gone()
-			if rec.Open && (has || rec.RequestID == start.GetRequestId() ||
-				start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
-				if err := f.updateBlocked(rec.RunID); err != nil {
-					return &updateOpError{err}
+			if rec != nil {
+				ur, version, err := readUpdate(tx, st, updPath(ns, rec.RunID, id))
+				if err != nil {
+					return err
 				}
-				if !has {
-					if err := f.checkUpdateLimits(tx, ns, rec.RunID, upd.GetRequest()); err != nil {
+				if ur != nil && ur.Stage == updCompleted {
+					outcome = &updatepb.Outcome{}
+					startResp = &workflowservice.StartWorkflowExecutionResponse{RunId: rec.RunID, Status: statusEnums[rec.Status]}
+					return decodeInto(ur.Outcome, outcome)
+				}
+				has := ur != nil && !ur.gone()
+				if rec.Open && (has || rec.RequestID == start.GetRequestId() ||
+					start.GetWorkflowIdConflictPolicy() == enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING) {
+					if err := f.updateBlocked(rec.RunID); err != nil {
 						return &updateOpError{err}
 					}
-					if sent, err = admitIn(tx, st, ns, rec.RunID, upd.GetRequest(), version); err != nil {
-						return &updateOpError{err}
+					if !has {
+						if err := f.checkUpdateLimits(tx, ns, rec.RunID, upd.GetRequest()); err != nil {
+							return &updateOpError{err}
+						}
+						if sent, err = admitIn(tx, st, ns, rec.RunID, upd.GetRequest(), version); err != nil {
+							return &updateOpError{err}
+						}
 					}
+					// No namespace in this link, as on a Temporal server.
+					startResp = &workflowservice.StartWorkflowExecutionResponse{
+						RunId: rec.RunID, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, Link: startedEventLink("", wfID, rec.RunID),
+					}
+					return nil
 				}
-				// No namespace in this link, as on a Temporal server.
-				startResp = &workflowservice.StartWorkflowExecutionResponse{
-					RunId: rec.RunID, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, Link: startedEventLink("", wfID, rec.RunID),
-				}
-				return nil
 			}
-		}
-		if res, err = f.startIn(tx, start, nil, nil, ""); err != nil {
-			return &startOpError{err}
-		}
-		if res.outcome != "" {
-			// As a Temporal server's startAndUpdateWorkflow: the update
-			// went to no run; the client tries both again.
-			return &startOpError{serviceerror.NewUnavailablef("Workflow was not started: %v", res.outcome)}
-		}
-		if sent, err = admitIn(tx, st, ns, res.runID, upd.GetRequest(), 0); err != nil {
-			return &updateOpError{err}
-		}
-		startResp = &workflowservice.StartWorkflowExecutionResponse{
-			RunId: res.runID, Started: true, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, Link: startedEventLink(ns, wfID, res.runID),
-		}
-		return nil
+			if res, err = f.startIn(tx, start, nil, nil, ""); err != nil {
+				return &startOpError{err}
+			}
+			if res.outcome != "" {
+				// As a Temporal server's startAndUpdateWorkflow: the update
+				// went to no run; the client tries both again.
+				return &startOpError{serviceerror.NewUnavailablef("Workflow was not started: %v", res.outcome)}
+			}
+			if sent, err = admitIn(tx, st, ns, res.runID, upd.GetRequest(), 0); err != nil {
+				return &updateOpError{err}
+			}
+			startResp = &workflowservice.StartWorkflowExecutionResponse{
+				RunId: res.runID, Started: true, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, Link: startedEventLink(ns, wfID, res.runID),
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		var ue *updateOpError

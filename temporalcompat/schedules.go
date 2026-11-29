@@ -257,46 +257,72 @@ func (f *Frontend) scheduleLoop(ctx *romancy.WorkflowContext, in schedIn) error 
 }
 
 // scheduleStep is the body of a schedule workflow's step
-// (Frontend.schedStepAct), in the activity's transaction: one turn of a
-// server's scheduler loop.
+// (Frontend.schedStepAct): one turn of a server's scheduler loop, in a
+// transaction of its own. A terminate of a run whose driver is here holds
+// the driver still (withFrozen), as a terminate request does: the
+// transaction asks for it with a holdFirstError, and is tried again with
+// the run held. A replay of a step whose result was not recorded does
+// what is due then.
 func (f *Frontend) scheduleStep(ctx context.Context, in schedStepIn) (schedStepOut, error) {
-	abort := func(err error) error { return abortOn("schedule step", err) }
+	var out schedStepOut
+	held := ""
+	for {
+		err := f.withFrozen(ctx, held, func(ctx context.Context) error {
+			return f.inTx(ctx, func(tx context.Context) (err error) {
+				if held != "" {
+					tx = context.WithValue(tx, holdAskedKey{}, true)
+				}
+				out, err = f.scheduleStepIn(tx, in)
+				return err
+			})
+		})
+		var hf *holdFirstError
+		if held == "" && errors.As(err, &hf) {
+			held = hf.runID
+			continue
+		}
+		return out, abortOn("schedule step", err)
+	}
+}
+
+// scheduleStepIn is scheduleStep's transaction.
+func (f *Frontend) scheduleStepIn(tx context.Context, in schedStepIn) (schedStepOut, error) {
 	st := f.app.Storage()
 	path := schedPath(in.Namespace, in.ScheduleID)
-	rec, version, err := lockRecord[schedRecord](ctx, st, path)
+	rec, version, err := lockRecord[schedRecord](tx, st, path)
 	if err != nil {
-		return schedStepOut{}, abort(err)
+		return schedStepOut{}, err
 	}
 	now := f.scheduleNow()
 	if rec == nil || rec.InstanceID != in.InstanceID {
 		return schedStepOut{Done: true, Now: now}, nil
 	}
 	s := rec.State
-	if err := f.refreshSchedule(ctx, s); err != nil {
-		return schedStepOut{}, abort(err)
+	if err := f.refreshSchedule(tx, s); err != nil {
+		return schedStepOut{}, err
 	}
 	next := s.Advance(now)
 	s.ProcessBackfills()
-	if err := f.scheduleActions(ctx, rec, now); err != nil {
-		return schedStepOut{}, abort(err)
+	if err := f.scheduleActions(tx, rec, now); err != nil {
+		return schedStepOut{}, err
 	}
 	if exp := s.RetentionExpiration(next); !exp.IsZero() && !exp.After(now) {
 		// Nothing more to do since its retention began: the schedule ends,
 		// as a server's scheduler workflow does.
-		if err := st.FSDelete(ctx, path, version); err != nil {
-			return schedStepOut{}, abort(err)
+		if err := st.FSDelete(tx, path, version); err != nil {
+			return schedStepOut{}, err
 		}
-		afterCommit(ctx, st, func(context.Context) {
+		afterCommit(tx, st, func(context.Context) {
 			f.armScheduleTimer(in.InstanceID, time.Time{})
 			f.log.Info("schedule ended by retention", "schedule", in.ScheduleID, "instance", in.InstanceID)
 		})
 		return schedStepOut{Done: true, Now: now}, nil
 	}
-	if err := writeRecord(ctx, st, path, rec, version); err != nil {
-		return schedStepOut{}, abort(err)
+	if err := writeRecord(tx, st, path, rec, version); err != nil {
+		return schedStepOut{}, err
 	}
 	wake := s.NextWakeup(now, next)
-	afterCommit(ctx, st, func(context.Context) { f.armScheduleTimer(in.InstanceID, wake) })
+	afterCommit(tx, st, func(context.Context) { f.armScheduleTimer(in.InstanceID, wake) })
 	return schedStepOut{Now: now, Wake: wake}, nil
 }
 
@@ -446,6 +472,9 @@ func (f *Frontend) terminateChain(tx context.Context, exec *commonpb.WorkflowExe
 	path := wfPath(f.opts.Namespace, exec.GetWorkflowId())
 	rec, version, err := lockRecord[wfRecord](tx, st, path)
 	if err != nil || rec == nil || !rec.Open || rec.FirstRunID != exec.GetRunId() {
+		return err
+	}
+	if err := f.askHold(tx, rec.RunID); err != nil {
 		return err
 	}
 	if err := f.terminateIn(tx, rec, "terminated by schedule overlap policy", identity, nil, nil); err != nil {
