@@ -431,19 +431,29 @@ type ChannelManager interface {
 	// DeliverChannelMessage delivers a message to a waiting subscriber (records in history).
 	DeliverChannelMessage(ctx context.Context, instanceID string, message *ChannelMessage) error
 
-	// DeliverChannelMessageWithLock delivers a message using Lock-First pattern.
-	// This is used for load balancing in multi-worker environments:
+	// DeliverChannelMessageWithLock delivers a message to instanceID while it
+	// waits on channelName, using the Lock-First pattern. This is used for
+	// load balancing in multi-worker environments:
 	// 1. Try to acquire lock on the target instance
 	// 2. If lock fails, return (nil, nil) - another worker will handle it
-	// 3. Record message in history
-	// 4. Update status to 'running'
-	// 5. Release lock
-	// Returns the delivery info if successful, nil if lock was not acquired.
+	// 3. Pick the oldest message the instance may receive now on the
+	//    channels its wait is on (a WaitEvent waits on two): the first
+	//    after its cursor (broadcast, direct), or the first it can claim
+	//    (competing)
+	// 4. Record that message in history
+	// 5. Update status to 'running'
+	// 6. Release lock
+	// trigger is the message whose publish prompted the delivery. It is not
+	// necessarily the one delivered: the wakes of two publishes run in
+	// either order, and delivering the later message first would move the
+	// cursor past the earlier one. Returns the delivery info if successful,
+	// nil if the lock was not acquired, the instance does not wait on
+	// channelName, or there is nothing to deliver.
 	DeliverChannelMessageWithLock(
 		ctx context.Context,
 		instanceID string,
 		channelName string,
-		message *ChannelMessage,
+		trigger *ChannelMessage,
 		workerID string,
 		lockTimeoutSec int,
 	) (*ChannelDeliveryResult, error)

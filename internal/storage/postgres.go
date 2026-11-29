@@ -1863,13 +1863,15 @@ func (s *PostgresStorage) DeliverChannelMessage(ctx context.Context, instanceID 
 	return s.ClearChannelWaitingState(ctx, instanceID, message.Channel)
 }
 
-// DeliverChannelMessageWithLock delivers a message using Lock-First pattern.
-// Returns nil result if lock could not be acquired (another worker will handle it).
+// DeliverChannelMessageWithLock delivers to a waiting subscriber the oldest
+// message it may receive now (nextDelivery), using the Lock-First pattern.
+// Returns nil result if lock could not be acquired (another worker will
+// handle it) or there is nothing to deliver.
 func (s *PostgresStorage) DeliverChannelMessageWithLock(
 	ctx context.Context,
 	instanceID string,
 	channelName string,
-	message *ChannelMessage,
+	trigger *ChannelMessage,
 	workerID string,
 	lockTimeoutSec int,
 ) (*ChannelDeliveryResult, error) {
@@ -1882,7 +1884,7 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, message, workerID, lockTimeoutSec)
+		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, trigger, workerID, lockTimeoutSec)
 		if err != nil || res == nil {
 			_ = s.RollbackTransaction(txCtx)
 			return res, err
@@ -1915,17 +1917,17 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 		return nil, fmt.Errorf("failed to get workflow info: %w", err)
 	}
 
-	// Get the activity ID and mode from the subscription (stored when Receive was called)
-	var historyActivityID, subscriptionMode string
+	// Get the activity ID from the subscription (stored when Receive was called)
+	var historyActivityID string
 	err = conn.QueryRowContext(ctx, `
-		SELECT COALESCE(activity_id, ''), mode FROM channel_subscriptions
+		SELECT COALESCE(activity_id, '') FROM channel_subscriptions
 		WHERE instance_id = $1 AND channel = $2
-	`, instanceID, channelName).Scan(&historyActivityID, &subscriptionMode)
+	`, instanceID, channelName).Scan(&historyActivityID)
 	if err != nil && err != sql.ErrNoRows {
 		_ = s.ReleaseLock(ctx, instanceID, workerID)
 		return nil, fmt.Errorf("failed to get subscription info: %w", err)
 	}
-	// Only a subscriber that is waiting on this channel takes the message:
+	// Only a subscriber that is waiting on this channel takes a message:
 	// the history slot it fills is that wait's activity id. Anyone else —
 	// resumed in the meantime, terminated, never waiting — leaves the message
 	// pending for its next Receive instead of having it recorded where no
@@ -1935,22 +1937,26 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 		return nil, nil
 	}
 
-	// For competing mode, claim the message for this instance first so other
-	// competing subscribers cannot also consume it (exactly-once).
-	if subscriptionMode == string(ChannelModeCompeting) {
-		claimed, err := s.ClaimChannelMessage(ctx, message.ID, instanceID)
-		if err != nil {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, fmt.Errorf("failed to claim message: %w", err)
-		}
-		if !claimed {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, nil
-		}
+	// The message to deliver is the oldest the wait may take now, not the
+	// trigger (nextDelivery). A competing one is claimed for this instance
+	// first so other competing subscribers cannot also consume it.
+	subs, err := waitSubscriptions(ctx, conn, s.driver, instanceID, historyActivityID)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, fmt.Errorf("failed to get the wait's subscriptions: %w", err)
+	}
+	message, mode, err := nextDelivery(ctx, s, instanceID, subs)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, err
+	}
+	if message == nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, nil
 	}
 
 	// Step 3: Record message in history using the correct activity ID
-	wrappedJSON := ReceivedMessageRecord(channelName, message)
+	wrappedJSON := ReceivedMessageRecord(message.Channel, message)
 
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO workflow_history (instance_id, activity_id, event_type, event_data, data_type)
@@ -1963,7 +1969,7 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 
 	// Competing mode consumes the message: delete it (cascading the claim)
 	// once history is durable so it cannot be delivered again.
-	if subscriptionMode == string(ChannelModeCompeting) {
+	if mode == ChannelModeCompeting {
 		if _, err := conn.ExecContext(ctx, `DELETE FROM channel_message_claims WHERE message_id = (SELECT message_id FROM channel_messages WHERE id = $1)`, message.ID); err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to delete consumed claim: %w", err)
@@ -1976,13 +1982,13 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 
 	// Step 3.5: Update delivery cursor for broadcast mode
 	// This prevents duplicate message delivery when workflow resumes
-	if subscriptionMode == string(ChannelModeBroadcast) {
+	if mode == ChannelModeBroadcast {
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO channel_delivery_cursors (instance_id, channel, last_delivered_id)
 			VALUES ($1, $2, $3)
 			ON CONFLICT (instance_id, channel)
 			DO UPDATE SET last_delivered_id = EXCLUDED.last_delivered_id, updated_at = NOW()
-		`, instanceID, channelName, message.ID)
+		`, instanceID, message.Channel, message.ID)
 		if err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to update delivery cursor: %w", err)
@@ -2023,6 +2029,8 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 		InstanceID:   instanceID,
 		WorkflowName: workflowName,
 		ActivityID:   historyActivityID,
+		Channel:      message.Channel,
+		MessageID:    message.ID,
 	}, nil
 }
 

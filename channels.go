@@ -559,13 +559,17 @@ func publishAndWake(ctx *WorkflowContext, s storage.Storage, channel string, pay
 	return nil
 }
 
-// wakeWaitingSubscribers delivers a message to waiting subscribers using Lock-First pattern.
+// wakeWaitingSubscribers wakes the subscribers waiting on a published
+// message's channel using Lock-First pattern.
 // This enables load balancing in multi-worker environments:
 // 1. For each waiting subscriber, try to acquire lock
 // 2. If lock acquired: record history, set status='running', release lock
 // 3. The runWorkflowResumption task will pick up the workflow
 // For competing mode, only one subscriber is woken up.
 // For broadcast mode, all subscribers are woken up.
+// Each delivery records the oldest message its subscriber may receive now,
+// which need not be this one: the wakes of two publishes run in either
+// order, each after its own commit.
 // Note: SendTo uses dynamic channel names (e.g., "channel:instance_id") to ensure
 // only the target instance receives the message, so no filtering is needed here.
 func wakeWaitingSubscribers(ctx *WorkflowContext, s storage.Storage, message *storage.ChannelMessage) {

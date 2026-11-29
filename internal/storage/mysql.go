@@ -1945,13 +1945,15 @@ func (s *MySQLStorage) DeliverChannelMessage(ctx context.Context, instanceID str
 	return s.ClearChannelWaitingState(ctx, instanceID, message.Channel)
 }
 
-// DeliverChannelMessageWithLock delivers a message using Lock-First pattern.
-// Returns nil result if lock could not be acquired (another worker will handle it).
+// DeliverChannelMessageWithLock delivers to a waiting subscriber the oldest
+// message it may receive now (nextDelivery), using the Lock-First pattern.
+// Returns nil result if lock could not be acquired (another worker will
+// handle it) or there is nothing to deliver.
 func (s *MySQLStorage) DeliverChannelMessageWithLock(
 	ctx context.Context,
 	instanceID string,
 	channelName string,
-	message *ChannelMessage,
+	trigger *ChannelMessage,
 	workerID string,
 	lockTimeoutSec int,
 ) (*ChannelDeliveryResult, error) {
@@ -1964,7 +1966,7 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, message, workerID, lockTimeoutSec)
+		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, trigger, workerID, lockTimeoutSec)
 		if err != nil || res == nil {
 			_ = s.RollbackTransaction(txCtx)
 			var myErr *mysql.MySQLError
@@ -2003,17 +2005,17 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 		return nil, fmt.Errorf("failed to get workflow info: %w", err)
 	}
 
-	// Step 3: Get the activity_id and mode from the subscription for replay matching
-	var activityID, subscriptionMode string
+	// Step 3: Get the activity_id from the subscription for replay matching
+	var activityID string
 	err = conn.QueryRowContext(ctx, `
-		SELECT COALESCE(activity_id, ''), mode FROM channel_subscriptions
+		SELECT COALESCE(activity_id, '') FROM channel_subscriptions
 		WHERE instance_id = ? AND channel = ?
-	`, instanceID, channelName).Scan(&activityID, &subscriptionMode)
+	`, instanceID, channelName).Scan(&activityID)
 	if err != nil && err != sql.ErrNoRows {
 		_ = s.ReleaseLock(ctx, instanceID, workerID)
 		return nil, fmt.Errorf("failed to get subscription info: %w", err)
 	}
-	// Only a subscriber that is waiting on this channel takes the message:
+	// Only a subscriber that is waiting on this channel takes a message:
 	// the history slot it fills is that wait's activity id. Anyone else —
 	// resumed in the meantime, terminated, never waiting — leaves the message
 	// pending for its next Receive instead of having it recorded where no
@@ -2023,22 +2025,26 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 		return nil, nil
 	}
 
-	// Step 3.5: For competing mode, claim the message for this instance first
-	// so other competing subscribers cannot also consume it (exactly-once).
-	if subscriptionMode == string(ChannelModeCompeting) {
-		claimed, err := s.ClaimChannelMessage(ctx, message.ID, instanceID)
-		if err != nil {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, fmt.Errorf("failed to claim message: %w", err)
-		}
-		if !claimed {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, nil
-		}
+	// Step 3.5: The message to deliver is the oldest the wait may take now,
+	// not the trigger (nextDelivery). A competing one is claimed for this
+	// instance first so other competing subscribers cannot also consume it.
+	subs, err := waitSubscriptions(ctx, conn, s.driver, instanceID, activityID)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, fmt.Errorf("failed to get the wait's subscriptions: %w", err)
+	}
+	message, mode, err := nextDelivery(ctx, s, instanceID, subs)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, err
+	}
+	if message == nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, nil
 	}
 
 	// Step 4: Record message in history using the activity_id from subscription
-	wrappedJSON := ReceivedMessageRecord(channelName, message)
+	wrappedJSON := ReceivedMessageRecord(message.Channel, message)
 
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO workflow_history (instance_id, activity_id, event_type, event_data, data_type)
@@ -2051,7 +2057,7 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 
 	// Competing mode consumes the message: delete it (cascading the claim)
 	// once history is durable so it cannot be delivered again.
-	if subscriptionMode == string(ChannelModeCompeting) {
+	if mode == ChannelModeCompeting {
 		if _, err := conn.ExecContext(ctx, `DELETE FROM channel_message_claims WHERE message_id = (SELECT message_id FROM channel_messages WHERE id = ?)`, message.ID); err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to delete consumed claim: %w", err)
@@ -2064,12 +2070,12 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 
 	// Step 4.5: Update delivery cursor for broadcast mode
 	// This prevents duplicate message delivery when workflow resumes
-	if subscriptionMode == string(ChannelModeBroadcast) {
+	if mode == ChannelModeBroadcast {
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO channel_delivery_cursors (instance_id, channel, last_delivered_id)
 			VALUES (?, ?, ?)
 			ON DUPLICATE KEY UPDATE last_delivered_id = VALUES(last_delivered_id), updated_at = NOW()
-		`, instanceID, channelName, message.ID)
+		`, instanceID, message.Channel, message.ID)
 		if err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to update delivery cursor: %w", err)
@@ -2101,6 +2107,8 @@ func (s *MySQLStorage) DeliverChannelMessageWithLock(
 		InstanceID:   instanceID,
 		WorkflowName: workflowName,
 		ActivityID:   activityID,
+		Channel:      message.Channel,
+		MessageID:    message.ID,
 	}, nil
 }
 

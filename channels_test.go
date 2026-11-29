@@ -481,3 +481,51 @@ func TestReceive_CachedGenericError(t *testing.T) {
 	assert.Nil(t, result)
 	assert.Equal(t, cachedErr, err)
 }
+
+// The wakes of two publishes run after their commits, in either order. When
+// the wake of the later message runs first, the waiting workflow still gets
+// each message once and in order: a delivery hands it the oldest message it
+// has not received, and the wake of the earlier message, coming once the
+// workflow waits again, finds nothing new to deliver.
+func TestChannelWake_LaterMessageWokenFirst(t *testing.T) {
+	for _, mode := range []ChannelMode{ModeBroadcast, ModeDirect} {
+		t.Run(string(mode), func(t *testing.T) {
+			wf := DefineWorkflow("wake_order_"+string(mode), func(ctx *WorkflowContext, channel string) ([]int, error) {
+				if err := Subscribe(ctx, channel, mode); err != nil {
+					return nil, err
+				}
+				var got []int
+				for range 3 {
+					msg, err := Receive[int](ctx, channel)
+					if err != nil {
+						return nil, err
+					}
+					got = append(got, msg.Data)
+				}
+				return got, nil
+			})
+			app := startTargetedTestApp(t, func(app *App) { RegisterWorkflow(app, wf) })
+			ctx := context.Background()
+			channel := "wake.order." + string(mode)
+			id, err := StartWorkflow(ctx, app, wf, channel)
+			require.NoError(t, err)
+			requireStatus(t, app, id, storage.StatusWaitingForMessage)
+
+			stored := channel
+			if mode == ModeDirect {
+				stored = channel + ":" + id // where SendTo stores the messages
+			}
+			publish := func(n int) *storage.ChannelMessage {
+				message, err := messagePayload{data: mustMarshal(n)}.publish(ctx, app.storage, stored, nil)
+				require.NoError(t, err)
+				return message
+			}
+			m1, m2 := publish(1), publish(2)
+			app.wakeWaitingChannelSubscribers(ctx, m2)
+			requireStatus(t, app, id, storage.StatusWaitingForMessage)
+			app.wakeWaitingChannelSubscribers(ctx, m1)
+			app.wakeWaitingChannelSubscribers(ctx, publish(3))
+			require.Equal(t, []int{1, 2, 3}, resultOf(t, app, id))
+		})
+	}
+}
