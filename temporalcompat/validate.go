@@ -111,15 +111,14 @@ func validatePartition(tq *taskqueuepb.TaskQueue, root bool) error {
 // partitionOf is the server's tqid parseRpcName: the task queue a
 // partition's name belongs to, and the partition's number (0 for the
 // root partition, whose name is the task queue's).
-func partitionOf(name string) (string, int, error) {
-	base, n := name, 0
+func partitionOf(name string) (base string, n int, err error) {
+	base = name
 	if strings.HasPrefix(name, reservedTaskQueuePrefix) {
 		off := strings.LastIndex(name, "/")
 		if off <= len(reservedTaskQueuePrefix) {
 			return "", 0, serviceerror.NewInvalidArgument("invalid task queue partition name " + name)
 		}
 		base = name[len(reservedTaskQueuePrefix):off]
-		var err error
 		if n, err = strconv.Atoi(name[off+1:]); err != nil || n <= 0 {
 			return "", 0, serviceerror.NewInvalidArgument("invalid task queue partition name " + name)
 		}
