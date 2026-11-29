@@ -506,6 +506,7 @@ var dynamicconfig = srvDynamicConfigShim{
 	WorkflowExecutionMaxInFlightUpdatePayloads:                    srvDynamicConfigSetting{"WorkflowExecutionMaxInFlightUpdatePayloads"},
 	WorkflowExecutionMaxTotalUpdates:                              srvDynamicConfigSetting{"WorkflowExecutionMaxTotalUpdates"},
 	WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold: srvDynamicConfigSetting{"WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold"},
+	HistorySizeSuggestContinueAsNew:                               srvDynamicConfigSetting{"HistorySizeSuggestContinueAsNew"},
 }
 
 type srvDynamicConfigShim struct {
@@ -516,6 +517,7 @@ type srvDynamicConfigShim struct {
 	WorkflowExecutionMaxInFlightUpdatePayloads                    srvDynamicConfigSetting
 	WorkflowExecutionMaxTotalUpdates                              srvDynamicConfigSetting
 	WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold srvDynamicConfigSetting
+	HistorySizeSuggestContinueAsNew                               srvDynamicConfigSetting
 }
 
 var worker_versioning = srvWorkerVersioningShim{UnversionedSearchAttribute: "unversioned"}
@@ -766,6 +768,10 @@ func (s *srvSuite) OverrideDynamicConfig(setting srvDynamicConfigSetting, value 
 		share, ok := value.(float64)
 		require.True(s.t, ok, "WorkflowExecutionMaxTotalUpdatesSuggestContinueAsNewThreshold takes a float64")
 		return temporalcompat.SetMaxTotalUpdatesSuggestContinueAsNew(s.env.frontend, share)
+	case dynamicconfig.HistorySizeSuggestContinueAsNew.name:
+		n, ok := value.(int)
+		require.True(s.t, ok, "HistorySizeSuggestContinueAsNew takes an int")
+		return temporalcompat.SetHistorySizeSuggestContinueAsNew(s.env.frontend, int64(n))
 	}
 	return func() {}
 }

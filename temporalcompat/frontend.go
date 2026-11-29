@@ -268,6 +268,9 @@ type Frontend struct {
 	maxTotalUpdates     atomic.Int64
 	maxUpdatePayloads   atomic.Int64
 	suggestUpdatesShare atomic.Uint64
+	// suggestSize is Options.HistorySizeSuggestContinueAsNew; tests change
+	// it.
+	suggestSize atomic.Int64
 	// requestIDRefLinks is Options.EnableRequestIdRefLinks; tests change
 	// it.
 	requestIDRefLinks atomic.Bool
@@ -428,6 +431,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 	f.maxTotalUpdates.Store(int64(cmp.Or(opts.MaxTotalUpdates, 2000)))
 	f.maxUpdatePayloads.Store(int64(cmp.Or(opts.MaxInFlightUpdatePayloads, 20*1024*1024)))
 	f.suggestUpdatesShare.Store(math.Float64bits(cmp.Or(opts.MaxTotalUpdatesSuggestContinueAsNew, 0.9)))
+	f.suggestSize.Store(opts.HistorySizeSuggestContinueAsNew)
 	f.schedRecurAfter.Store(scheduleRecurAfter)
 	f.schedRecurMax.Store(scheduleRecurMax)
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))

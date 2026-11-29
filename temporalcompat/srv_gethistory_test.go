@@ -631,7 +631,6 @@ func TestSrvRawHistoryClientGetHistoryReverse(t *testing.T) {
 }
 
 func TestSrvRawHistoryClientGetHistoryReverse_MultipleBranches(t *testing.T) {
-	t.Skip("not supported: ResetWorkflowExecution")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

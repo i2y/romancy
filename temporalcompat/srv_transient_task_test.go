@@ -108,7 +108,6 @@ func TestSrvTransientTaskTransientWorkflowTaskTimeout(t *testing.T) {
 }
 
 func TestSrvTransientTaskTransientWorkflowTaskHistorySize(t *testing.T) {
-	t.Skip("not supported: changing HistorySizeSuggestContinueAsNew mid-test")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 
@@ -138,6 +137,9 @@ func TestSrvTransientTaskTransientWorkflowTaskHistorySize(t *testing.T) {
 		WorkflowId: id,
 		RunId:      we.RunId,
 	}
+
+	// start with 2mb limit
+	s.OverrideDynamicConfig(dynamicconfig.HistorySizeSuggestContinueAsNew, 2*1024*1024)
 
 	// workflow logic
 	stage := 0
@@ -252,6 +254,10 @@ func TestSrvTransientTaskTransientWorkflowTaskHistorySize(t *testing.T) {
 	_, err = poller.PollAndProcessWorkflowTask(testcore.WithNoDumpCommands)
 	s.Logger.Info("PollAndProcessWorkflowTask", tag.Error(err))
 	s.NoError(err)
+
+	// change the dynamic config so that SuggestContinueAsNew should now be false. the current
+	// workflow task should still see true, but the next one will see false.
+	s.OverrideDynamicConfig(dynamicconfig.HistorySizeSuggestContinueAsNew, 8*1024*1024)
 
 	// stage 4
 	_, err = poller.PollAndProcessWorkflowTask(testcore.WithNoDumpCommands)

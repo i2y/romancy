@@ -35,7 +35,7 @@ func TestSrvDescribeTaskQueueNonRoot(t *testing.T) {
 }
 
 func TestSrvDescribeTaskQueueAddNoTasks_ValidateStats(t *testing.T) {
-	t.Skip("temporalcompat: no option for MatchingNumTaskqueueReadPartitions")
+	t.Skip("not supported: worker versioning (deployment versions, partition counts)")
 }
 
 func TestSrvDescribeTaskQueueAddSingleTaskPerVersion_ValidateStats(t *testing.T) {
@@ -43,7 +43,7 @@ func TestSrvDescribeTaskQueueAddSingleTaskPerVersion_ValidateStats(t *testing.T)
 }
 
 func TestSrvDescribeTaskQueueAddMultipleTasks_MultiplePartitions_ValidateStats(t *testing.T) {
-	t.Skip("temporalcompat: no option for MatchingNumTaskqueueReadPartitions")
+	t.Skip("not supported: worker versioning (deployment versions, partition counts)")
 }
 
 func TestSrvDescribeTaskQueueAddSingleTaskPerVersion_SinglePartition_ValidateStats(t *testing.T) {

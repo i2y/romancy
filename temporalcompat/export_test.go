@@ -72,6 +72,14 @@ func SetMaxTotalUpdatesSuggestContinueAsNew(f *Frontend, share float64) func() {
 	return func() { f.suggestUpdatesShare.Store(old) }
 }
 
+// SetHistorySizeSuggestContinueAsNew changes
+// Options.HistorySizeSuggestContinueAsNew, as a Temporal server's dynamic
+// config: the tasks that start from then on use it.
+func SetHistorySizeSuggestContinueAsNew(f *Frontend, n int64) func() {
+	old := f.suggestSize.Swap(n)
+	return func() { f.suggestSize.Store(old) }
+}
+
 // cmpOrOff is a dynamic config's limit as an option: 0 is off (-1).
 func cmpOrOff(n int) int {
 	if n == 0 {

@@ -405,7 +405,7 @@ func eventBytes(e *historypb.HistoryEvent) int64 {
 // frontend's limit. A Temporal server v1.28 gives no reasons
 // (SuggestContinueAsNewReasons).
 func (f *Frontend) suggestContinueAsNew(size, startedID int64) bool {
-	return size >= f.opts.HistorySizeSuggestContinueAsNew || startedID >= f.opts.HistoryCountSuggestContinueAsNew
+	return size >= f.suggestSize.Load() || startedID >= f.opts.HistoryCountSuggestContinueAsNew
 }
 
 // encodeString is the server's payloads.EncodeString: s in a json/plain
