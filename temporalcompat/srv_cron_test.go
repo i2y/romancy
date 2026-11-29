@@ -335,7 +335,6 @@ func TestSrvCronCronWorkflow(t *testing.T) {
 }
 
 func TestSrvCronClientCronWorkflowCompletionStates(t *testing.T) {
-	t.Skip("temporalcompat: the first cron run has Initiator UNSPECIFIED instead of CRON_SCHEDULE")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	// Run a cron workflow that completes in (almost) all the possible ways:

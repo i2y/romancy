@@ -34,24 +34,25 @@ const (
 // next cron run, else nothing. state is the close event's retry state.
 func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *commonpb.Payloads, now time.Time) (next *StartInput, state enumspb.RetryState) {
 	state = enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET
-	if p := r.attrs.GetRetryPolicy(); p != nil && kind != closeCompleted {
-		retried := failure
-		if kind == closeTimedOut { // as the server's NewTimeoutFailure
-			retried = &failurepb.Failure{
-				Message: "workflow timeout",
-				Source:  "Server",
-				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
-					TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
-				}},
-			}
+	if kind == closeTimedOut {
+		// As a Temporal server (executeWorkflowRunTimeoutTask): the retry
+		// and the next cron run both carry NewTimeoutFailure.
+		failure = &failurepb.Failure{
+			Message: "workflow timeout",
+			Source:  "Server",
+			FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
+				TimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+			}},
 		}
+	}
+	if p := r.attrs.GetRetryPolicy(); p != nil && kind != closeCompleted {
 		expiration := executionExpiration(r.in, r.attrs)
 		var wait time.Duration
-		wait, state = workflowRetry(p, retried, r.attrs.GetAttempt(), now, expiration)
+		wait, state = workflowRetry(p, failure, r.attrs.GetAttempt(), now, expiration)
 		if state == enumspb.RETRY_STATE_IN_PROGRESS {
 			attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, r.minBackoff(wait, now))
 			attrs.Attempt = r.attrs.GetAttempt() + 1
-			attrs.ContinuedFailure = retried
+			attrs.ContinuedFailure = failure
 			attrs.LastCompletionResult = r.attrs.GetLastCompletionResult()
 			return r.nextInput(attrs, now), state
 		}

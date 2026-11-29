@@ -209,6 +209,11 @@ func startAttrs(req *workflowservice.StartWorkflowExecutionRequest, runID string
 		LastCompletionResult: req.GetLastCompletionResult(),
 		ContinuedFailure:     req.GetContinuedFailure(),
 	}
+	if req.GetCronSchedule() != "" {
+		// As a Temporal server (CreateHistoryStartWorkflowRequest): the
+		// first run of a cron workflow is the cron schedule's.
+		attrs.Initiator = enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
+	}
 	if exec > 0 {
 		attrs.WorkflowExecutionTimeout = durationpb.New(exec)
 	}
