@@ -1635,12 +1635,26 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	}
 	inline := r.inline
 	r.inline = nil
-	if inline != nil {
+	var eager *eagerClaim
+	if inline == nil && r.k == 0 && r.wtAttempt == 1 && r.in.Reset == nil {
+		eager = r.f.takeEager(r.runID)
+	}
+	switch {
+	case inline != nil:
 		// As on a Temporal server, the task goes to its worker in the
 		// response to the completion of the last one, with the events since
 		// that one's started event: sticky execution is on for it.
 		kind, partial = "inline", !r.f.opts.NoSticky
 		b.started.GetWorkflowTaskStartedEventAttributes().RequestId = inlineRequestID
+	case eager != nil:
+		// The first task of a start that asked for it eagerly goes to the
+		// starter (eagerClaim). A Temporal server starts it in the start's
+		// transaction, with the start's request ID, before any of the run's
+		// history is written: its history size is 0.
+		kind = "eager"
+		a := b.started.GetWorkflowTaskStartedEventAttributes()
+		a.RequestId, a.HistorySizeBytes = eager.requestID, 0
+		a.SuggestContinueAsNew = r.f.suggestContinueAsNew(0, b.started.GetEventId()) || r.manyUpdates()
 	}
 	events := r.taskEvents(it.full, partial)
 	it.resp.History = &historypb.History{Events: events}
@@ -1650,7 +1664,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	// back for another response (rearmWT, rewait).
 	defer r.f.dropWT(it)
 	queue := r.f.wtQueue(q)
-	if inline == nil {
+	if inline == nil && eager == nil {
 		queue.push(it)
 	}
 	defer func() { queue.remove(it) }()
@@ -1792,6 +1806,21 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			r.f.mu.Unlock()
 		}
 		r.answerInline()
+	}
+	if eager != nil {
+		// No input that came since the start goes into the task: on a
+		// Temporal server it came after the task started.
+		err := r.checkRunning()
+		if err == nil {
+			err = r.takeTask(it, b, partial, takeRequest{identity: eager.identity, tq: b.sched.GetWorkflowTaskScheduledEventAttributes().GetTaskQueue()})
+		}
+		if err != nil {
+			r.f.gaveEager(eager, nil)
+			return wtResult{}, it, err
+		}
+		onTaken()
+		r.answered()
+		r.f.gaveEager(eager, it)
 	}
 	if r.k == 0 && takeC != nil {
 		// What came between the run's start and its driver, whose pokes

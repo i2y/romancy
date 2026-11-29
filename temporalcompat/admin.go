@@ -32,6 +32,7 @@ func (s *service) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoR
 			InternalErrorDifferentiation:    true,
 			ActivityFailureIncludeHeartbeat: true,
 			EncodedFailureAttributes:        true,
+			EagerWorkflowStart:              true,
 			SdkMetadata:                     true,
 		},
 	}, nil
@@ -55,7 +56,9 @@ func namespaceDescription(ns string, opts Options) *workflowservice.DescribeName
 			Name: ns, State: enumspb.NAMESPACE_STATE_REGISTERED, Id: namespaceID(ns),
 			// Updates are served. Capabilities that change how the SDK
 			// behaves (polls completing on shutdown) stay off.
-			Capabilities: &namespacepb.NamespaceInfo_Capabilities{SyncUpdate: true, AsyncUpdate: true},
+			Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+				EagerWorkflowStart: opts.EnableEagerWorkflowStart, SyncUpdate: true, AsyncUpdate: true,
+			},
 			// Later servers report these limits; the SDK's worker then
 			// checks its own payloads against them.
 			Limits: &namespacepb.NamespaceInfo_Limits{

@@ -105,7 +105,6 @@ func (h *srvEagerWorkflowHarness) getWorkflowStringResult(workflowID, runID stri
 }
 
 func TestSrvEagerWorkflowEagerWorkflowStart_StartNew(t *testing.T) {
-	t.Skip("temporalcompat: StartWorkflowExecution never returns an eager workflow task")
 	t.Parallel()
 	h := newSrvEagerWorkflowHarness(t)
 	// Add a search attribute to verify that per namespace search attribute mapping is properly applied in the
@@ -131,7 +130,6 @@ func TestSrvEagerWorkflowEagerWorkflowStart_StartNew(t *testing.T) {
 }
 
 func TestSrvEagerWorkflowEagerWorkflowStart_RetryTaskAfterTimeout(t *testing.T) {
-	t.Skip("temporalcompat: StartWorkflowExecution never returns an eager workflow task")
 	t.Parallel()
 	h := newSrvEagerWorkflowHarness(t)
 	response := h.startEagerWorkflow(&workflowservice.StartWorkflowExecutionRequest{
@@ -149,7 +147,6 @@ func TestSrvEagerWorkflowEagerWorkflowStart_RetryTaskAfterTimeout(t *testing.T) 
 }
 
 func TestSrvEagerWorkflowEagerWorkflowStart_RetryStartAfterTimeout(t *testing.T) {
-	t.Skip("temporalcompat: StartWorkflowExecution never returns an eager workflow task")
 	t.Parallel()
 	h := newSrvEagerWorkflowHarness(t)
 	request := &workflowservice.StartWorkflowExecutionRequest{
@@ -175,7 +172,6 @@ func TestSrvEagerWorkflowEagerWorkflowStart_RetryStartAfterTimeout(t *testing.T)
 }
 
 func TestSrvEagerWorkflowEagerWorkflowStart_RetryStartImmediately(t *testing.T) {
-	t.Skip("temporalcompat: StartWorkflowExecution never returns an eager workflow task")
 	t.Parallel()
 	h := newSrvEagerWorkflowHarness(t)
 	request := &workflowservice.StartWorkflowExecutionRequest{RequestId: srvUUID()}
@@ -193,7 +189,6 @@ func TestSrvEagerWorkflowEagerWorkflowStart_RetryStartImmediately(t *testing.T) 
 }
 
 func TestSrvEagerWorkflowEagerWorkflowStart_TerminateDuplicate(t *testing.T) {
-	t.Skip("temporalcompat: StartWorkflowExecution never returns an eager workflow task")
 	t.Parallel()
 	h := newSrvEagerWorkflowHarness(t)
 

@@ -439,17 +439,36 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		return nil, err
 	}
 	var res startResult
+	eager := s.f.eagerStart(req)
+	var claim *eagerClaim // the new run's first task, which its driver takes for this start
 	err = s.f.withFrozen(ctx, s.f.terminatedByStart(ctx, req), func(ctx context.Context) error {
 		return s.f.inTx(ctx, func(tx context.Context) (err error) {
+			s.f.dropEager(claim) // the claim of an attempt that did not commit
+			claim = nil
 			res, err = s.f.startIn(tx, req, nil, nil, "")
+			if err == nil && eager && res.started && res.outcome == "" {
+				claim = s.f.claimEager(res.runID, req)
+			}
 			return err
 		})
 	})
 	if err != nil {
+		s.f.dropEager(claim)
 		return nil, err
 	}
 	s.f.started(res)
-	return s.f.startResponse(req, res), nil
+	resp := s.f.startResponse(req, res)
+	switch {
+	case claim != nil:
+		resp.EagerWorkflowTask = s.f.awaitEager(ctx, claim)
+	case eager && res.started && res.outcome == startDeduped:
+		// A retried request (respondToRetriedRequest).
+		resp.EagerWorkflowTask = s.f.firstTaskAgain(ctx, res.runID)
+	}
+	if resp.EagerWorkflowTask != nil {
+		resp.EagerWorkflowTask = s.f.typedTask(ctx, resp.EagerWorkflowTask)
+	}
+	return resp, nil
 }
 
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {

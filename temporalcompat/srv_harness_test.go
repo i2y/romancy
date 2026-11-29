@@ -608,6 +608,7 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 		// As the server's functional test cluster (testcore's dynamic
 		// config overrides).
 		o.WorkflowTaskHeartbeatTimeout = 5 * time.Second
+		o.EnableEagerWorkflowStart = true
 		for _, q := range allQueues {
 			if q != "" && !slicesContains(o.TaskQueues, q) {
 				o.TaskQueues = append(o.TaskQueues, q)

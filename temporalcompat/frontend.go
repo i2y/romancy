@@ -115,6 +115,14 @@ type Options struct {
 	MaxTotalUpdates                     int
 	MaxInFlightUpdatePayloads           int
 	MaxTotalUpdatesSuggestContinueAsNew float64
+	// EnableEagerWorkflowStart is a Temporal server's
+	// system.enableEagerWorkflowStart, off by default as there: a start
+	// that asks for eager execution (RequestEagerExecution), with no start
+	// delay or cron schedule, gets its run's first workflow task in the
+	// response, started by the starter. GetSystemInfo reports the
+	// capability either way, as a Temporal server does; DescribeNamespace
+	// reports this option.
+	EnableEagerWorkflowStart bool
 	// BlobSizeLimitError and BlobSizeLimitWarn are the per-event blob size
 	// limits in bytes (2 MiB and 512 KiB): a Temporal server's
 	// limit.blobSize.error and limit.blobSize.warn.
@@ -219,12 +227,13 @@ type Frontend struct {
 	// have not closed, from when they start to when their attempts end
 	// (awaitATByID).
 	pendingActs map[actKey]*actState
-	sticky      map[string]stickyInfo // by run ID
-	inflight    map[string]*wtItem    // the workflow task in flight, by run ID
-	runs        map[string]*localRun  // runs this process is running, by run ID
-	upd         updNotifier           // update RPCs waiting for a stage
-	hist        broadcast             // history long polls waiting for a change
-	pollers     pollerTracker         // pollers this process has seen
+	sticky      map[string]stickyInfo  // by run ID
+	inflight    map[string]*wtItem     // the workflow task in flight, by run ID
+	eager       map[string]*eagerClaim // the starts that wait for their run's first task (eagerClaim), by run ID
+	runs        map[string]*localRun   // runs this process is running, by run ID
+	upd         updNotifier            // update RPCs waiting for a stage
+	hist        broadcast              // history long polls waiting for a change
+	pollers     pollerTracker          // pollers this process has seen
 	// queries are the runs' query registries (query.go): the queries that
 	// wait for a workflow task, by run ID, then query ID.
 	queries map[string]map[string]*bufferedQuery
@@ -397,7 +406,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 		app: app, opts: opts, log: opts.Logger,
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{}, pendingActs: map[actKey]*actState{},
-		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
+		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, eager: map[string]*eagerClaim{}, runs: map[string]*localRun{},
 		queries: map[string]map[string]*bufferedQuery{}, schedTimers: map[string]*time.Timer{},
 	}
 	f.reuseInterval.Store(int64(opts.WorkflowIDReuseMinimalInterval))
