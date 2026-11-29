@@ -1,0 +1,229 @@
+//go:build integration
+
+package romancy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/i2y/romancy/internal/storage"
+)
+
+// The core primitives end to end on PostgreSQL and MySQL: the SQLite tests
+// of each feature cover the details, and these check that the drivers carry
+// them.
+func TestIntegration_CorePrimitives(t *testing.T) {
+	backends := []struct {
+		name   string
+		create func(*testing.T, ...Option) (*App, func())
+	}{
+		{"postgres", createTestAppWithPostgres},
+		{"mysql", createTestAppWithMySQL},
+	}
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			// The periodic sweeps are an hour apart, so nothing here waits
+			// for them: timers, receive timeouts and Recur must not need
+			// them, and neither must the other primitives.
+			app, cleanup := b.create(t,
+				WithWorkflowResumptionInterval(20*time.Millisecond),
+				WithRecurCheckInterval(time.Hour),
+				WithMessageCheckInterval(time.Hour),
+				WithEventTimeoutInterval(time.Hour),
+				WithTimerCheckInterval(time.Hour),
+				WithStaleLockInterval(time.Hour),
+			)
+			defer cleanup()
+			ctx := context.Background()
+
+			waiter := DefineWorkflow("it_wait_direct", func(ctx *WorkflowContext, _ string) (string, error) {
+				if err := Subscribe(ctx, "approval", ModeDirect); err != nil {
+					return "", err
+				}
+				msg, err := Receive[string](ctx, "approval")
+				if err != nil {
+					return "", err
+				}
+				return msg.Data, nil
+			})
+			listener := DefineWorkflow("it_wait_broadcast", func(ctx *WorkflowContext, _ string) (string, error) {
+				if err := Subscribe(ctx, "it-news", ModeBroadcast); err != nil {
+					return "", err
+				}
+				msg, err := Receive[string](ctx, "it-news")
+				if err != nil {
+					return "", err
+				}
+				return msg.Data, nil
+			})
+			step := DefineActivity("it_stats_step", func(ctx context.Context, _ string) (string, error) {
+				return "ok", nil
+			})
+			stats := DefineWorkflow("it_history_stats", func(ctx *WorkflowContext, _ string) ([]HistoryStats, error) {
+				first, err := GetHistoryStats(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := step.Execute(ctx, ""); err != nil {
+					return nil, err
+				}
+				second, err := GetHistoryStats(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return []HistoryStats{first, second}, nil
+			})
+			child := DefineWorkflow("it_child", func(ctx *WorkflowContext, in string) (string, error) {
+				if in == "fail" {
+					return "", errors.New("child failed on purpose")
+				}
+				return "child:" + in, nil
+			})
+			parent := DefineWorkflow("it_parent", func(ctx *WorkflowContext, in string) (string, error) {
+				out, err := ExecuteChild(ctx, child, in, WithChildInstanceID("it-child:"+in))
+				if errors.Is(err, ErrChildWorkflowFailed) {
+					var childErr *ChildWorkflowError
+					if errors.As(err, &childErr) {
+						return "failed: " + childErr.Message, nil
+					}
+				}
+				return out, err
+			})
+			blocked := DefineWorkflow("it_blocked_child", func(ctx *WorkflowContext, _ string) (string, error) {
+				if err := Subscribe(ctx, "it-never", ModeBroadcast); err != nil {
+					return "", err
+				}
+				_, err := Receive[string](ctx, "it-never")
+				return "", err
+			})
+			linker := DefineWorkflow("it_linking_parent", func(ctx *WorkflowContext, _ string) (string, error) {
+				if _, err := StartChild(ctx, blocked, "", WithChildInstanceID("it-linked-child")); err != nil {
+					return "", err
+				}
+				if err := Subscribe(ctx, "it-never", ModeBroadcast); err != nil {
+					return "", err
+				}
+				_, err := Receive[string](ctx, "it-never")
+				return "", err
+			})
+			sleeper := DefineWorkflow("it_sleep", func(ctx *WorkflowContext, _ string) (string, error) {
+				if err := Sleep(ctx, 1200*time.Millisecond); err != nil {
+					return "", err
+				}
+				return "awake", nil
+			})
+			timeout := DefineWorkflow("it_receive_timeout", func(ctx *WorkflowContext, _ string) (string, error) {
+				if err := Subscribe(ctx, "it-quiet", ModeBroadcast); err != nil {
+					return "", err
+				}
+				_, err := Receive[string](ctx, "it-quiet", WithReceiveTimeout(time.Second))
+				var timeoutErr *ChannelMessageTimeoutError
+				if errors.As(err, &timeoutErr) {
+					return "timed out", nil
+				}
+				return "", err
+			})
+			counter := DefineWorkflow("it_recur", func(ctx *WorkflowContext, n int) (int, error) {
+				if n < 3 {
+					return Recur(ctx, n+1)
+				}
+				return n, nil
+			})
+			RegisterWorkflow(app, sleeper)
+			RegisterWorkflow(app, timeout)
+			RegisterWorkflow(app, counter)
+			RegisterWorkflow(app, waiter)
+			RegisterWorkflow(app, listener)
+			RegisterWorkflow(app, stats)
+			RegisterWorkflow(app, child)
+			RegisterWorkflow(app, parent)
+			RegisterWorkflow(app, blocked)
+			RegisterWorkflow(app, linker)
+			require.NoError(t, app.Start(ctx))
+
+			output := func(t *testing.T, id string, out any) {
+				t.Helper()
+				require.True(t, waitForStatus(t, ctx, app, id, storage.StatusCompleted, 20*time.Second), "instance %s did not complete", id)
+				inst, err := app.Storage().GetInstance(ctx, id)
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(inst.OutputData, out))
+			}
+
+			t.Run("SendToWorkflow and PublishToChannel", func(t *testing.T) {
+				id, err := StartWorkflow(ctx, app, waiter, "")
+				require.NoError(t, err)
+				require.True(t, waitForStatus(t, ctx, app, id, storage.StatusWaitingForMessage, 20*time.Second))
+				require.NoError(t, SendToWorkflow(ctx, app, id, "approval", "yes"))
+				var got string
+				output(t, id, &got)
+				require.Equal(t, "yes", got)
+
+				id, err = StartWorkflow(ctx, app, listener, "")
+				require.NoError(t, err)
+				require.True(t, waitForStatus(t, ctx, app, id, storage.StatusWaitingForMessage, 20*time.Second))
+				require.NoError(t, PublishToChannel(ctx, app, "it-news", "hello"))
+				output(t, id, &got)
+				require.Equal(t, "hello", got)
+			})
+
+			t.Run("GetHistoryStats", func(t *testing.T) {
+				id, err := StartWorkflow(ctx, app, stats, "")
+				require.NoError(t, err)
+				var got []HistoryStats
+				output(t, id, &got)
+				require.Len(t, got, 2)
+				require.Equal(t, 0, got[0].Events)
+				require.Equal(t, 2, got[1].Events)
+				require.Greater(t, got[1].Bytes, int64(0))
+			})
+
+			t.Run("ExecuteChild", func(t *testing.T) {
+				id, err := StartWorkflow(ctx, app, parent, "x")
+				require.NoError(t, err)
+				var got string
+				output(t, id, &got)
+				require.Equal(t, "child:x", got)
+
+				id, err = StartWorkflow(ctx, app, parent, "fail")
+				require.NoError(t, err)
+				output(t, id, &got)
+				require.Equal(t, "failed: child failed on purpose", got)
+			})
+
+			t.Run("timers, receive timeouts and Recur need no sweep", func(t *testing.T) {
+				started := time.Now()
+				sleepID, err := StartWorkflow(ctx, app, sleeper, "")
+				require.NoError(t, err)
+				timeoutID, err := StartWorkflow(ctx, app, timeout, "")
+				require.NoError(t, err)
+				recurID, err := StartWorkflow(ctx, app, counter, 0)
+				require.NoError(t, err)
+
+				var got string
+				output(t, sleepID, &got)
+				require.Equal(t, "awake", got)
+				output(t, timeoutID, &got)
+				require.Equal(t, "timed out", got)
+				var n int
+				output(t, recurID, &n)
+				require.Equal(t, 3, n)
+				require.GreaterOrEqual(t, time.Since(started), 1200*time.Millisecond)
+				require.Less(t, time.Since(started), 5*time.Second)
+			})
+
+			t.Run("a linked child is cancelled with its parent", func(t *testing.T) {
+				id, err := StartWorkflow(ctx, app, linker, "")
+				require.NoError(t, err)
+				require.True(t, waitForStatus(t, ctx, app, id, storage.StatusWaitingForMessage, 20*time.Second))
+				require.True(t, waitForStatus(t, ctx, app, "it-linked-child", storage.StatusWaitingForMessage, 20*time.Second))
+				require.NoError(t, CancelWorkflow(ctx, app, id, "test"))
+				require.True(t, waitForStatus(t, ctx, app, "it-linked-child", storage.StatusCancelled, 20*time.Second))
+			})
+		})
+	}
+}
