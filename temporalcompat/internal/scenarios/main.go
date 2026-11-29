@@ -1,10 +1,12 @@
-// Command scenarios runs Temporal workflow code on romancy (SQLite) with the
-// official Temporal Go SDK, unmodified: the SDK's client and worker connect
-// to an in-process WorkflowService that romancy serves. With -temporal the
-// same scenarios run against a Temporal server, for comparison.
+// Command scenarios runs Temporal workflow code on romancy with the official
+// Temporal Go SDK, unmodified: the SDK's client and worker connect to an
+// in-process WorkflowService that romancy serves. The database is a SQLite
+// file in the work directory, or with -db an empty PostgreSQL or MySQL
+// database. With -temporal the same scenarios run against a Temporal server,
+// for comparison.
 //
-//	scenarios scenarios [-only s1,s3b] [-dir DIR] [-temporal dev|HOST:PORT]
-//	scenarios worker -db FILE -code v1|v2|v2nover -id NAME [-temporal HOST:PORT]
+//	scenarios scenarios [-only s1,s3b] [-dir DIR] [-db URL] [-temporal dev|HOST:PORT]
+//	scenarios worker -db FILE|URL -code v1|v2|v2nover -id NAME [-temporal HOST:PORT]
 package main
 
 import (
@@ -39,6 +41,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/i2y/romancy"
+	"github.com/i2y/romancy/internal/storage"
 	frontend "github.com/i2y/romancy/temporalcompat"
 	"github.com/i2y/romancy/temporalcompat/internal/scenarios/flows"
 )
@@ -86,7 +89,7 @@ func main() {
 // to a Temporal server.
 func runWorker(args []string) {
 	fs := flag.NewFlagSet("worker", flag.ExitOnError)
-	db := fs.String("db", "", "SQLite file")
+	db := fs.String("db", "", "SQLite file or database URL")
 	code := fs.String("code", "v1", "code version: v1, v2, v2nover")
 	id := fs.String("id", "w1", "worker ID")
 	server := fs.String("temporal", "", "Temporal server host:port (default: romancy in this process)")
@@ -250,8 +253,11 @@ type harness struct {
 // checks of romancy's own state do not apply.
 var onTemporal bool
 
-func newHarness(dir, server, cliDir string) *harness {
-	h := &harness{dir: dir, db: filepath.Join(dir, "spike.db"), actLog: filepath.Join(dir, "activities.log"), ctx: context.Background()}
+func newHarness(dir, server, cliDir, db string) *harness {
+	if db == "" {
+		db = filepath.Join(dir, "spike.db")
+	}
+	h := &harness{dir: dir, db: db, actLog: filepath.Join(dir, "activities.log"), ctx: context.Background()}
 	copts := client.Options{Identity: "harness", Logger: tlog.NewStructuredLogger(slog.Default())}
 	switch server {
 	case "":
@@ -421,8 +427,9 @@ func (h *harness) rounds(id string) int {
 		return 0
 	}
 	var n int
-	_ = h.app.Storage().DB().QueryRowContext(h.ctx,
-		`SELECT COUNT(*) FROM workflow_history WHERE instance_id = ? AND activity_id LIKE 'round:%'`, runID).Scan(&n)
+	st := h.app.Storage()
+	_ = st.DB().QueryRowContext(h.ctx, storage.Rebind(st,
+		`SELECT COUNT(*) FROM workflow_history WHERE instance_id = ? AND activity_id LIKE 'round:%'`), runID).Scan(&n)
 	return n
 }
 
@@ -721,6 +728,7 @@ func runScenarios(args []string) {
 	only := fs.String("only", "", "comma-separated scenario names")
 	server := fs.String("temporal", "", `run against a Temporal server: "dev" (the CLI's dev server) or host:port`)
 	cliDir := fs.String("cli-dir", ".temporal-cli", "where the testsuite downloads the Temporal CLI for -temporal dev")
+	db := fs.String("db", "", "database of the harness and the workers, an empty one (default: spike.db in the work directory)")
 	_ = fs.Parse(args)
 	if *dir == "" {
 		*dir = filepath.Join("runs", time.Now().Format("20060102-150405"))
@@ -735,7 +743,7 @@ func runScenarios(args []string) {
 		onTemporal = true
 		*cliDir, _ = filepath.Abs(*cliDir)
 	}
-	h := newHarness(*dir, *server, *cliDir)
+	h := newHarness(*dir, *server, *cliDir, *db)
 	defer h.close()
 	if onTemporal {
 		fmt.Printf("temporal server: %s\n", h.server)

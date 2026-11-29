@@ -1518,7 +1518,8 @@ func (f *Frontend) ExpireLease(ctx context.Context, wfID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.app.Storage().DB().ExecContext(ctx,
-		`UPDATE workflow_instances SET lock_expires_at = '2000-01-01 00:00:00' WHERE instance_id = ? AND locked_by IS NOT NULL`, runID)
+	s := f.app.Storage()
+	_, err = s.DB().ExecContext(ctx, storage.Rebind(s,
+		`UPDATE workflow_instances SET lock_expires_at = '2000-01-01 00:00:00' WHERE instance_id = ? AND locked_by IS NOT NULL`), runID)
 	return err
 }

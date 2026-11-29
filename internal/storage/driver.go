@@ -1,6 +1,9 @@
 package storage
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Driver abstracts database-specific SQL operations.
 type Driver interface {
@@ -191,4 +194,32 @@ func NewDriver(dbURL string) Driver {
 	}
 	// Default to SQLite
 	return &SQLiteDriver{}
+}
+
+// Rebind rewrites the ? placeholders of query into the placeholder syntax of
+// the database of s ($n on PostgreSQL). query must have no other ?.
+func Rebind(s Storage, query string) string {
+	var d Driver
+	switch s := s.(type) {
+	case *SQLiteStorage:
+		d = s.driver
+	case *PostgresStorage:
+		d = s.driver
+	case *MySQLStorage:
+		d = s.driver
+	}
+	if d == nil {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			b.WriteString(d.Placeholder(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
