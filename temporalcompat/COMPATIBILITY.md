@@ -49,6 +49,9 @@ does not span processes:
 - A worker's poll gets only the tasks of runs that the process it is
   connected to drives. Completions and heartbeats by task token must reach
   that same process; elsewhere they fail with `NotFound`.
+- A poll for the workflow tasks of a queue missing from the process's
+  `Options.TaskQueues` never gets one there. The process logs a warning,
+  once per queue.
 - A query is answered by a worker polling the queue on the process that
   received it, from the run's recorded history.
 - Reading the history from another process does not show the events of a

@@ -56,6 +56,23 @@ func longPollWait(ctx context.Context) (time.Duration, error) {
 	return min(pollWait, left-time.Second), nil
 }
 
+// warnUnserved logs, once per task queue, that a worker polls this process
+// for the workflow tasks of a queue whose executions the process does not
+// run (Options.TaskQueues). No run here makes a task for that queue, so
+// the poll gets only the queries that reach this process. On a Temporal
+// server a task queue spans the cluster, so this cannot happen there.
+func (f *Frontend) warnUnserved(queue, identity string) {
+	if slices.Contains(f.opts.TaskQueues, queue) {
+		return
+	}
+	if _, warned := f.unservedPolls.LoadOrStore(queue, struct{}{}); warned {
+		return
+	}
+	f.log.Warn("a worker polls for the workflow tasks of a task queue whose executions this process does not run (Options.TaskQueues): "+
+		"it gets no workflow tasks here, only the queries that reach this process",
+		"task_queue", queue, "identity", identity)
+}
+
 func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
 	wait, err := longPollWait(ctx)
 	if err != nil {
@@ -67,6 +84,9 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 	tq := proto.Clone(req.GetTaskQueue()).(*taskqueuepb.TaskQueue)
 	if tq.GetKind() == enumspb.TASK_QUEUE_KIND_UNSPECIFIED {
 		tq.Kind = enumspb.TASK_QUEUE_KIND_NORMAL
+	}
+	if tq.GetKind() == enumspb.TASK_QUEUE_KIND_NORMAL {
+		s.f.warnUnserved(tq.GetName(), req.GetIdentity())
 	}
 	deadline := time.Now().Add(wait)
 	for {

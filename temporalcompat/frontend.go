@@ -239,6 +239,9 @@ type Frontend struct {
 	upd         updNotifier            // update RPCs waiting for a stage
 	hist        broadcast              // history long polls waiting for a change
 	pollers     pollerTracker          // pollers this process has seen
+	// unservedPolls are the task queues not in Options.TaskQueues whose
+	// workflow tasks a worker polled here, reported once (warnUnserved).
+	unservedPolls sync.Map
 	// queries are the runs' query registries (query.go): the queries that
 	// wait for a workflow task, by run ID, then query ID.
 	queries map[string]map[string]*bufferedQuery
