@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 
 	mysql "github.com/go-sql-driver/mysql"
@@ -50,4 +51,34 @@ func IsWriteConflict(err error) bool {
 		return myErr.Number == mysqlLockDeadlock
 	}
 	return false
+}
+
+// EndOnConflict ends the transaction of ctx when err, the error of a
+// statement the kernel ran in it, is a write conflict (IsWriteConflict), and
+// returns err. The database has given the transaction up already:
+// PostgreSQL aborted it, and MySQL rolled it back, after which a statement
+// on its connection would commit on its own. Rolled back here as well, the
+// transaction refuses every later statement (sql.ErrTxDone, the caller's own
+// SQL too), its commit returns err without running the post-commit
+// callbacks, and TransactionConflict reports err: an activity attempt whose
+// body went on without returning the error runs again in a new transaction,
+// instead of recording a result for a transaction that is gone.
+func EndOnConflict(ctx context.Context, err error) error {
+	if err == nil || !IsWriteConflict(err) {
+		return err
+	}
+	if state, ok := ctx.Value(txKey{}).(*txState); ok && state.conflict == nil {
+		state.conflict = err
+		_ = state.tx.Rollback()
+	}
+	return err
+}
+
+// TransactionConflict is the write conflict that ended the transaction of
+// ctx (EndOnConflict), or nil.
+func TransactionConflict(ctx context.Context) error {
+	if state, ok := ctx.Value(txKey{}).(*txState); ok {
+		return state.conflict
+	}
+	return nil
 }

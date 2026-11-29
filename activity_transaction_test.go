@@ -487,6 +487,66 @@ func TestActivityRunsAgainAfterDeadlock(t *testing.T) {
 	}
 }
 
+// abortedRuns counts the runs that ended without an outcome.
+type abortedRuns struct {
+	hooks.NoOpHooks
+	n atomic.Int32
+}
+
+func (h *abortedRuns) OnWorkflowSuspended(_ context.Context, info hooks.WorkflowSuspendedInfo) {
+	if info.Reason == hooks.SuspendAborted {
+		h.n.Add(1)
+	}
+}
+
+// A body that goes on after a write conflict ended its transaction
+// (storage.EndOnConflict, as a publish that lost a deadlock does), without
+// returning the error, does not complete its attempt on a transaction that
+// is gone: the attempt runs again in a new transaction, in the same run.
+func TestActivityRunsAgainAfterASwallowedConflict(t *testing.T) {
+	aborted := &abortedRuns{}
+	app, cleanup := createTestApp(t, WithWorkflowResumptionInterval(50*time.Millisecond), WithHooks(aborted))
+	defer cleanup()
+	ctx := context.Background()
+	if err := app.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var runs atomic.Int32
+	act := DefineActivity("swallowed_conflict",
+		func(ctx context.Context, _ struct{}) (int32, error) {
+			n := runs.Add(1)
+			if n == 1 {
+				_ = storage.EndOnConflict(ctx, &mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock; try restarting transaction"})
+			}
+			return n, nil
+		},
+		WithRetryPolicy[struct{}, int32](retry.NoRetry()))
+	wf := DefineWorkflow("swallowed_conflict_wf",
+		func(wctx *WorkflowContext, _ struct{}) (int32, error) {
+			return act.Execute(wctx, struct{}{})
+		})
+	RegisterWorkflow(app, wf)
+
+	id, err := StartWorkflow(ctx, app, wf, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst := waitForTerminalInstance(t, app, id); inst.Status != storage.StatusCompleted {
+		t.Fatalf("instance = %s; want completed", inst.Status)
+	}
+	result, err := GetWorkflowResult[int32](ctx, app, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := runs.Load(); n != 2 || result.Output != 2 {
+		t.Fatalf("output %d after %d runs of the body; want 2 after 2", result.Output, n)
+	}
+	if n := aborted.n.Load(); n != 0 {
+		t.Fatalf("%d runs aborted; want none: the attempt runs again in its run", n)
+	}
+}
+
 // runRetryScenario runs, through the replay engine on s, an activity whose
 // first attempt inserts a row and then fails on a SQL error (which, on
 // PostgreSQL, also aborts the transaction), and whose second attempt inserts

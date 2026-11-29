@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -478,7 +480,10 @@ func TestStorage_ChannelInsertsWaitForAnOpenInserter(t *testing.T) {
 // SEMANTICS §9: two transactions that publish to two channels in opposite
 // orders deadlock on the channels' insert locks. The database aborts one,
 // with an error that IsWriteConflict recognizes (an activity attempt it
-// aborts runs again), and the other goes on once the victim has ended.
+// aborts runs again), and the other goes on once the victim has ended. The
+// victim's transaction ends with the error (EndOnConflict), so a caller that
+// ignores it writes nothing more through it: on MySQL, which rolled the
+// transaction back, its later statements would commit on their own.
 func TestStorage_ChannelLockDeadlock(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, ctx context.Context, d *testDB) {
 		if _, ok := d.Storage.(*SQLiteStorage); ok {
@@ -524,15 +529,30 @@ func TestStorage_ChannelLockDeadlock(t *testing.T) {
 				if victim >= 0 {
 					t.Fatalf("both transactions failed: %v", r.err)
 				}
+				// The survivor goes on without the victim's rollback:
+				// EndOnConflict rolled its transaction back already.
 				victim = r.tx
-				// PostgreSQL keeps the victim's locks until it ends.
-				_ = d.RollbackTransaction(txs[r.tx])
 			case <-deadline:
 				t.Fatal("the transactions still wait: no deadlock was detected")
 			}
 		}
 		if victim < 0 {
 			t.Fatal("both transactions published to both channels: no deadlock")
+		}
+		victimCtx := txs[victim]
+		if _, err := d.PublishToChannel(victimCtx, "dl-z", []byte(`3`), nil); !IsWriteConflict(err) {
+			t.Fatalf("a publish in the victim's transaction after the deadlock: %v; want the deadlock", err)
+		}
+		if _, err := d.Conn(victimCtx).ExecContext(ctx, d.rebind(`
+			INSERT INTO channel_messages (channel, data, message_id, data_type)
+			VALUES (?, ?, ?, 'json')`), "dl-z", "4", uuid.NewString()); !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("a statement in the victim's transaction after the deadlock: %v; want sql.ErrTxDone", err)
+		}
+		if err := d.CommitTransaction(victimCtx); !IsWriteConflict(err) {
+			t.Fatalf("the victim's commit: %v; want the deadlock", err)
+		}
+		if err := TransactionConflict(victimCtx); !IsWriteConflict(err) {
+			t.Fatalf("TransactionConflict = %v; want the deadlock", err)
 		}
 		if err := d.CommitTransaction(txs[1-victim]); err != nil {
 			t.Fatal(err)
@@ -541,6 +561,9 @@ func TestStorage_ChannelLockDeadlock(t *testing.T) {
 			if n := d.queryString(t, ctx, `SELECT COUNT(*) FROM channel_messages WHERE channel = ?`, ch); n != "1" {
 				t.Fatalf("%s has %s messages; want 1, the survivor's", ch, n)
 			}
+		}
+		if n := d.queryString(t, ctx, `SELECT COUNT(*) FROM channel_messages WHERE channel = ?`, "dl-z"); n != "0" {
+			t.Fatalf("dl-z has %s messages; want none: the victim's transaction wrote after the deadlock", n)
 		}
 	})
 }

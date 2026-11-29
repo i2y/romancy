@@ -31,6 +31,9 @@ func WithoutTransaction(ctx context.Context) context.Context {
 type txState struct {
 	tx        *sql.Tx
 	callbacks []func() error
+	// conflict is the write conflict that ended the transaction
+	// (EndOnConflict); the transaction is rolled back then.
+	conflict error
 }
 
 // SQLiteStorage implements the Storage interface using SQLite.
@@ -162,6 +165,9 @@ func (s *SQLiteStorage) CommitTransaction(ctx context.Context) error {
 	if !ok {
 		return fmt.Errorf("no transaction in context")
 	}
+	if state.conflict != nil {
+		return state.conflict // rolled back by EndOnConflict
+	}
 
 	// First commit the transaction
 	if err := state.tx.Commit(); err != nil {
@@ -185,6 +191,9 @@ func (s *SQLiteStorage) RollbackTransaction(ctx context.Context) error {
 	state, ok := ctx.Value(txKey{}).(*txState)
 	if !ok {
 		return nil // No transaction to rollback
+	}
+	if state.conflict != nil {
+		return nil // rolled back by EndOnConflict
 	}
 	return state.tx.Rollback()
 }

@@ -123,6 +123,9 @@ func (s *PostgresStorage) CommitTransaction(ctx context.Context) error {
 	if !ok {
 		return fmt.Errorf("no transaction in context")
 	}
+	if state.conflict != nil {
+		return state.conflict // rolled back by EndOnConflict
+	}
 
 	// First commit the transaction
 	if err := state.tx.Commit(); err != nil {
@@ -146,6 +149,9 @@ func (s *PostgresStorage) RollbackTransaction(ctx context.Context) error {
 	state, ok := ctx.Value(txKey{}).(*txState)
 	if !ok {
 		return nil
+	}
+	if state.conflict != nil {
+		return nil // rolled back by EndOnConflict
 	}
 	return state.tx.Rollback()
 }
@@ -1190,11 +1196,14 @@ func (s *PostgresStorage) lockChannel(ctx context.Context, conn Executor, channe
 // release it before the insert.
 func (s *PostgresStorage) insertOnChannel(ctx context.Context, channel string, insert func(conn Executor) error) error {
 	if s.InTransaction(ctx) {
-		conn := s.getConn(ctx)
-		if err := s.lockChannel(ctx, conn, channel); err != nil {
+		if err := TransactionConflict(ctx); err != nil {
 			return err
 		}
-		return insert(conn)
+		conn := s.getConn(ctx)
+		if err := s.lockChannel(ctx, conn, channel); err != nil {
+			return EndOnConflict(ctx, err)
+		}
+		return EndOnConflict(ctx, insert(conn))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

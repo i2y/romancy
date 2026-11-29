@@ -298,6 +298,12 @@ func (a *Activity[I, O]) attemptInTransactionOnce(
 	txWorkflowCtx := ctx.WithContext(txCtx)
 
 	result, bodyErr := a.runBody(txWorkflowCtx, input)
+	// A statement the kernel ran for the body lost a write conflict, which
+	// ended the transaction (storage.EndOnConflict), whether or not the body
+	// returned the error: the attempt runs again in a new transaction.
+	if conflict := storage.TransactionConflict(txCtx); conflict != nil {
+		return zero, conflict
+	}
 	if bodyErr != nil {
 		_ = ctx.Storage().RollbackTransaction(txCtx)
 		return zero, bodyErr
