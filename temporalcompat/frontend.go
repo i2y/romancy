@@ -58,7 +58,12 @@ const (
 	Namespace = "default"
 	Inbox     = "temporal_inbox"
 
-	pollWait                   = 20 * time.Second
+	// pollWait is how long a history long poll waits, a Temporal server's
+	// history.longPollExpirationInterval.
+	pollWait = 20 * time.Second
+	// taskPollWait is how long a task queue poll waits, a Temporal
+	// server's matching.longPollExpirationInterval.
+	taskPollWait               = time.Minute
 	defaultWorkflowTaskTimeout = 10 * time.Second
 	stickyScheduleToStart      = 5 * time.Second
 	// speculativeScheduleToStart is a Temporal server's

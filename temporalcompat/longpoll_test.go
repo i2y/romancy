@@ -18,7 +18,9 @@ import (
 // deadline, at least 2s away (common.ValidateLongPollContextTimeout), and
 // answers empty a second before it (the matching service's
 // returnEmptyTaskTimeBudget), so that a task never goes to a poller that
-// gives up before the answer reaches it.
+// gives up before the answer reaches it, or after a minute
+// (matching.longPollExpirationInterval), not the 20 seconds of a history
+// long poll.
 func TestLongPollDeadline(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, func(worker.Registry) {})
@@ -54,6 +56,14 @@ func TestLongPollDeadline(t *testing.T) {
 			cancel()
 			if err != nil || got || took < 1800*time.Millisecond || took > 2700*time.Millisecond {
 				t.Fatalf("a poll with 3s left: task %v, %v after %v; want no task and no error after about 2s", got, err, took)
+			}
+			ctx, cancel = context.WithTimeout(context.Background(), 25*time.Second)
+			start = time.Now()
+			got, err = poll(ctx)
+			took = time.Since(start)
+			cancel()
+			if err != nil || got || took < 23500*time.Millisecond || took > 24700*time.Millisecond {
+				t.Fatalf("a poll with 25s left: task %v, %v after %v; want no task and no error after about 24s", got, err, took)
 			}
 		})
 	}

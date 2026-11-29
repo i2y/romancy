@@ -132,8 +132,6 @@ Some checks are missing:
 
 The server's mutable state size limit has no counterpart.
 
-**Long polls** wait at most 20 seconds. The server waits up to 60.
-
 **History pages** hold 256 events. The server ends a page at the end of a
 write batch, so its pages can hold a few more.
 

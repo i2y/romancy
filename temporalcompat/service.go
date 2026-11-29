@@ -43,7 +43,7 @@ func (s *service) store() storage.Storage { return s.f.app.Storage() }
 // service's newChildContext): the poll needs a deadline at least
 // MinLongPollTimeout (2s) away, and it answers empty a second
 // (returnEmptyTaskTimeBudget) before the deadline, so that a task handed
-// over at the last moment still reaches the poller; pollWait at most.
+// over at the last moment still reaches the poller; taskPollWait at most.
 func longPollWait(ctx context.Context) (time.Duration, error) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -53,7 +53,7 @@ func longPollWait(ctx context.Context) (time.Duration, error) {
 	if left < 2*time.Second {
 		return 0, serviceerror.NewFailedPrecondition("Context timeout is too short.")
 	}
-	return min(pollWait, left-time.Second), nil
+	return min(taskPollWait, left-time.Second), nil
 }
 
 // warnUnserved logs, once per task queue, that a worker polls this process
