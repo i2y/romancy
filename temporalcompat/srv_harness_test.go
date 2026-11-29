@@ -157,8 +157,8 @@ var consts = srvConstsShim{
 	ErrDuplicate:            errors.New("duplicate task"),
 	ErrActivityTaskNotFound: serviceerror.NewNotFound("invalid activityID or activity already timed out or invoking workflow is completed"),
 	// go.temporal.io/server/service/history/consts.
-	ErrWorkflowTaskNotScheduled:                serviceerror.NewWorkflowNotReady("Workflow task not scheduled."),
-	ErrWorkflowClosedBeforeWorkflowTaskStarted: serviceerror.NewWorkflowNotReady("Workflow execution closed before workflow task started."),
+	ErrWorkflowTaskNotScheduled:                serviceerror.NewWorkflowNotReady("Workflow task is not scheduled yet."),
+	ErrWorkflowClosedBeforeWorkflowTaskStarted: serviceerror.NewWorkflowNotReady("Workflow execution closed before WorkflowTaskStarted event"),
 }
 
 type srvConstsShim struct {
