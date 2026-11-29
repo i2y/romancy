@@ -1053,6 +1053,19 @@ func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 	return events
 }
 
+// setHistory gives the task's response the history it carries to its
+// worker, events (the full history, or the events since the last started
+// event), as a Temporal server pages it (taskHistory): a later attempt's
+// and a speculative task's scheduled and started events, which are not
+// written, end the last page. f.mu is held, or the task is not out yet.
+func (it *wtItem) setHistory(events []*historypb.HistoryEvent) {
+	unwritten := 0
+	if it.resp.GetAttempt() > 1 || it.speculative {
+		unwritten = 2
+	}
+	it.resp.History, it.resp.NextPageToken = taskHistory(it.runID, events, unwritten, false)
+}
+
 // persistedEnd is how many of the task's full history a Temporal server
 // has persisted: a later attempt's scheduled and started events are
 // transient, a speculative task's are not written yet, and the started

@@ -1126,6 +1126,13 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 		case more:
 			tok.First, tok.Paging = page[len(page)-1].GetEventId()+1, true
 		case !tok.Running || !longPoll:
+			// The last page. That of a workflow task's history ends with
+			// the task's events the history does not have.
+			suffix, err := tok.suffix()
+			if err != nil {
+				return nil, serviceerror.NewInvalidArgument("Invalid NextPageToken.")
+			}
+			resp.History.Events = append(resp.History.Events, suffix...)
 			tok = nil
 		default:
 			tok.Paging = false // the next long poll waits for what comes after Next

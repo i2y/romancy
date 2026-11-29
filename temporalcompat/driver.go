@@ -1656,7 +1656,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		a.SuggestContinueAsNew = r.f.suggestContinueAsNew(0, b.started.GetEventId()) || r.manyUpdates()
 	}
 	events := r.taskEvents(it.full, partial)
-	it.resp.History = &historypb.History{Events: events}
+	it.setHistory(events)
 	r.f.addWT(it)
 	// The task is out of flight once it has an outcome. Its gone stays
 	// open: the caller ends the task (endWT), after it may have taken it
@@ -1991,7 +1991,7 @@ func (r *run) addLate(it *wtItem, b *wtBuild, partial bool, inputs []*historypb.
 	r.f.mu.Lock()
 	it.full, it.started, it.speculative = full, b.started, b.speculative && len(b.late) == 0
 	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
-	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
+	it.setHistory(r.taskEvents(full, partial))
 	r.f.mu.Unlock()
 	if len(inputs) > 0 {
 		r.log.Info("inputs came before a worker took the task: it carries them", "inputs", len(inputs), "started", b.started.EventId)
@@ -2033,9 +2033,8 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
 	it.full, it.started = full, b.started
-	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
-	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
-	it.resp.Attempt = 1
+	it.resp.StartedEventId, it.resp.Messages, it.resp.Attempt = b.started.EventId, msgs, 1
+	it.setHistory(r.taskEvents(full, partial))
 	r.f.takeLocked(it, tr, now)
 	return nil
 }

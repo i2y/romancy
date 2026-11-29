@@ -10,6 +10,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 )
 
 // historyToken is a page token of GetWorkflowExecutionHistory, as a
@@ -23,6 +24,43 @@ type historyToken struct {
 	Next    int64  `json:"next,omitempty"`
 	Running bool   `json:"running,omitempty"`
 	Paging  bool   `json:"paging,omitempty"`
+	// Suffix is a workflow task's events that the history does not have,
+	// a transient attempt's or a speculative task's scheduled and started
+	// events (the server's TransientWorkflowTask), as a marshaled History:
+	// the last page ends with them.
+	Suffix []byte `json:"suffix,omitempty"`
+}
+
+// suffix is the events the last page ends with.
+func (t *historyToken) suffix() ([]*historypb.HistoryEvent, error) {
+	if len(t.Suffix) == 0 {
+		return nil, nil
+	}
+	h := &historypb.History{}
+	if err := proto.Unmarshal(t.Suffix, h); err != nil {
+		return nil, err
+	}
+	return h.GetEvents(), nil
+}
+
+// taskHistory is the history a workflow task carries to its worker, as a
+// Temporal server pages it (setHistoryForRecordWfTaskStartedResp, and
+// getHistoryForQueryTask for a query task): the first page of events and
+// a token of GetWorkflowExecutionHistory for the rest. events' last
+// unwritten events are not in the history (a transient attempt's or a
+// speculative task's scheduled and started events): they end the last
+// page, outside the count. running is the token's: the run's for a query
+// task, false for a workflow task, as on the server.
+func taskHistory(runID string, events []*historypb.HistoryEvent, unwritten int, running bool) (page *historypb.History, token []byte) {
+	written, size := events[:max(len(events)-unwritten, 0)], historyPageSize(0)
+	if len(written) <= size {
+		return &historypb.History{Events: events}, nil
+	}
+	tok := &historyToken{RunID: runID, First: written[size].GetEventId(), Next: nextEventID(written), Running: running, Paging: true}
+	if len(written) < len(events) {
+		tok.Suffix, _ = proto.Marshal(&historypb.History{Events: events[len(written):]})
+	}
+	return &historypb.History{Events: written[:size:size]}, tok.encode()
 }
 
 func (t *historyToken) encode() []byte {

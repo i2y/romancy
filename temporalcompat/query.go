@@ -575,7 +575,9 @@ func (f *Frontend) dispatchQuery(ctx context.Context, v *execView, last int64, q
 	runID, queueName := v.in.RunID, v.attrs.GetTaskQueue().GetName()
 	token := fmt.Sprintf(`{"k":"query","wf":%q,"run":%q,"n":%q}`, v.in.WorkflowID, runID, uuid.NewString()[:8])
 	now := timestamppb.New(time.Now().UTC())
-	full := &historypb.History{Events: v.events}
+	// As a Temporal server (getHistoryForQueryTask): a query task carries
+	// the first page of the history, with a token for the rest.
+	full, fullToken := taskHistory(runID, v.events, 0, v.closed == nil)
 	it := &wtItem{
 		token: token, runID: runID,
 		taken: make(chan struct{}), result: make(chan wtResult), gone: make(chan struct{}),
@@ -589,6 +591,7 @@ func (f *Frontend) dispatchQuery(ctx context.Context, v *execView, last int64, q
 			ScheduledTime:              now,
 			Query:                      q,
 			History:                    full,
+			NextPageToken:              fullToken,
 		},
 	}
 	f.addWT(it)
@@ -599,7 +602,7 @@ func (f *Frontend) dispatchQuery(ctx context.Context, v *execView, last int64, q
 	if si, ok := f.stickyFor(runID); ok && v.closed == nil && si.lastStarted == last {
 		// The worker that ran the last task answers from its cache.
 		queue, kind = f.wtQueue(si.queue), "sticky"
-		it.resp.History = &historypb.History{}
+		it.resp.History, it.resp.NextPageToken = &historypb.History{}, nil
 		t := time.NewTimer(stickyScheduleToStart)
 		defer t.Stop()
 		stickyC = t.C
@@ -621,7 +624,7 @@ func (f *Frontend) dispatchQuery(ctx context.Context, v *execView, last int64, q
 		case <-stickyC:
 			if queue.remove(it) {
 				f.forgetSticky(runID)
-				it.resp.History = full
+				it.resp.History, it.resp.NextPageToken = full, fullToken
 				queue = f.wtQueue(queueName)
 				queue.push(it)
 			}
