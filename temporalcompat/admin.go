@@ -27,13 +27,19 @@ const clusterName = "active"
 func (s *service) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
 	return &workflowservice.GetSystemInfoResponse{
 		ServerVersion: ServerVersion,
+		// As a Temporal server's, which reports Nexus only with its HTTP
+		// API, which this frontend does not serve.
 		Capabilities: &workflowservice.GetSystemInfoResponse_Capabilities{
 			SignalAndQueryHeader:            true,
 			InternalErrorDifferentiation:    true,
 			ActivityFailureIncludeHeartbeat: true,
+			SupportsSchedules:               true,
 			EncodedFailureAttributes:        true,
+			UpsertMemo:                      true,
 			EagerWorkflowStart:              true,
 			SdkMetadata:                     true,
+			BuildIdBasedVersioning:          true,
+			CountGroupByExecutionStatus:     true,
 		},
 	}, nil
 }

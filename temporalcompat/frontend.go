@@ -669,7 +669,8 @@ type wtResult struct {
 // behalf of the worker that polled it; done closes once it has it.
 type takeRequest struct {
 	identity string
-	tq       *taskqueuepb.TaskQueue // the queue polled, of kind NORMAL when the poll named none
+	tq       *taskqueuepb.TaskQueue       // the queue polled, of kind NORMAL when the poll named none
+	stamp    *commonpb.WorkerVersionStamp // the started event's worker version
 	done     chan struct{}
 }
 
@@ -678,14 +679,14 @@ type takeRequest struct {
 // the inputs that came while the task waited, which a Temporal server
 // writes before the task's started event. A task whose run stopped waiting
 // for it is gone (false).
-func (f *Frontend) handOver(ctx context.Context, it *wtItem, identity string, tq *taskqueuepb.TaskQueue) bool {
+func (f *Frontend) handOver(ctx context.Context, it *wtItem, identity string, tq *taskqueuepb.TaskQueue, stamp *commonpb.WorkerVersionStamp) bool {
 	if it.takeReq == nil { // a query task
 		f.takeWT(it, identity, tq.GetName())
 		return true
 	}
 	done := make(chan struct{})
 	select {
-	case it.takeReq <- takeRequest{identity: identity, tq: tq, done: done}:
+	case it.takeReq <- takeRequest{identity: identity, tq: tq, stamp: stamp, done: done}:
 	case <-it.gone:
 		return false
 	case <-ctx.Done():
@@ -702,27 +703,28 @@ func (f *Frontend) handOver(ctx context.Context, it *wtItem, identity string, tq
 
 // takeWT marks the task taken by a worker.
 func (f *Frontend) takeWT(it *wtItem, identity, queue string) {
-	f.takeAt(it, identity, queue, timestamppb.New(time.Now().UTC()))
+	f.takeAt(it, takeRequest{identity: identity, tq: &taskqueuepb.TaskQueue{Name: queue}}, timestamppb.New(time.Now().UTC()))
 }
 
 // takeAt marks the task taken by a worker at now. It holds f.mu, under
 // which inflightHistory copies the started event it writes.
-func (f *Frontend) takeAt(it *wtItem, identity, queue string, now *timestamppb.Timestamp) {
+func (f *Frontend) takeAt(it *wtItem, tr takeRequest, now *timestamppb.Timestamp) {
 	defer f.hist.notify() // the started event is in the history now
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.takeLocked(it, identity, queue, now)
+	f.takeLocked(it, tr, now)
 }
 
 // takeLocked is takeAt for a caller that holds f.mu. As on a Temporal
 // server (CreateRecordWorkflowTaskStartedResponseWithRawHistory), a
 // workflow task carries the queries its run's registry holds when it
 // starts.
-func (f *Frontend) takeLocked(it *wtItem, identity, queue string, now *timestamppb.Timestamp) {
+func (f *Frontend) takeLocked(it *wtItem, tr takeRequest, now *timestamppb.Timestamp) {
 	it.once.Do(func() {
-		it.polledFrom = queue
+		it.polledFrom = tr.tq.GetName()
 		if it.started != nil { // a query task has no events
-			it.started.GetWorkflowTaskStartedEventAttributes().Identity = identity
+			a := it.started.GetWorkflowTaskStartedEventAttributes()
+			a.Identity, a.WorkerVersion = tr.identity, tr.stamp //nolint:staticcheck // as the server
 			it.started.EventTime = now
 			if it.resp.GetAttempt() <= 1 && !it.speculative && it.started.TaskId == 0 {
 				it.started.TaskId = nextTaskID() // written now, unlike a transient or speculative task's

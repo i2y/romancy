@@ -50,8 +50,13 @@ type attemptResult struct {
 	ClosedBy string `json:"closed_by,omitempty"`
 	// Fabricated: a completion by ID took the attempt, which no worker had;
 	// its started event has the request's identity and no request ID.
-	Fabricated bool            `json:"fabricated,omitempty"`
-	Heartbeat  json.RawMessage `json:"heartbeat,omitempty"`
+	Fabricated bool `json:"fabricated,omitempty"`
+	// Stamp is the worker version of the worker's response that completed or
+	// failed the attempt, which a Temporal server writes on the started
+	// event it adds when the activity closes (addStartedEventForTransientActivity):
+	// none for one that timed out or was canceled.
+	Stamp     json.RawMessage `json:"stamp,omitempty"`
+	Heartbeat json.RawMessage `json:"heartbeat,omitempty"`
 	// HeartbeatAt is when the attempt last heartbeated: Heartbeat is that
 	// heartbeat's details. Zero when the attempt did not heartbeat, and
 	// Heartbeat is the details it was given.
@@ -477,8 +482,10 @@ func (r *run) runAttempt(ctx context.Context, a *actState, n int32, heartbeat *c
 			switch {
 			case res.completed != nil:
 				out.Kind, out.Result, out.ClosedBy = "completed", pj(res.completed.GetResult()), res.completed.GetIdentity()
+				out.Stamp = pj(res.completed.GetWorkerVersion()) //nolint:staticcheck // as the server
 			case res.failed != nil:
 				out.Kind, out.Failure, out.ClosedBy = "failed", pj(res.failed.GetFailure()), res.failed.GetIdentity()
+				out.Stamp = pj(res.failed.GetWorkerVersion()) //nolint:staticcheck // as the server
 				if d := res.failed.GetLastHeartbeatDetails(); d != nil {
 					// As a heartbeat, on a Temporal server.
 					out.Heartbeat, out.HeartbeatAt = pj(d), out.EndedAt
@@ -707,9 +714,17 @@ func (r *run) activityEvents(a *actState, fin finalOutcome) []*historypb.History
 	if fin.last.Fabricated {
 		requestID = "" // as the server's RespondActivityTaskCompletedById
 	}
+	var stamp *commonpb.WorkerVersionStamp
+	if len(fin.last.Stamp) > 0 {
+		stamp = &commonpb.WorkerVersionStamp{}
+		if err := decodeInto(fin.last.Stamp, stamp); err != nil {
+			stamp = nil
+		}
+	}
 	started := newEvent(t, &historypb.ActivityTaskStartedEventAttributes{
 		ScheduledEventId: a.sched, Identity: fin.last.Identity, RequestId: requestID,
 		Attempt: fin.attempt, LastFailure: fin.lastFailure,
+		WorkerVersion: stamp, //nolint:staticcheck // as the server
 	})
 	var closeAttrs proto.Message
 	switch fin.kind {

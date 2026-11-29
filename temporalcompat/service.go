@@ -74,7 +74,7 @@ func (s *service) PollWorkflowTaskQueue(ctx context.Context, req *workflowservic
 		if !ok {
 			return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
 		}
-		if s.f.handOver(ctx, it, req.GetIdentity(), tq) {
+		if s.f.handOver(ctx, it, req.GetIdentity(), tq, pollStamp(req.GetWorkerVersionCapabilities())) { //nolint:staticcheck // as the server
 			return s.f.typedTask(ctx, it.resp), nil
 		}
 	}

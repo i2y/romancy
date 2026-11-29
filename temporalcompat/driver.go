@@ -1057,7 +1057,7 @@ func (r *run) workflowTask() (err error) {
 	}
 	// failTask records the task's failure: the worker's (u is nil), or the
 	// server's, which does u to updates (taskFailedUpdates).
-	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity string, u *roundUpdates) error {
+	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity, checksum string, u *roundUpdates) error {
 		// As the server's UpdateWorkflowExecutionAsActive: past a history
 		// limit, with the failed event (not written for a transient
 		// attempt) and the inputs that came meanwhile, which the scheduled
@@ -1075,6 +1075,7 @@ func (r *run) workflowTask() (err error) {
 		ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 			ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 			Cause: cause, Failure: failure, Identity: identity,
+			BinaryChecksum: checksum, //nolint:staticcheck // as the server
 		})
 		ev.EventId = id
 		r.f.forgetSticky(r.runID)
@@ -1104,7 +1105,7 @@ func (r *run) workflowTask() (err error) {
 					"since", it.origScheduled.AsTime().Format(time.RFC3339Nano))
 				notFound := serviceerror.NewNotFound(msgWTHeartbeatTimeout)
 				if c.GetReturnNewWorkflowTask() {
-					r.inline = &inlineTask{ack: ack, identity: c.GetIdentity(), answer: notFound}
+					r.inline = &inlineTask{ack: ack, identity: c.GetIdentity(), stamp: inlineStamp(c), answer: notFound}
 					ack = nil
 				} else {
 					refused = notFound
@@ -1118,13 +1119,7 @@ func (r *run) workflowTask() (err error) {
 				r.f.answerQueries(r.wfID, r.runID, c.GetQueryResults(), true)
 				return nil
 			}
-			done := newEvent(time.Now(), &historypb.WorkflowTaskCompletedEventAttributes{
-				ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
-				Identity: c.GetIdentity(),
-				// Deprecated in the API, but the SDK sends it and the server records it.
-				BinaryChecksum: c.GetBinaryChecksum(), //nolint:staticcheck
-				SdkMetadata:    c.GetSdkMetadata(), MeteringMetadata: c.GetMeteringMetadata(),
-			})
+			done := newEvent(time.Now(), completedAttrs(c, sched.EventId, started.EventId))
 			done.EventId = id
 			tm := r.taskMessages(c.GetMessages())
 			cmdEvents, closing, err := r.commandEvents(c, tm, done.EventId, done.EventTime.AsTime(), id+1)
@@ -1188,7 +1183,7 @@ func (r *run) workflowTask() (err error) {
 					// The task the server schedules then (an update that came
 					// meanwhile) goes to the worker in the response.
 					if c.GetReturnNewWorkflowTask() && due {
-						r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
+						r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity(), stamp: inlineStamp(c)}
 						ack = nil
 					}
 					return nil
@@ -1201,6 +1196,8 @@ func (r *run) workflowTask() (err error) {
 					Cause:    enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND,
 					Failure:  serverFailure(refusal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, nil), false),
 					Identity: c.GetIdentity(),
+					// As the server's failWorkflowTask.
+					BinaryChecksum: c.GetBinaryChecksum(), //nolint:staticcheck
 				})
 				ev.EventId = id
 				alt = &unhandledRound{events: append(slices.Clone(round), ev), u: r.taskFailedUpdates()}
@@ -1271,13 +1268,13 @@ func (r *run) workflowTask() (err error) {
 			if c.GetReturnNewWorkflowTask() && due {
 				// The RPC returns once the next task is started for its
 				// worker (dispatch).
-				r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
+				r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity(), stamp: inlineStamp(c)}
 				ack = nil
 			}
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
 				"failure", res.failed.GetFailure().GetMessage())
-			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity(), nil)
+			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity(), res.failed.GetBinaryChecksum(), nil) //nolint:staticcheck // as the server
 		case res.timedOut:
 			return r.taskTimedOut(round, sched, started, id, retryLater)
 		}
@@ -1376,6 +1373,7 @@ type inlineTask struct {
 	ack      chan error
 	reply    *workflowservice.RespondWorkflowTaskCompletedResponse
 	identity string
+	stamp    *commonpb.WorkerVersionStamp // the started event's worker version (inlineStamp)
 	answer   error
 }
 
@@ -1447,7 +1445,7 @@ func (r *run) heartbeatTimedOut(c *workflowservice.RespondWorkflowTaskCompletedR
 // the task stays started. It returns what the worker hears.
 func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskCompletedRequest, round []*historypb.HistoryEvent,
 	sched, started *historypb.HistoryEvent, id int64,
-	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string, *roundUpdates) error,
+	failTask func(enumspb.WorkflowTaskFailedCause, *failurepb.Failure, string, string, *roundUpdates) error,
 ) (refused error, dropped bool, _ error) {
 	cause, terminate, drop, reason := enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, false, false, err
 	var bad *badCommand
@@ -1481,11 +1479,12 @@ func (r *run) refuseTask(err error, c *workflowservice.RespondWorkflowTaskComple
 		return refused, true, r.abortApart(aborts)
 	}
 	if !terminate {
-		return refused, false, failTask(cause, serverFailure(msg, false), c.GetIdentity(), aborts)
+		return refused, false, failTask(cause, serverFailure(msg, false), c.GetIdentity(), c.GetBinaryChecksum(), aborts) //nolint:staticcheck // as the server
 	}
 	failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 		ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 		Cause: cause, Failure: serverFailure(msg, false), Identity: c.GetIdentity(),
+		BinaryChecksum: c.GetBinaryChecksum(), //nolint:staticcheck // as the server
 	})
 	failed.EventId = id
 	// The events that came while the task ran come before the end, as the
@@ -1793,7 +1792,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		// server: the task takes no inputs that came since.
 		err := r.checkRunning()
 		if err == nil {
-			err = r.takeTask(it, b, partial, takeRequest{identity: inline.identity, tq: b.sched.GetWorkflowTaskScheduledEventAttributes().GetTaskQueue()})
+			err = r.takeTask(it, b, partial, takeRequest{identity: inline.identity, tq: b.sched.GetWorkflowTaskScheduledEventAttributes().GetTaskQueue(), stamp: inline.stamp})
 		}
 		r.inline = inline // answered without the task if it did not start
 		if err != nil {
@@ -2013,7 +2012,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 			// time (atBatchEnd); the clock may not have moved since.
 			now = timestamppb.New(s.Add(time.Microsecond))
 		}
-		r.f.takeAt(it, tr.identity, tr.tq.GetName(), now)
+		r.f.takeAt(it, tr, now)
 		return nil
 	}
 	r.log.Info("inputs came while a retry waited: the worker gets attempt 1", "attempt", r.wtAttempt, "inputs", len(b.late))
@@ -2037,7 +2036,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
 	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
 	it.resp.Attempt = 1
-	r.f.takeLocked(it, tr.identity, tr.tq.GetName(), now)
+	r.f.takeLocked(it, tr, now)
 	return nil
 }
 
