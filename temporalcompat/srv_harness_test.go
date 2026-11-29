@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -125,12 +127,17 @@ var consts = srvConstsShim{
 	ErrWorkflowClosing:      errors.New("workflow operation can not be applied because workflow is closing"),
 	ErrDuplicate:            errors.New("duplicate task"),
 	ErrActivityTaskNotFound: serviceerror.NewNotFound("invalid activityID or activity already timed out or invoking workflow is completed"),
+	// go.temporal.io/server/service/history/consts.
+	ErrWorkflowTaskNotScheduled:                serviceerror.NewWorkflowNotReady("Workflow task not scheduled."),
+	ErrWorkflowClosedBeforeWorkflowTaskStarted: serviceerror.NewWorkflowNotReady("Workflow execution closed before workflow task started."),
 }
 
 type srvConstsShim struct {
-	ErrWorkflowClosing      error
-	ErrDuplicate            error
-	ErrActivityTaskNotFound error
+	ErrWorkflowClosing                         error
+	ErrDuplicate                               error
+	ErrActivityTaskNotFound                    error
+	ErrWorkflowTaskNotScheduled                error
+	ErrWorkflowClosedBeforeWorkflowTaskStarted error
 }
 
 var rpc = srvRPCShim{}
@@ -151,11 +158,47 @@ func srvVersionHeaders(ctx context.Context) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "client-name", "temporal-server", "supported-features", "follows-next-run-id")
 }
 
-var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks}
+var util = srvUtilShim{}
+
+type srvUtilShim struct{}
+
+// InterruptibleSleep is go.temporal.io/server/common/util.InterruptibleSleep.
+func (srvUtilShim) InterruptibleSleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+var srvCommon = srvCommonShim{}
+
+type srvCommonShim struct{}
+
+func (srvCommonShim) IsContextDeadlineExceededErr(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+}
+
+var protoutils = srvProtoutilsShim{}
+
+type srvProtoutilsShim struct{}
+
+func (srvProtoutilsShim) MarshalAny(t require.TestingT, msg proto.Message) *anypb.Any {
+	if th, ok := t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	packed, err := anypb.New(msg)
+	require.NoError(t, err)
+	return packed
+}
+
+var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks, ClientSuiteLimit: 10}
 
 type srvTestcoreShim struct {
 	WaitForESToSettle time.Duration
 	ErrNoTasks        error
+	ClientSuiteLimit  int
 }
 
 func (srvTestcoreShim) NewContext() context.Context {
@@ -271,6 +314,12 @@ type srvDynamicConfigShim struct {
 	EnableRequestIdRefLinks        srvDynamicConfigSetting
 	MaxCallbacksPerWorkflow        srvDynamicConfigSetting
 	WorkflowIdReuseMinimalInterval srvDynamicConfigSetting
+}
+
+var srvUpdatePkg = srvUpdateShim{AbortedByWorkflowClosingErr: errors.New("workflow is closing")}
+
+type srvUpdateShim struct {
+	AbortedByWorkflowClosingErr error
 }
 
 var callbacks = srvCallbacksShim{
@@ -469,6 +518,12 @@ func (s *srvSuite) DecodePayloadsByteSliceInt32(ps *commonpb.Payloads) (r int32)
 	return
 }
 
+func (s *srvSuite) EqualHistory(expected string, actual *historypb.History) {
+	s.t.Helper()
+	require.NotNil(s.t, actual)
+	s.EqualHistoryEvents(expected, actual.GetEvents())
+}
+
 func (s *srvSuite) EqualHistoryEvents(expected string, actual []*historypb.HistoryEvent) {
 	s.t.Helper()
 	s.history.EqualHistoryEvents(expected, actual)
@@ -558,10 +613,11 @@ type srvTestVars struct {
 	taskQueue string
 	values    map[string]any
 	numbers   map[string]int
+	mu        *sync.Mutex
 }
 
 func newSrvTestVars(t *testing.T, taskQueue string) *srvTestVars {
-	return &srvTestVars{testName: strings.ReplaceAll(t.Name(), "/", "_"), taskQueue: taskQueue, values: map[string]any{}, numbers: map[string]int{}}
+	return &srvTestVars{testName: strings.ReplaceAll(t.Name(), "/", "_"), taskQueue: taskQueue, values: map[string]any{}, numbers: map[string]int{}, mu: &sync.Mutex{}}
 }
 
 // testvars is the small part of go.temporal.io/server/common/testing/testvars
@@ -581,6 +637,8 @@ func (tv *srvTestVars) unique(key string) string { return tv.testName + "_" + ke
 // stringValue is testvars' getOrCreate: the number a With...Number clone
 // set applies from the first read on.
 func (tv *srvTestVars) stringValue(key string) string {
+	tv.mu.Lock()
+	defer tv.mu.Unlock()
 	v, ok := tv.values[key]
 	if !ok {
 		v = tv.unique(key)
@@ -593,6 +651,8 @@ func (tv *srvTestVars) stringValue(key string) string {
 }
 
 func (tv *srvTestVars) uuidValue(key string) string {
+	tv.mu.Lock()
+	defer tv.mu.Unlock()
 	v, ok := tv.values[key]
 	if !ok {
 		v = srvUUID()
@@ -605,6 +665,8 @@ func (tv *srvTestVars) uuidValue(key string) string {
 }
 
 func (tv *srvTestVars) clone() *srvTestVars {
+	tv.mu.Lock()
+	defer tv.mu.Unlock()
 	out := *tv
 	out.values = make(map[string]any, len(tv.values))
 	for k, v := range tv.values {
@@ -634,6 +696,8 @@ func (tv *srvTestVars) WithWorkflowIDNumber(n int) *srvTestVars {
 	return tv.cloneSetN("workflow_id", n)
 }
 func (tv *srvTestVars) RunID() string {
+	tv.mu.Lock()
+	defer tv.mu.Unlock()
 	if v, ok := tv.values["run_id"]; ok {
 		return v.(string)
 	}
@@ -650,10 +714,15 @@ func (tv *srvTestVars) WithRequestID(requestID string) *srvTestVars {
 	return tv.cloneSetVal("request_id", requestID)
 }
 func (tv *srvTestVars) NamespaceName() string { return tv.stringValue("namespace_name") }
+func (tv *srvTestVars) WithNamespaceName(namespace string) *srvTestVars {
+	return tv.cloneSetVal("namespace_name", namespace)
+}
 func (tv *srvTestVars) WorkflowType() *commonpb.WorkflowType {
 	return &commonpb.WorkflowType{Name: tv.stringValue("workflow_type")}
 }
 func (tv *srvTestVars) TaskQueue() *taskqueuepb.TaskQueue {
+	tv.mu.Lock()
+	defer tv.mu.Unlock()
 	name := tv.taskQueue
 	if v, ok := tv.values["task_queue"]; ok {
 		name = v.(string)
@@ -689,6 +758,10 @@ func (tv *srvTestVars) WithActivityIDNumber(n int) *srvTestVars {
 func (tv *srvTestVars) ActivityType() *commonpb.ActivityType {
 	return &commonpb.ActivityType{Name: tv.stringValue("activity_type")}
 }
+func (tv *srvTestVars) MessageID() string { return tv.stringValue("message_id") }
+func (tv *srvTestVars) WithMessageIDNumber(n int) *srvTestVars {
+	return tv.cloneSetN("message_id", n)
+}
 func (tv *srvTestVars) UpdateID() string { return tv.stringValue("update_id") }
 func (tv *srvTestVars) WithUpdateIDNumber(n int) *srvTestVars {
 	return tv.cloneSetN("update_id", n)
@@ -707,9 +780,205 @@ func (tv *srvTestVars) Any() srvAny { return srvAny{} }
 
 type srvAny struct{}
 
-func (srvAny) Payloads() *commonpb.Payloads { return srvMustPayloads("test") }
-func (srvAny) String() string               { return "test" }
-func (srvAny) Int() int                     { return 1 }
+func (srvAny) Payloads() *commonpb.Payloads          { return srvMustPayloads("test") }
+func (srvAny) String() string                        { return "test" }
+func (srvAny) Int() int                              { return 1 }
+func (srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(100 * time.Hour) }
+
+// --- update workflow helpers ----------------------------------------------------
+//
+// The server functional base builds update protocol messages with these same
+// message-ID and payload conventions (the Go SDK uses them too): the request
+// is <update-id>/request, and the worker answers <update-id>/accept,
+// <update-id>/complete, or <update-id>/reject.
+
+func srvUnmarshalAny[T proto.Message](t require.TestingT, a *anypb.Any) T {
+	if th, ok := t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	msg, err := a.UnmarshalNew()
+	require.NoError(t, err)
+	typed, ok := msg.(T)
+	require.True(t, ok, "message is %T, not the requested type", msg)
+	return typed
+}
+
+func srvUseRunID(tv *srvTestVars, useRunID bool, runID string) *srvTestVars {
+	if useRunID {
+		return tv.WithRunID(runID)
+	}
+	return tv
+}
+
+func srvProtocolMessageCommand(messageID string) *commandpb.Command {
+	return &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+		Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{
+			ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{MessageId: messageID},
+		},
+	}
+}
+
+func (s *srvSuite) UpdateAcceptCommands(tv *srvTestVars) []*commandpb.Command {
+	return []*commandpb.Command{srvProtocolMessageCommand(tv.MessageID() + "_update-accepted")}
+}
+
+func (s *srvSuite) UpdateCompleteCommands(tv *srvTestVars) []*commandpb.Command {
+	return []*commandpb.Command{srvProtocolMessageCommand(tv.MessageID() + "_update-completed")}
+}
+
+func (s *srvSuite) UpdateAcceptCompleteCommands(tv *srvTestVars) []*commandpb.Command {
+	return append(s.UpdateAcceptCommands(tv), s.UpdateCompleteCommands(tv)...)
+}
+
+func (s *srvSuite) UpdateRejectCommands(tv *srvTestVars) []*commandpb.Command {
+	return []*commandpb.Command{srvProtocolMessageCommand(tv.MessageID() + "_update-rejected")}
+}
+
+func srvUpdateProtocolMessage(protocolInstanceID, id string, body proto.Message) *protocolpb.Message {
+	packed, err := anypb.New(body)
+	if err != nil {
+		panic(err)
+	}
+	return &protocolpb.Message{
+		Id:                 id,
+		ProtocolInstanceId: protocolInstanceID,
+		Body:               packed,
+	}
+}
+
+func (s *srvSuite) updateRequestFromMessage(t require.TestingT, requestMsg *protocolpb.Message) *updatepb.Request {
+	s.t.Helper()
+	return srvUnmarshalAny[*updatepb.Request](t, requestMsg.GetBody())
+}
+
+func (s *srvSuite) UpdateAcceptMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
+	s.t.Helper()
+	return []*protocolpb.Message{srvUpdateProtocolMessage(requestMsg.GetProtocolInstanceId(), tv.MessageID()+"_update-accepted", &updatepb.Acceptance{
+		AcceptedRequestMessageId:         requestMsg.GetId(),
+		AcceptedRequestSequencingEventId: requestMsg.GetEventId(),
+		AcceptedRequest:                  s.updateRequestFromMessage(s.t, requestMsg),
+	})}
+}
+
+func (s *srvSuite) UpdateCompleteMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
+	s.t.Helper()
+	protocolInstanceID := requestMsg.GetProtocolInstanceId()
+	return []*protocolpb.Message{srvUpdateProtocolMessage(protocolInstanceID, tv.MessageID()+"_update-completed", &updatepb.Response{
+		Meta:    &updatepb.Meta{UpdateId: protocolInstanceID, Identity: tv.ClientIdentity()},
+		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: payloads.EncodeString("success-result-of-" + protocolInstanceID)}},
+	})}
+}
+
+func (s *srvSuite) UpdateAcceptCompleteMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
+	return append(s.UpdateAcceptMessages(tv, requestMsg), s.UpdateCompleteMessages(tv, requestMsg)...)
+}
+
+func (s *srvSuite) UpdateRejectMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
+	s.t.Helper()
+	return []*protocolpb.Message{srvUpdateProtocolMessage(requestMsg.GetProtocolInstanceId(), tv.MessageID()+"_update-rejected", &updatepb.Rejection{
+		RejectedRequestMessageId:         requestMsg.GetId(),
+		RejectedRequestSequencingEventId: requestMsg.GetEventId(),
+		RejectedRequest:                  s.updateRequestFromMessage(s.t, requestMsg),
+		Failure:                          &failurepb.Failure{Message: "rejection-of-" + tv.UpdateID()},
+	})}
+}
+
+type srvUpdateResponseErr struct {
+	response *workflowservice.UpdateWorkflowExecutionResponse
+	err      error
+}
+
+func (s *srvSuite) startWorkflowRequest(tv *srvTestVars) *workflowservice.StartWorkflowExecutionRequest {
+	return &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:    tv.Any().String(),
+		Namespace:    s.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+	}
+}
+
+func (s *srvSuite) startWorkflow(tv *srvTestVars) string {
+	s.t.Helper()
+	startResp, err := s.FrontendClient().StartWorkflowExecution(testcore.NewContext(), s.startWorkflowRequest(tv))
+	s.NoError(err)
+	return startResp.GetRunId()
+}
+
+func (s *srvSuite) updateWorkflowRequest(tv *srvTestVars, waitPolicy *updatepb.WaitPolicy) *workflowservice.UpdateWorkflowExecutionRequest {
+	return &workflowservice.UpdateWorkflowExecutionRequest{
+		Namespace:         s.Namespace().String(),
+		WorkflowExecution: tv.WorkflowExecution(),
+		WaitPolicy:        waitPolicy,
+		Request: &updatepb.Request{
+			Meta: &updatepb.Meta{UpdateId: tv.UpdateID()},
+			Input: &updatepb.Input{
+				Name: tv.HandlerName(),
+				Args: payloads.EncodeString("args-value-of-" + tv.UpdateID()),
+			},
+		},
+	}
+}
+
+func (s *srvSuite) waitUpdateAdmitted(tv *srvTestVars) {
+	s.t.Helper()
+	require.EventuallyWithT(s.t, func(collect *assert.CollectT) {
+		pollResp, pollErr := s.FrontendClient().PollWorkflowExecutionUpdate(testcore.NewContext(), &workflowservice.PollWorkflowExecutionUpdateRequest{
+			Namespace:  s.Namespace().String(),
+			UpdateRef:  tv.UpdateRef(),
+			WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED},
+		})
+		require.NoError(collect, pollErr)
+		require.GreaterOrEqual(collect, pollResp.GetStage(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED)
+	}, 5*time.Second, 10*time.Millisecond, "update %s did not reach Admitted stage", tv.UpdateID())
+}
+
+func (s *srvSuite) sendUpdateInternal(ctx context.Context, tv *srvTestVars, waitPolicy *updatepb.WaitPolicy, requireNoError bool) <-chan srvUpdateResponseErr {
+	s.t.Helper()
+	updateResultCh := make(chan srvUpdateResponseErr)
+	go func() {
+		updateResp, updateErr := s.FrontendClient().UpdateWorkflowExecution(ctx, s.updateWorkflowRequest(tv, waitPolicy))
+		// It is important to do assert here (before writing to channel which doesn't have readers yet)
+		// to fail fast without trying to process update in wtHandler.
+		if requireNoError {
+			require.NoError(s.T(), updateErr)
+		}
+		updateResultCh <- srvUpdateResponseErr{response: updateResp, err: updateErr}
+	}()
+	s.waitUpdateAdmitted(tv)
+	return updateResultCh
+}
+
+func (s *srvSuite) sendUpdateNoErrorInternal(tv *srvTestVars, waitPolicy *updatepb.WaitPolicy) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
+	s.t.Helper()
+	retCh := make(chan *workflowservice.UpdateWorkflowExecutionResponse)
+	syncCh := make(chan struct{})
+	go func() {
+		urCh := s.sendUpdateInternal(testcore.NewContext(), tv, waitPolicy, true)
+		// Unblock return only after the server admits update.
+		syncCh <- struct{}{}
+		// Unblocked when an update result is ready.
+		retCh <- (<-urCh).response
+	}()
+	<-syncCh
+	return retCh
+}
+
+func (s *srvSuite) sendUpdate(ctx context.Context, tv *srvTestVars) <-chan srvUpdateResponseErr {
+	s.t.Helper()
+	return s.sendUpdateInternal(ctx, tv, nil, false)
+}
+
+func (s *srvSuite) sendUpdateNoError(tv *srvTestVars) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
+	s.t.Helper()
+	return s.sendUpdateNoErrorInternal(tv, nil)
+}
+
+func (s *srvSuite) sendUpdateNoErrorWaitPolicyAccepted(tv *srvTestVars) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
+	s.t.Helper()
+	return s.sendUpdateNoErrorInternal(tv, &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED})
+}
 
 // --- TaskPoller subset ---------------------------------------------------------
 
@@ -1138,7 +1407,17 @@ func srvErrorType(err error) string {
 
 // --- small subset of common/testing/taskpoller -------------------------------
 
+var errSrvNoWorkflowTaskAvailable = errors.New("no workflow task available")
 var errSrvNoActivityTaskAvailable = errors.New("no activity task available")
+
+var taskpoller = srvTaskpollerShim{}
+
+type srvTaskpollerShim struct{}
+
+// DrainWorkflowTask returns an empty RespondWorkflowTaskCompletedRequest.
+func (srvTaskpollerShim) DrainWorkflowTask(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+	return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+}
 
 type srvModernTaskPoller struct {
 	t         *testing.T
@@ -1148,6 +1427,50 @@ type srvModernTaskPoller struct {
 
 func (s *srvSuite) TaskPoller() *srvModernTaskPoller {
 	return &srvModernTaskPoller{t: s.t, client: s.FrontendClient(), namespace: s.Namespace().String()}
+}
+
+func (p *srvModernTaskPoller) PollAndHandleWorkflowTask(
+	tv *srvTestVars,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	p.t.Helper()
+	ctx, cancel := srvPollCtx()
+	defer cancel()
+	resp, err := p.client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: p.namespace,
+		TaskQueue: tv.TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || len(resp.TaskToken) == 0 {
+		return nil, errSrvNoWorkflowTaskAvailable
+	}
+	reply, handlerErr := handler(resp)
+	if handlerErr != nil {
+		_, err = p.client.RespondWorkflowTaskFailed(testcore.NewContext(), &workflowservice.RespondWorkflowTaskFailedRequest{
+			Namespace: p.namespace,
+			TaskToken: resp.TaskToken,
+			Cause:     enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+			Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(handlerErr),
+			Identity:  tv.WorkerIdentity(),
+		})
+		return nil, err
+	}
+	if reply == nil {
+		return nil, errors.New("missing RespondWorkflowTaskCompletedRequest return")
+	}
+	if reply.Namespace == "" {
+		reply.Namespace = p.namespace
+	}
+	if len(reply.TaskToken) == 0 {
+		reply.TaskToken = resp.TaskToken
+	}
+	if reply.Identity == "" {
+		reply.Identity = tv.WorkerIdentity()
+	}
+	return p.client.RespondWorkflowTaskCompleted(testcore.NewContext(), reply)
 }
 
 func (p *srvModernTaskPoller) PollAndHandleActivityTask(

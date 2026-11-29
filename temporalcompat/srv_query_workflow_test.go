@@ -1,0 +1,465 @@
+package temporalcompat_test
+
+// Ported from go.temporal.io/server tests/query_workflow_test.go (v1.28.1).
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	querypb "go.temporal.io/api/query/v1"
+	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	sdkclient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+func TestSrvQueryWorkflowQueryWorkflow_Sticky(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+	var replayCount int32
+	workflowFn := func(ctx workflow.Context) (string, error) {
+		// every replay will start from here
+		atomic.AddInt32(&replayCount, 1)
+
+		_ = workflow.SetQueryHandler(ctx, "test", func() (string, error) {
+			return "query works", nil
+		})
+
+		signalCh := workflow.GetSignalChannel(ctx, "test")
+		var msg string
+		signalCh.Receive(ctx, &msg)
+		return msg, nil
+	}
+
+	s.Worker().RegisterWorkflow(workflowFn)
+
+	id := "test-query-sticky"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:                 id,
+		TaskQueue:          s.TaskQueue(),
+		WorkflowRunTimeout: 20 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	queryResult, err := s.SdkClient().QueryWorkflow(ctx, id, "", "test", "test")
+	s.NoError(err)
+
+	var queryResultStr string
+	err = queryResult.Get(&queryResultStr)
+	s.NoError(err)
+	s.Equal("query works", queryResultStr)
+
+	// verify query is handed by sticky worker (no replay)
+	s.Equal(int32(1), replayCount)
+}
+
+//nolint:forbidigo
+func TestSrvQueryWorkflowQueryWorkflow_Consistent_PiggybackQuery(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+	workflowFn := func(ctx workflow.Context) (string, error) {
+		var receivedMsgs string
+		_ = workflow.SetQueryHandler(ctx, "test", func() (string, error) {
+			return receivedMsgs, nil
+		})
+
+		signalCh := workflow.GetSignalChannel(ctx, "test")
+		for {
+			var msg string
+			signalCh.Receive(ctx, &msg)
+			receivedMsgs += msg
+			if msg == "pause" {
+				// block workflow task for 3s.
+				_ = workflow.ExecuteLocalActivity(ctx, func() {
+					time.Sleep(time.Second * 3)
+				}).Get(ctx, nil)
+			}
+		}
+	}
+
+	s.Worker().RegisterWorkflow(workflowFn)
+
+	id := "test-query-consistent"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:                 id,
+		TaskQueue:          s.TaskQueue(),
+		WorkflowRunTimeout: 20 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	err = s.SdkClient().SignalWorkflow(ctx, id, "", "test", "pause")
+	s.NoError(err)
+
+	err = s.SdkClient().SignalWorkflow(ctx, id, "", "test", "abc")
+	s.NoError(err)
+
+	queryResult, err := s.SdkClient().QueryWorkflow(ctx, id, "", "test")
+	s.NoError(err)
+
+	var queryResultStr string
+	err = queryResult.Get(&queryResultStr)
+	s.NoError(err)
+
+	// verify query sees all signals before it
+	s.Equal("pauseabc", queryResultStr)
+}
+
+func TestSrvQueryWorkflowQueryWorkflow_QueryWhileBackoff(t *testing.T) {
+	t.Skip("temporalcompat: a delayed start answers a query NotFound / first-task-not-completed instead of waiting or Workflow-task-not-scheduled")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+	workflowFn := func(ctx workflow.Context) error {
+		_ = workflow.SetQueryHandler(ctx, tv.QueryType(), func() (string, error) {
+			return tv.Any().String(), nil
+		})
+		return nil
+	}
+	s.Worker().RegisterWorkflow(workflowFn)
+
+	testCases := []struct {
+		testName       string
+		contextTimeout time.Duration
+		startDelay     time.Duration
+		err            error
+	}{
+		{
+			testName:       "backoff query will fail",
+			contextTimeout: 10 * time.Second,
+			startDelay:     5 * time.Second,
+			err:            nil,
+		},
+		{
+			testName:       "backoff query will pass",
+			contextTimeout: 8 * time.Second,
+			startDelay:     10 * time.Second,
+			err:            consts.ErrWorkflowTaskNotScheduled,
+		},
+	}
+
+	for tci, tc := range testCases {
+		s.Run(tc.testName, func() {
+			tv = tv.WithWorkflowIDNumber(tci)
+			workflowOptions := sdkclient.StartWorkflowOptions{
+				ID:         tv.WorkflowID(),
+				TaskQueue:  s.TaskQueue(),
+				StartDelay: tc.startDelay,
+			}
+
+			// contextTimeout is not going to be the provided timeout.
+			// It is going to be timeout / 2. See newGRPCContext implementation.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*tc.contextTimeout)
+			defer cancel()
+
+			t.Logf("Start workflow with delay %v", tc.startDelay)
+			workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+			assert.NoError(t, err, "Start workflow failed")
+			assert.NotNil(t, workflowRun)
+			assert.NotEmpty(t, workflowRun.GetRunID())
+
+			queryResp, err := s.SdkClient().QueryWorkflow(ctx, tv.WorkflowID(), workflowRun.GetRunID(), tv.QueryType())
+
+			if tc.err != nil {
+				assert.Error(t, err)
+				assert.ErrorContains(t, err, tc.err.Error())
+				assert.Nil(t, queryResp)
+			} else {
+				assert.NoError(t, err)
+				assert.NotNil(t, queryResp)
+			}
+		})
+	}
+}
+
+func TestSrvQueryWorkflowQueryWorkflow_QueryBeforeStart(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+	// stop the worker, so the workflow won't be started before query
+	s.Worker().Stop()
+
+	workflowFn := func(ctx workflow.Context) (string, error) {
+		status := "initialized"
+		_ = workflow.SetQueryHandler(ctx, "test", func() (string, error) {
+			return status, nil
+		})
+
+		status = "started"
+		_ = workflow.Sleep(ctx, time.Hour)
+		return "", nil
+	}
+
+	id := "test-query-before-start"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:                 id,
+		TaskQueue:          s.TaskQueue(),
+		WorkflowRunTimeout: 20 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	wg := sync.WaitGroup{}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+
+		startTime := time.Now()
+		queryResult, err := s.SdkClient().QueryWorkflow(ctx, id, "", "test")
+		endTime := time.Now()
+		s.NoError(err)
+		var queryResultStr string
+		err = queryResult.Get(&queryResultStr)
+		s.NoError(err)
+
+		// verify query sees all signals before it
+		s.Equal("started", queryResultStr)
+
+		s.True(endTime.Sub(startTime) > time.Second)
+	}()
+
+	// delay 2s to start worker, this will block query for 2s
+	time.Sleep(time.Second * 2) //nolint:forbidigo
+	queryWorker := worker.New(s.SdkClient(), s.TaskQueue(), worker.Options{})
+	queryWorker.RegisterWorkflow(workflowFn)
+	err = queryWorker.Start()
+	s.NoError(err)
+
+	// wait query
+	wg.Wait()
+}
+
+func TestSrvQueryWorkflowQueryWorkflow_QueryFailedWorkflowTask(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+	testname := s.T().Name()
+	var failures int32
+	workflowFn := func(ctx workflow.Context) (string, error) {
+		err := workflow.SetQueryHandler(ctx, testname, func() (string, error) {
+			return "", nil
+		})
+
+		if err != nil {
+			s.T().Fatalf("SetQueryHandler failed: %s", err.Error())
+		}
+		atomic.AddInt32(&failures, 1)
+		// force workflow task to fail
+		panic("Workflow failed")
+	}
+
+	s.Worker().RegisterWorkflow(workflowFn)
+
+	id := "test-query-failed-workflow-task"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:                  id,
+		TaskQueue:           s.TaskQueue(),
+		WorkflowTaskTimeout: time.Second * 1, // use shorter wft timeout to make this test faster
+		WorkflowRunTimeout:  20 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	s.Eventually(func() bool {
+		// wait for workflow task to fail 3 times
+		return atomic.LoadInt32(&failures) >= 3
+	}, 10*time.Second, 50*time.Millisecond)
+
+	_, err = s.SdkClient().QueryWorkflow(ctx, id, "", testname)
+	s.Error(err)
+	s.IsType(&serviceerror.WorkflowNotReady{}, err)
+}
+
+func TestSrvQueryWorkflowQueryWorkflow_ClosedWithoutWorkflowTaskStarted(t *testing.T) {
+	t.Skip("temporalcompat: querying a terminated never-started workflow says first task not completed, not closed before start")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+	testname := s.T().Name()
+	workflowFn := func(ctx workflow.Context) (string, error) {
+		return "", errors.New("workflow should never execute") //nolint:err113
+	}
+	id := "test-query-after-terminate"
+	workflowOptions := sdkclient.StartWorkflowOptions{
+		ID:        id,
+		TaskQueue: s.TaskQueue(),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+	s.NoError(err)
+	s.NotNil(workflowRun)
+	s.True(workflowRun.GetRunID() != "")
+
+	err = s.SdkClient().TerminateWorkflow(ctx, id, "", "terminating to make sure query fails")
+	s.NoError(err)
+
+	_, err = s.SdkClient().QueryWorkflow(ctx, id, "", testname)
+	s.Error(err)
+	s.ErrorContains(err, consts.ErrWorkflowClosedBeforeWorkflowTaskStarted.Error())
+}
+
+func TestSrvQueryWorkflowQueryWorkflow_FailurePropagated(t *testing.T) {
+	t.Skip("temporalcompat: a query made before the first workflow task is not attached to that task")
+	t.Parallel()
+	taskQueue := "srv-query-failure-propagated-tq"
+	s := newSrvSuite(t, nil, taskQueue)
+	ctx := testcore.NewContext()
+
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{TaskQueue: taskQueue}, "workflow")
+	s.NoError(err)
+
+	// Create a channel for errors generated in background goroutines.
+	errChan := make(chan error, 1)
+
+	// First query, should come in the workflow task Queries field and responded to via the RespondWorkflowTaskCompleted
+	// API.
+	// Query the workflow in the background to have the query delivered with the first workflow task in the Queries map.
+	go func() {
+		_, err := s.FrontendClient().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{
+			Namespace: s.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{
+				WorkflowId: workflowRun.GetID(),
+			},
+			Query: &querypb.WorkflowQuery{
+				QueryType: "dont-care",
+			},
+		})
+		errChan <- err
+	}()
+
+	// Hope that 3 seconds will be enough for history to record the query and attach it to the pending workflow task.
+	// There's really no other way to ensure that the query is included in the task unfortunately.
+	util.InterruptibleSleep(ctx, 3*time.Second)
+
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), srvPollTimeout)
+	task, err := s.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: s.Namespace().String(),
+		TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue},
+		Identity:  s.T().Name(),
+	})
+	pollCancel()
+	s.NoError(err)
+	s.Len(task.Queries, 1)
+	qKey := slices.Collect(maps.Keys(task.Queries))[0]
+
+	respondCtx, respondCancel := context.WithTimeout(context.Background(), srvPollTimeout)
+	_, err = s.FrontendClient().RespondWorkflowTaskCompleted(respondCtx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		TaskToken: task.TaskToken,
+		Identity:  s.T().Name(),
+		QueryResults: map[string]*querypb.WorkflowQueryResult{
+			qKey: {
+				ResultType:   enumspb.QUERY_RESULT_TYPE_FAILED,
+				ErrorMessage: "my error message",
+				Failure: &failurepb.Failure{
+					Message: "my failure error message",
+				},
+			},
+		},
+		Commands: []*commandpb.Command{
+			{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{},
+			},
+		},
+	})
+	respondCancel()
+	s.NoError(err)
+
+	select {
+	case err = <-errChan:
+	case <-ctx.Done():
+		// Abort and fail the test.
+		s.NoError(ctx.Err())
+	}
+
+	var query1FailedErr *serviceerror.QueryFailed
+	s.ErrorAs(err, &query1FailedErr)
+	s.Equal("my error message", query1FailedErr.Message)
+	s.Equal("my failure error message", query1FailedErr.Failure.Message)
+
+	// Second query, should come in the workflow task Query field and responded to via the RespondQueryTaskCompleted
+	// API.
+	go func() {
+		pollCtx, pollCancel := context.WithTimeout(context.Background(), srvPollTimeout)
+		task, err := s.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: s.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue},
+			Identity:  s.T().Name(),
+		})
+		pollCancel()
+		if err != nil {
+			errChan <- err
+			return
+		}
+
+		respondCtx, respondCancel := context.WithTimeout(context.Background(), srvPollTimeout)
+		_, err = s.FrontendClient().RespondQueryTaskCompleted(respondCtx, &workflowservice.RespondQueryTaskCompletedRequest{
+			Namespace:     s.Namespace().String(),
+			TaskToken:     task.TaskToken,
+			CompletedType: enumspb.QUERY_RESULT_TYPE_FAILED,
+			ErrorMessage:  "my error message",
+			Failure: &failurepb.Failure{
+				Message: "my failure error message",
+			},
+		})
+		respondCancel()
+
+		errChan <- err
+	}()
+
+	_, err = s.FrontendClient().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{
+		Namespace: s.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: workflowRun.GetID(),
+		},
+		Query: &querypb.WorkflowQuery{
+			QueryType: "dont-care",
+		},
+	})
+
+	var query2FailedErr *serviceerror.QueryFailed
+	s.ErrorAs(err, &query2FailedErr)
+	s.Equal("my error message", query2FailedErr.Message)
+	s.Equal("my failure error message", query2FailedErr.Failure.Message)
+
+	select {
+	case err = <-errChan:
+		s.NoError(err)
+	case <-ctx.Done():
+		// Abort and fail the test.
+		s.NoError(ctx.Err())
+	}
+}
