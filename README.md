@@ -34,6 +34,7 @@ Romancy is a Go port of [Edda](https://github.com/i2y/edda) (Python), providing 
 - 🧩 **Actor OS Primitives**: Names, monitors, capabilities and sealed channels, tasks, an actor filesystem and supervision trees, shared with Edda and Shikibu
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery without polling
 - 🤖 **LLM Integration**: Durable LLM calls via bucephalus with automatic caching for replay
+- 🕰️ **Temporal Compatibility (experimental)**: Run unmodified Temporal SDK workers and clients on Romancy's SQL database (`temporalcompat`)
 
 ## Documentation
 
@@ -764,6 +765,50 @@ Via bucephalus, Romancy supports:
 - **OpenAI** (GPT models)
 - **Google Gemini**
 
+## Temporal Compatibility (experimental)
+
+`temporalcompat` serves Temporal's `WorkflowService` over gRPC on top of a Romancy app, so that unmodified Temporal SDK workers and clients run on Romancy's SQL database instead of a Temporal cluster. Its reference is Temporal server v1.28.1 with its default dynamic config, as the Go SDK v1.52.0 sees it: the same responses and errors, and the same histories, event for event.
+
+```go
+import (
+    "github.com/i2y/romancy"
+    "github.com/i2y/romancy/temporalcompat"
+    "go.temporal.io/sdk/client"
+    "go.temporal.io/sdk/worker"
+)
+
+app := romancy.NewApp(romancy.WithDatabase("workflow.db"))
+fe := temporalcompat.New(app, temporalcompat.Options{TaskQueues: []string{"orders"}})
+fe.Start() // before app.Start
+if err := app.Start(ctx); err != nil {
+    log.Fatal(err)
+}
+
+// In the same process, the SDK dials the frontend directly.
+c, err := client.Dial(fe.ClientOptions(client.Options{}))
+if err != nil {
+    log.Fatal(err)
+}
+w := worker.New(c, "orders", worker.Options{})
+w.RegisterWorkflow(OrderWorkflow)
+w.RegisterActivity(ChargeCard)
+if err := w.Start(); err != nil {
+    log.Fatal(err)
+}
+
+// Other processes reach it over gRPC.
+lis, err := net.Listen("tcp", "127.0.0.1:7233")
+if err != nil {
+    log.Fatal(err)
+}
+go fe.Serve(lis)
+```
+
+- It is experimental. It has been checked mainly with the Go SDK, and only on SQLite: PostgreSQL and MySQL have not been tested with it yet.
+- [`temporalcompat/COMPATIBILITY.md`](temporalcompat/COMPATIBILITY.md) lists what is not implemented and every known difference from the server, including how task queues are spread over several processes.
+- The frontend has no TLS and no authorization, like a server with the default config. Serve it only on a trusted network.
+- Temporal is a trademark of Temporal Technologies Inc. Romancy is not affiliated with or endorsed by Temporal Technologies Inc. Parts of `temporalcompat` are ported from the Temporal server (MIT license); see [`temporalcompat/NOTICE.md`](temporalcompat/NOTICE.md).
+
 ## Development
 
 ### Running Tests
@@ -786,6 +831,7 @@ romancy/
 ├── outbox/          # Transactional outbox
 ├── mcp/             # MCP (Model Context Protocol) integration
 ├── llm/             # LLM integration (via bucephalus)
+├── temporalcompat/  # Temporal WorkflowService over gRPC (experimental)
 └── internal/
     ├── storage/     # Database abstraction
     └── replay/      # Deterministic replay engine

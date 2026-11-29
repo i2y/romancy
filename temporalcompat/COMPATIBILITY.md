@@ -101,6 +101,9 @@ Also not implemented:
 - **Reset**'s post-reset operation `UpdateWorkflowOptions` (refused with
   `Unimplemented`).
 - **Describe** does not report `AutoResetPoints`.
+- **TLS and authorization.** The frontend serves without TLS and authorizes
+  every request, as a server with the default config does. The server's TLS
+  settings, authorizer and claim mapper have no counterpart.
 - The `BuildIds` and `BinaryChecksums` search attributes are reserved but
   not maintained.
 
