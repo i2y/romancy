@@ -3,13 +3,13 @@ package temporalcompat_test
 // Ported from go.temporal.io/server tests/client_misc_test.go (v1.28.1).
 // TestStickyAutoReset and Test_BufferedQuery use the admin service's
 // DescribeMutableState. TestTooManyCancelRequests inspects the server's
-// persistence directly. TestBatchReset and TestBatchResetByBuildId use
-// ResetWorkflowExecution (the latter also worker versioning); those tests are
-// present but skip as unsupported.
+// persistence directly. TestBatchResetByBuildId uses worker
+// versioning and skips as unsupported.
 
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -893,9 +893,72 @@ func TestSrvClientMiscBatchSignal(t *testing.T) {
 }
 
 func TestSrvClientMiscBatchReset(t *testing.T) {
-	t.Skip("not supported: ResetWorkflowExecution")
+	t.Skip("temporalcompat: batch reset")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	var count atomic.Int32
+
+	activityFn := func(ctx context.Context) (int32, error) {
+		if val := count.Load(); val != 0 {
+			return val, nil
+		}
+		return 0, temporal.NewApplicationError("some random error", "", false, nil)
+	}
+	workflowFn := func(ctx workflow.Context) (int, error) {
+		ao := workflow.ActivityOptions{
+			ScheduleToStartTimeout: 20 * time.Second,
+			StartToCloseTimeout:    40 * time.Second,
+		}
+		ctx = workflow.WithActivityOptions(ctx, ao)
+
+		var result int
+		err := workflow.ExecuteActivity(ctx, activityFn).Get(ctx, &result)
+		return result, err
+	}
+	s.Worker().RegisterWorkflow(workflowFn)
+	s.Worker().RegisterActivity(activityFn)
+
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(context.Background(), sdkclient.StartWorkflowOptions{
+		ID:                       srvUUID(),
+		TaskQueue:                s.TaskQueue(),
+		WorkflowExecutionTimeout: 10 * time.Second,
+	}, workflowFn)
+	s.NoError(err)
+
+	// make sure it failed the first time
+	var result int
+	err = workflowRun.Get(context.Background(), &result)
+	s.Error(err)
+
+	count.Add(1)
+
+	_, err = s.SdkClient().WorkflowService().StartBatchOperation(context.Background(), &workflowservice.StartBatchOperationRequest{
+		Namespace: s.Namespace().String(),
+		Operation: &workflowservice.StartBatchOperationRequest_ResetOperation{
+			ResetOperation: &batchpb.BatchOperationReset{
+				ResetType: enumspb.RESET_TYPE_FIRST_WORKFLOW_TASK, //nolint:staticcheck // as the server test
+			},
+		},
+		Executions: []*commonpb.WorkflowExecution{ //nolint:staticcheck // as the server test
+			{
+				WorkflowId: workflowRun.GetID(),
+				RunId:      workflowRun.GetRunID(),
+			},
+		},
+		JobId:  srvUUID(),
+		Reason: "test",
+	})
+	s.NoError(err)
+
+	// latest run should complete successfully
+	s.Eventually(func() bool {
+		workflowRun = s.SdkClient().GetWorkflow(context.Background(), workflowRun.GetID(), "")
+		err = workflowRun.Get(context.Background(), &result)
+		return err == nil && result == 1
+	}, 5*time.Second, 200*time.Millisecond)
 }
 
 func TestSrvClientMiscBatchResetByBuildId(t *testing.T) {
-	t.Skip("not supported: ResetWorkflowExecution")
+	t.Skip("not supported: worker versioning/build IDs")
 }

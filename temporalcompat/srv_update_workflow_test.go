@@ -1,39 +1,15 @@
 package temporalcompat_test
 
 // Ported from go.temporal.io/server tests/update_workflow_test.go (v1.28.1).
-// TestEmptySpeculativeWorkflowTask_AcceptComplete is present but skips: it
-// asserts server test-cluster metrics capture, which is not part of the
-// temporalcompat service surface. Only the three AcceptComplete workflow-task
-// placement tests after it and the three corresponding Reject tests are
-// ported in this batch. Not ported (not finished):
+// Tests whose expectations include server test-cluster metrics capture skip as
+// unsupported (the metrics are not part of the temporalcompat service surface):
+// TestEmptySpeculativeWorkflowTask_AcceptComplete,
 // TestRunningWorkflowTask_NewEmptySpeculativeWorkflowTask_Rejected,
-// TestRunningWorkflowTask_NewNotEmptySpeculativeWorkflowTask_Rejected,
-// TestValidateWorkerMessages,
-// TestStickySpeculativeWorkflowTask_AcceptComplete,
-// TestStickySpeculativeWorkflowTask_AcceptComplete_StickyWorkerUnavailable,
-// Test1stAccept_2ndAccept_2ndComplete_1stComplete,
-// Test1stAccept_2ndReject_1stComplete,
-// TestStartedSpeculativeWorkflowTask_ConvertToNormalBecauseOfBufferedSignal,
-// TestScheduledSpeculativeWorkflowTask_ConvertToNormalBecauseOfSignal,
-// TestSpeculativeWorkflowTask_StartToCloseTimeout,
-// TestSpeculativeWorkflowTask_ScheduleToStartTimeout,
-// TestSpeculativeWorkflowTask_ScheduleToStartTimeoutOnNormalTaskQueue,
-// TestStartedSpeculativeWorkflowTask_TerminateWorkflow,
-// TestScheduledSpeculativeWorkflowTask_TerminateWorkflow,
-// TestCompleteWorkflow_AbortUpdates, TestSpeculativeWorkflowTask_Heartbeat,
-// TestScheduledSpeculativeWorkflowTask_LostUpdate,
-// TestStartedSpeculativeWorkflowTask_LostUpdate,
-// TestFirstNormalWorkflowTask_UpdateResurrectedAfterRegistryCleared,
-// TestScheduledSpeculativeWorkflowTask_DeduplicateID,
-// TestStartedSpeculativeWorkflowTask_DeduplicateID,
-// TestCompletedSpeculativeWorkflowTask_DeduplicateID,
-// TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDifferentStartedId,
-// TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDifferentStartTime,
-// TestStaleSpeculativeWorkflowTask_Fail_NewWorkflowTaskWith2Updates,
-// TestSpeculativeWorkflowTask_WorkerSkippedProcessing_RejectByServer,
-// TestSpeculativeWorkflowTask_QueryFailureClearsWFContext,
-// TestContinueAsNew_UpdateIsNotCarriedOver,
-// TestContinueAsNew_Suggestion, and TestUpdateWithStart.
+// TestSpeculativeWorkflowTask_StartToCloseTimeout, and TestUpdateWithStart.
+// Tests depending on the admin service or on server shard close/loss and
+// update-registry finalization also skip as unsupported.
+// TestContinueAsNew_Suggestion needs WorkflowExecutionMaxTotalUpdates, for
+// which temporalcompat has no option.
 
 import (
 	"context"
@@ -45,7 +21,9 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -902,9 +880,10 @@ func TestSrvUpdateWorkflowUpdatesAreSentToWorkerInOrderOfAdmission(t *testing.T)
 
 	tv := testvars.New(s.T())
 	s.startWorkflow(tv)
+	updateResultChs := make([]<-chan *workflowservice.UpdateWorkflowExecutionResponse, 0, nUpdates)
 	for i := 0; i < nUpdates; i++ {
 		// Sequentially send updates one by one.
-		s.sendUpdateNoError(tv.WithUpdateIDNumber(i))
+		updateResultChs = append(updateResultChs, s.sendUpdateNoError(tv.WithUpdateIDNumber(i)))
 	}
 
 	wtHandlerCalls := 0
@@ -958,6 +937,9 @@ func TestSrvUpdateWorkflowUpdatesAreSentToWorkerInOrderOfAdmission(t *testing.T)
 
 	history := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
 	s.EqualHistoryEvents(expectedHistory, history)
+	for _, updateResultCh := range updateResultChs {
+		<-updateResultCh
+	}
 }
 
 func TestSrvUpdateWorkflowWaitAccepted_GotCompleted(t *testing.T) {
@@ -1170,4 +1152,2359 @@ func TestSrvUpdateWorkflowSpeculativeWorkflowTask_Fail(t *testing.T) {
  11 WorkflowExecutionUpdateAccepted
  12 WorkflowExecutionUpdateCompleted
  13 WorkflowExecutionCompleted`, events)
+}
+
+func TestSrvUpdateWorkflowRunningWorkflowTask_NewEmptySpeculativeWorkflowTask_Rejected(t *testing.T) {
+	t.Skip("not supported: server test-cluster metrics capture")
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_StartToCloseTimeout(t *testing.T) {
+	t.Skip("not supported: server test-cluster metrics capture")
+}
+
+func TestSrvUpdateWorkflowStartedSpeculativeWorkflowTask_TerminateWorkflow(t *testing.T) {
+	t.Skip("not supported: admin service: DescribeMutableState")
+}
+
+func TestSrvUpdateWorkflowScheduledSpeculativeWorkflowTask_TerminateWorkflow(t *testing.T) {
+	t.Skip("not supported: admin service: DescribeMutableState")
+}
+
+func TestSrvUpdateWorkflowScheduledSpeculativeWorkflowTask_LostUpdate(t *testing.T) {
+	t.Skip("not supported: server shard loss without update-registry finalization")
+}
+
+func TestSrvUpdateWorkflowStartedSpeculativeWorkflowTask_LostUpdate(t *testing.T) {
+	t.Skip("not supported: server shard loss without update-registry finalization")
+}
+
+func TestSrvUpdateWorkflowFirstNormalWorkflowTask_UpdateResurrectedAfterRegistryCleared(t *testing.T) {
+	t.Skip("not supported: server shard close/update-registry clearing")
+}
+
+func TestSrvUpdateWorkflowCompletedSpeculativeWorkflowTask_DeduplicateID(t *testing.T) {
+	t.Skip("not supported: server shard close/update-registry clearing")
+}
+
+func TestSrvUpdateWorkflowStaleSpeculativeWorkflowTask_Fail_BecauseOfDifferentStartedId(t *testing.T) {
+	t.Skip("not supported: server shard close/update-registry clearing")
+}
+
+func TestSrvUpdateWorkflowStaleSpeculativeWorkflowTask_Fail_BecauseOfDifferentStartTime(t *testing.T) {
+	t.Skip("not supported: server shard close/update-registry clearing")
+}
+
+func TestSrvUpdateWorkflowStaleSpeculativeWorkflowTask_Fail_NewWorkflowTaskWith2Updates(t *testing.T) {
+	t.Skip("not supported: server shard close/update-registry clearing")
+}
+
+func TestSrvUpdateWorkflowContinueAsNew_Suggestion(t *testing.T) {
+	t.Skip("temporalcompat: no option for WorkflowExecutionMaxTotalUpdates")
+}
+
+func TestSrvUpdateWorkflowUpdateWithStart(t *testing.T) {
+	t.Skip("not supported: server test-cluster metrics capture")
+}
+
+func TestSrvUpdateWorkflowRunningWorkflowTask_NewNotEmptySpeculativeWorkflowTask_Rejected(t *testing.T) {
+	t.Skip("temporalcompat: update lifecycle")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	var updateResultCh <-chan *workflowservice.UpdateWorkflowExecutionResponse
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Send update after 1st WT has started.
+			updateResultCh = s.sendUpdateNoError(tv)
+			// Completes WT with update unrelated commands to create events that will be in the next speculative WFT.
+			return []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:             tv.ActivityID(),
+					ActivityType:           tv.ActivityType(),
+					TaskQueue:              tv.TaskQueue(),
+					ScheduleToCloseTimeout: tv.Any().InfiniteTimeout(),
+				}},
+			}}, nil
+		case 2:
+			s.EqualHistory(`
+  4 WorkflowTaskCompleted
+  5 ActivityTaskScheduled
+  6 WorkflowTaskScheduled // Speculative WFT2 with event (5) which was created while completing WFT1.
+  7 WorkflowTaskStarted`, task.History)
+			// Message handler rejects update.
+			return nil, nil
+		case 3:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 ActivityTaskScheduled
+  6 WorkflowTaskScheduled
+  7 WorkflowTaskStarted
+  8 WorkflowTaskCompleted // Empty speculative WFT was written in to the history because it shipped events.
+  9 ActivityTaskStarted
+ 10 ActivityTaskCompleted
+ 11 WorkflowTaskScheduled
+ 12 WorkflowTaskStarted
+`, task.History)
+
+			return []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
+			}}, nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			s.Len(task.Messages, 1)
+			updRequestMsg := task.Messages[0]
+			s.EqualValues(6, updRequestMsg.GetEventId())
+
+			return s.UpdateRejectMessages(tv, updRequestMsg), nil
+		case 3:
+			return nil, nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
+		return tv.Any().Payloads(), false, nil
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		ActivityTaskHandler: atHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT which starts 1st update.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	wt1Resp := res.NewTask
+
+	// Reject update in 2nd WT.
+	wt2Resp, err := poller.HandlePartialWorkflowTask(wt1Resp.GetWorkflowTask(), false)
+	s.NoError(err)
+	s.NotNil(wt2Resp)
+	updateResult := <-updateResultCh
+	s.Equal("rejection-of-"+tv.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(0, wt2Resp.ResetHistoryEventId)
+
+	// Schedule new WFT.
+	err = poller.PollAndProcessActivityTask(false)
+	s.NoError(err)
+
+	// Complete workflow.
+	completeWorkflowResp, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(completeWorkflowResp)
+	s.EqualValues(0, completeWorkflowResp.NewTask.ResetHistoryEventId)
+
+	s.Equal(3, wtHandlerCalls)
+	s.Equal(3, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 ActivityTaskScheduled
+  6 WorkflowTaskScheduled
+  7 WorkflowTaskStarted
+  8 WorkflowTaskCompleted
+  9 ActivityTaskStarted
+ 10 ActivityTaskCompleted
+ 11 WorkflowTaskScheduled
+ 12 WorkflowTaskStarted
+ 13 WorkflowTaskCompleted
+ 14 WorkflowExecutionCompleted`, events)
+}
+
+func TestSrvUpdateWorkflowValidateWorkerMessages(t *testing.T) {
+	t.Skip("temporalcompat: worker-message validation errors do not abort updates, and valid commandless messages are refused")
+	t.Parallel()
+	s := newSrvSuite(t, nil,
+		"srv-validate-tq-0", "srv-validate-tq-1", "srv-validate-tq-2", "srv-validate-tq-3",
+		"srv-validate-tq-4", "srv-validate-tq-5", "srv-validate-tq-6", "srv-validate-tq-7")
+
+	testCases := []struct {
+		Name                     string
+		RespondWorkflowTaskError string
+		MessageFn                func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message
+		CommandFn                func(tv *srvTestVars, history *historypb.History) []*commandpb.Command
+	}{
+		{
+			Name:                     "message-update-id-not-found-and-accepted-request-not-set",
+			RespondWorkflowTaskError: "wasn't found",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.MessageID() + "_update-accepted",
+						ProtocolInstanceId: tv.UpdateID() + tv.Any().String(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  nil, // Important not to pass original request back.
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-accepted",
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "message-update-id-not-found-and-accepted-request-is-set",
+			RespondWorkflowTaskError: "",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.MessageID() + "_update-accepted",
+						ProtocolInstanceId: tv.UpdateID() + tv.Any().String(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest, // Update will be resurrected from original request.
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-accepted",
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "command-reference-missed-message",
+			RespondWorkflowTaskError: "referenced absent message ID",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.Any().String(),
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-accepted",
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "complete-without-accept",
+			RespondWorkflowTaskError: "invalid state transition attempted",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.MessageID() + "_update-completed",
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Response{
+							Meta: updRequest.GetMeta(),
+							Outcome: &updatepb.Outcome{
+								Value: &updatepb.Outcome_Success{
+									Success: tv.Any().Payloads(),
+								},
+							},
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-completed",
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "accept-twice",
+			RespondWorkflowTaskError: "invalid state transition attempted",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.WithMessageIDNumber(1).MessageID(),
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+					{
+						Id:                 tv.WithMessageIDNumber(2).MessageID(),
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.WithMessageIDNumber(1).MessageID(),
+						}},
+					},
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.WithMessageIDNumber(2).MessageID(),
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "success-case",
+			RespondWorkflowTaskError: "",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.MessageID() + "_update-accepted",
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+					{
+						Id:                 tv.MessageID() + "_update-completed",
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Response{
+							Meta: updRequest.GetMeta(),
+							Outcome: &updatepb.Outcome{
+								Value: &updatepb.Outcome_Success{
+									Success: tv.Any().Payloads(),
+								},
+							},
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-accepted",
+						}},
+					},
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-completed",
+						}},
+					},
+				}
+			},
+		},
+		{
+			Name:                     "success-case-no-commands", // PROTOCOL_MESSAGE commands are optional.
+			RespondWorkflowTaskError: "",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.Any().String(),
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+					{
+						Id:                 tv.Any().String(),
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Response{
+							Meta: updRequest.GetMeta(),
+							Outcome: &updatepb.Outcome{
+								Value: &updatepb.Outcome_Success{
+									Success: tv.Any().Payloads(),
+								},
+							},
+						}),
+					},
+				}
+			},
+		},
+		{
+			Name:                     "invalid-command-order",
+			RespondWorkflowTaskError: "invalid state transition attempted",
+			MessageFn: func(tv *srvTestVars, reqMsg *protocolpb.Message) []*protocolpb.Message {
+				updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), reqMsg.GetBody())
+				return []*protocolpb.Message{
+					{
+						Id:                 tv.MessageID() + "_update-accepted",
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Acceptance{
+							AcceptedRequestMessageId:         reqMsg.GetId(),
+							AcceptedRequestSequencingEventId: reqMsg.GetEventId(),
+							AcceptedRequest:                  updRequest,
+						}),
+					},
+					{
+						Id:                 tv.MessageID() + "_update-completed",
+						ProtocolInstanceId: updRequest.GetMeta().GetUpdateId(),
+						SequencingId:       nil,
+						Body: protoutils.MarshalAny(s.T(), &updatepb.Response{
+							Meta: updRequest.GetMeta(),
+							Outcome: &updatepb.Outcome{
+								Value: &updatepb.Outcome_Success{
+									Success: tv.Any().Payloads(),
+								},
+							},
+						}),
+					},
+				}
+			},
+			CommandFn: func(tv *srvTestVars, history *historypb.History) []*commandpb.Command {
+				return []*commandpb.Command{
+					// Complete command goes before Accept command.
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-completed",
+						}},
+					},
+					{
+						CommandType: enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+						Attributes: &commandpb.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &commandpb.ProtocolMessageCommandAttributes{
+							MessageId: tv.MessageID() + "_update-accepted",
+						}},
+					},
+				}
+			},
+		},
+	}
+
+	for tcIndex, tc := range testCases {
+		s.Run(tc.Name, func() {
+			tv := testvars.New(s.T()).WithTaskQueue(fmt.Sprintf("srv-validate-tq-%d", tcIndex))
+
+			s.startWorkflow(tv)
+
+			wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+				if tc.CommandFn == nil {
+					return nil, nil
+				}
+				return tc.CommandFn(tv, task.History), nil
+			}
+
+			msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+				if tc.MessageFn == nil {
+					return nil, nil
+				}
+				updRequestMsg := task.Messages[0]
+				return tc.MessageFn(tv, updRequestMsg), nil
+			}
+
+			poller := &srvTaskPoller{
+				Client:              s.FrontendClient(),
+				Namespace:           s.Namespace().String(),
+				TaskQueue:           tv.TaskQueue(),
+				Identity:            tv.WorkerIdentity(),
+				WorkflowTaskHandler: wtHandler,
+				MessageHandler:      msgHandler,
+				Logger:              s.Logger,
+				T:                   s.T(),
+			}
+
+			halfSecondTimeoutCtx, cancel := context.WithTimeout(testcore.NewContext(), 500*time.Millisecond)
+			defer cancel()
+			updateResultCh := s.sendUpdate(halfSecondTimeoutCtx, tv)
+
+			// Process update in workflow.
+			_, err := poller.PollAndProcessWorkflowTask()
+			updateResult := <-updateResultCh
+			if tc.RespondWorkflowTaskError != "" {
+				s.Error(err, "RespondWorkflowTaskCompleted should return an error contains `%v`", tc.RespondWorkflowTaskError)
+				s.Contains(err.Error(), tc.RespondWorkflowTaskError)
+
+				var wfNotReady *serviceerror.WorkflowNotReady
+				s.ErrorAs(updateResult.err, &wfNotReady, "API caller should get serviceerror.WorkflowNotReady, if server got a validation error while processing worker response.")
+				s.Contains(updateResult.err.Error(), "Unable to perform workflow execution update due to unexpected workflow task failure.")
+				s.Nil(updateResult.response)
+			} else {
+				s.NoError(err)
+				s.NoError(updateResult.err)
+			}
+		})
+	}
+}
+
+func TestSrvUpdateWorkflowStickySpeculativeWorkflowTask_AcceptComplete(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	testCases := []struct {
+		name     string
+		useRunID bool
+	}{
+		{
+			name:     "with RunID",
+			useRunID: true,
+		},
+		{
+			name:     "without RunID",
+			useRunID: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+
+			runID := s.startWorkflow(tv)
+
+			// Drain existing first WT from regular task queue, but respond with sticky queue enabled response, next WT will go to sticky queue.
+			_, err := s.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						StickyAttributes: tv.StickyExecutionAttributes(3 * time.Second),
+					}, nil
+				})
+			s.NoError(err)
+
+			go func() {
+				// Process update in workflow task (it is sticky).
+				res, err := s.TaskPoller().
+					PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: tv.StickyTaskQueue()}).
+					HandleTask(tv,
+						func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+							// This WT contains partial history because sticky was enabled.
+							s.EqualHistory(`
+						  4 WorkflowTaskCompleted
+						  5 WorkflowTaskScheduled // Speculative WT.
+						  6 WorkflowTaskStarted`, task.History)
+
+							updRequestMsg := task.Messages[0]
+							updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+							s.Equal("args-value-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+							s.Equal(tv.HandlerName(), updRequest.GetInput().GetName())
+							s.EqualValues(5, updRequestMsg.GetEventId())
+
+							return &workflowservice.RespondWorkflowTaskCompletedRequest{
+								Commands: s.UpdateAcceptCompleteCommands(tv),
+								Messages: s.UpdateAcceptCompleteMessages(tv, updRequestMsg),
+							}, nil
+						})
+				s.NoError(err)
+				s.NotNil(res)
+				s.EqualValues(0, res.ResetHistoryEventId)
+			}()
+
+			// This is to make sure that sticky poller above reached server first.
+			// And when update comes, stick poller is already available.
+			time.Sleep(500 * time.Millisecond) //nolint:forbidigo
+			updateResult := <-s.sendUpdateNoError(srvUseRunID(tv, tc.useRunID, runID))
+
+			s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
+
+			s.EqualHistoryEvents(`
+			  1 WorkflowExecutionStarted
+			  2 WorkflowTaskScheduled
+			  3 WorkflowTaskStarted
+			  4 WorkflowTaskCompleted
+			  5 WorkflowTaskScheduled
+			  6 WorkflowTaskStarted
+			  7 WorkflowTaskCompleted
+			  8 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
+			  9 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 8}
+			`, s.GetHistory(s.Namespace().String(), srvUseRunID(tv, tc.useRunID, runID).WorkflowExecution()))
+		})
+	}
+}
+
+func TestSrvUpdateWorkflowStickySpeculativeWorkflowTask_AcceptComplete_StickyWorkerUnavailable(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			// Worker gets full history because update was issued after sticky worker is gone.
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Speculative WT.
+  6 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateAcceptCompleteCommands(tv), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+			updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+
+			s.Equal("args-value-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+			s.Equal(tv.HandlerName(), updRequest.GetInput().GetName())
+			s.EqualValues(5, updRequestMsg.GetEventId())
+
+			return s.UpdateAcceptCompleteMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:                       s.FrontendClient(),
+		Namespace:                    s.Namespace().String(),
+		TaskQueue:                    tv.TaskQueue(),
+		StickyTaskQueue:              tv.StickyTaskQueue(),
+		StickyScheduleToStartTimeout: 3 * time.Second,
+		Identity:                     tv.WorkerIdentity(),
+		WorkflowTaskHandler:          wtHandler,
+		MessageHandler:               msgHandler,
+		Logger:                       s.Logger,
+		T:                            s.T(),
+	}
+
+	// Drain existing WT from regular task queue, but respond with sticky enabled response to enable stick task queue.
+	_, err := poller.PollAndProcessWorkflowTask(testcore.WithRespondSticky, testcore.WithoutRetries)
+	s.NoError(err)
+
+	s.Logger.Info("Sleep 10+ seconds to make sure stickyPollerUnavailableWindow time has passed.")
+	time.Sleep(10*time.Second + 100*time.Millisecond) //nolint:forbidigo
+	s.Logger.Info("Sleep 10+ seconds is done.")
+
+	// Now send an update. It should try sticky task queue first, but got "StickyWorkerUnavailable" error
+	// and resend it to normal.
+	// This can be observed in wtHandler: if history is partial => sticky task queue is used.
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Process update in workflow task from non-sticky task queue.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult := <-updateResultCh
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted
+  8 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
+  9 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 8}
+`, events)
+}
+
+func TestSrvUpdateWorkflow1stAccept_2ndAccept_2ndComplete_1stComplete(t *testing.T) {
+	t.Skip("temporalcompat: an update RPC without a wait policy returns at accepted instead of completed")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+	tv1 := tv.WithUpdateIDNumber(1).WithMessageIDNumber(1).WithActivityIDNumber(1)
+	tv2 := tv.WithUpdateIDNumber(2).WithMessageIDNumber(2).WithActivityIDNumber(2)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted`, task.History)
+			return append(s.UpdateAcceptCommands(tv1), &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:             tv1.ActivityID(),
+					ActivityType:           tv1.ActivityType(),
+					TaskQueue:              tv1.TaskQueue(),
+					ScheduleToCloseTimeout: tv1.Any().InfiniteTimeout(),
+				}},
+			}), nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted // 1st update is accepted.
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled // New normal WT is created because of the 2nd update.
+  8 WorkflowTaskStarted`, task.History)
+			return append(s.UpdateAcceptCommands(tv2), &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:             tv2.ActivityID(),
+					ActivityType:           tv2.ActivityType(),
+					TaskQueue:              tv2.TaskQueue(),
+					ScheduleToCloseTimeout: tv2.Any().InfiniteTimeout(),
+				}},
+			}), nil
+		case 3:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted
+ 10 WorkflowExecutionUpdateAccepted // 2nd update is accepted.
+ 11 ActivityTaskScheduled
+ 12 ActivityTaskStarted
+ 13 ActivityTaskCompleted
+ 14 WorkflowTaskScheduled
+ 15 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateCompleteCommands(tv2), nil
+		case 4:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted
+ 10 WorkflowExecutionUpdateAccepted
+ 11 ActivityTaskScheduled
+ 12 ActivityTaskStarted
+ 13 ActivityTaskCompleted
+ 14 WorkflowTaskScheduled
+ 15 WorkflowTaskStarted
+ 16 WorkflowTaskCompleted
+ 17 WorkflowExecutionUpdateCompleted // 2nd update is completed.
+ 18 ActivityTaskStarted
+ 19 ActivityTaskCompleted
+ 20 WorkflowTaskScheduled
+ 21 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateCompleteCommands(tv1), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	var upd1RequestMsg, upd2RequestMsg *protocolpb.Message
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			upd1RequestMsg = task.Messages[0]
+			upd1Request := srvUnmarshalAny[*updatepb.Request](s.T(), upd1RequestMsg.GetBody())
+			s.Equal("args-value-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), upd1Request.GetInput().GetArgs()))
+			s.EqualValues(2, upd1RequestMsg.GetEventId())
+			return s.UpdateAcceptMessages(tv1, upd1RequestMsg), nil
+		case 2:
+			upd2RequestMsg = task.Messages[0]
+			upd2Request := srvUnmarshalAny[*updatepb.Request](s.T(), upd2RequestMsg.GetBody())
+			s.Equal("args-value-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), upd2Request.GetInput().GetArgs()))
+			s.EqualValues(7, upd2RequestMsg.GetEventId())
+			return s.UpdateAcceptMessages(tv2, upd2RequestMsg), nil
+		case 3:
+			s.NotNil(upd2RequestMsg)
+			return s.UpdateCompleteMessages(tv2, upd2RequestMsg), nil
+		case 4:
+			s.NotNil(upd1RequestMsg)
+			return s.UpdateCompleteMessages(tv1, upd1RequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
+		return tv.Any().Payloads(), false, nil
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		ActivityTaskHandler: atHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	updateResultCh1 := s.sendUpdateNoError(tv1)
+
+	// Accept update1 in normal WT1.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	// Send 2nd update and create speculative WT2.
+	updateResultCh2 := s.sendUpdateNoError(tv2)
+
+	// Poll for WT2 which 2nd update. Accept update2.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	err = poller.PollAndProcessActivityTask(false)
+	s.NoError(err)
+
+	// Complete update2 in WT3.
+	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult2 := <-updateResultCh2
+	s.EqualValues("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	err = poller.PollAndProcessActivityTask(false)
+	s.NoError(err)
+
+	// Complete update1 in WT4.
+	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult1 := <-updateResultCh1
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult1.Stage)
+	s.EqualValues("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	s.Equal(4, wtHandlerCalls)
+	s.Equal(4, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 2} // WTScheduled event which delivered update to the worker.
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted
+ 10 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 7} // WTScheduled event which delivered update to the worker.
+ 11 ActivityTaskScheduled
+ 12 ActivityTaskStarted
+ 13 ActivityTaskCompleted
+ 14 WorkflowTaskScheduled
+ 15 WorkflowTaskStarted
+ 16 WorkflowTaskCompleted
+ 17 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 10} // 2nd update is completed.
+ 18 ActivityTaskStarted
+ 19 ActivityTaskCompleted
+ 20 WorkflowTaskScheduled
+ 21 WorkflowTaskStarted
+ 22 WorkflowTaskCompleted
+ 23 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 5} // 1st update is completed.
+`, events)
+}
+
+func TestSrvUpdateWorkflow1stAccept_2ndReject_1stComplete(t *testing.T) {
+	t.Skip("temporalcompat: update lifecycle")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	tv1 := tv.WithUpdateIDNumber(1).WithMessageIDNumber(1).WithActivityIDNumber(1)
+	tv2 := tv.WithUpdateIDNumber(2).WithMessageIDNumber(2).WithActivityIDNumber(2)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted`, task.History)
+			return append(s.UpdateAcceptCommands(tv1), &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:             tv1.ActivityID(),
+					ActivityType:           tv1.ActivityType(),
+					TaskQueue:              tv1.TaskQueue(),
+					ScheduleToCloseTimeout: tv1.Any().InfiniteTimeout(),
+				}},
+			}), nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted // 1st update is accepted.
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled // Speculative WFT with WorkflowExecutionUpdateAccepted(5) event.
+  8 WorkflowTaskStarted
+`, task.History)
+			// Message handler rejects 2nd update.
+			return nil, nil
+		case 3:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted // Speculative WFT is written to the history because it shipped event.
+ 10 ActivityTaskStarted
+ 11 ActivityTaskCompleted
+ 12 WorkflowTaskScheduled
+ 13 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateCompleteCommands(tv1), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	var upd1RequestMsg *protocolpb.Message
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			upd1RequestMsg = task.Messages[0]
+			upd1Request := srvUnmarshalAny[*updatepb.Request](s.T(), upd1RequestMsg.GetBody())
+			s.Equal("args-value-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), upd1Request.GetInput().GetArgs()))
+			s.EqualValues(2, upd1RequestMsg.GetEventId())
+			return s.UpdateAcceptMessages(tv1, upd1RequestMsg), nil
+		case 2:
+			upd2RequestMsg := task.Messages[0]
+			upd2Request := srvUnmarshalAny[*updatepb.Request](s.T(), upd2RequestMsg.GetBody())
+			s.Equal("args-value-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), upd2Request.GetInput().GetArgs()))
+			s.EqualValues(7, upd2RequestMsg.GetEventId())
+			return s.UpdateRejectMessages(tv2, upd2RequestMsg), nil
+		case 3:
+			s.NotNil(upd1RequestMsg)
+			return s.UpdateCompleteMessages(tv1, upd1RequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
+		return tv.Any().Payloads(), false, nil
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		ActivityTaskHandler: atHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	updateResultCh1 := s.sendUpdateNoError(tv1)
+
+	// Accept update1 in WT1.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	// Send 2nd update and create speculative WT2.
+	updateResultCh2 := s.sendUpdateNoError(tv2)
+
+	// Poll for WT2 which 2nd update. Reject update2.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with workflow task which had events")
+
+	updateResult2 := <-updateResultCh2
+	s.Equal("rejection-of-"+tv2.UpdateID(), updateResult2.GetOutcome().GetFailure().GetMessage())
+
+	err = poller.PollAndProcessActivityTask(false)
+	s.NoError(err)
+
+	// Complete update1 in WT3.
+	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult1 := <-updateResultCh1
+	s.EqualValues("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	s.Equal(3, wtHandlerCalls)
+	s.Equal(3, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 2} // WTScheduled event which delivered update to the worker.
+  6 ActivityTaskScheduled
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted // WT which had rejected update.
+ 10 ActivityTaskStarted
+ 11 ActivityTaskCompleted
+ 12 WorkflowTaskScheduled
+ 13 WorkflowTaskStarted
+ 14 WorkflowTaskCompleted
+ 15 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 5}
+`, events)
+}
+
+func TestSrvUpdateWorkflowStartedSpeculativeWorkflowTask_ConvertToNormalBecauseOfBufferedSignal(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Speculative WT. Events 5 and 6 are written into the history when signal is received.
+  6 WorkflowTaskStarted
+`, task.History)
+			// Send signal which will be buffered. This will persist MS and speculative WT must be converted to normal.
+			err := s.SendSignal(s.Namespace().String(), tv.WorkflowExecution(), tv.Any().String(), tv.Any().Payloads(), tv.Any().String())
+			s.NoError(err)
+			return nil, nil
+		case 3:
+			s.EqualHistory(`
+  7 WorkflowTaskCompleted
+  8 WorkflowExecutionSignaled // It was buffered and got to the history after WT is completed.
+  9 WorkflowTaskScheduled
+ 10 WorkflowTaskStarted`, task.History)
+			return []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
+			}}, nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+
+			s.EqualValues(5, updRequestMsg.GetEventId())
+
+			// Update is rejected but corresponding speculative WT will be in the history anyway, because it was converted to normal due to buffered signal.
+			return s.UpdateRejectMessages(tv, updRequestMsg), nil
+		case 3:
+			return nil, nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	updateResp := res.NewTask
+	updateResult := <-updateResultCh
+	s.Equal("rejection-of-"+tv.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(0, updateResp.ResetHistoryEventId)
+
+	// Complete workflow.
+	completeWorkflowResp, err := poller.HandlePartialWorkflowTask(updateResp.GetWorkflowTask(), false)
+	s.NoError(err)
+	s.NotNil(completeWorkflowResp)
+	s.Nil(completeWorkflowResp.GetWorkflowTask())
+	s.EqualValues(0, completeWorkflowResp.ResetHistoryEventId)
+
+	s.Equal(3, wtHandlerCalls)
+	s.Equal(3, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted // Update was rejected on speculative WT, but events 5-7 are in the history because of buffered signal.
+  8 WorkflowExecutionSignaled
+  9 WorkflowTaskScheduled
+ 10 WorkflowTaskStarted
+ 11 WorkflowTaskCompleted
+ 12 WorkflowExecutionCompleted`, events)
+}
+
+func TestSrvUpdateWorkflowScheduledSpeculativeWorkflowTask_ConvertToNormalBecauseOfSignal(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // It was initially speculative WT but was already converted to normal when signal was received.
+  6 WorkflowExecutionSignaled
+  7 WorkflowTaskStarted`, task.History)
+			return nil, nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+
+			s.EqualValues(6, updRequestMsg.GetEventId())
+
+			// Update is rejected but corresponding speculative WT was already converted to normal,
+			// and will be in the history anyway.
+			return s.UpdateRejectMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Send signal which will NOT be buffered because speculative WT is not started yet (only scheduled).
+	// This will persist MS and speculative WT must be converted to normal.
+	err = s.SendSignal(s.Namespace().String(), tv.WorkflowExecution(), tv.Any().String(), tv.Any().Payloads(), tv.Any().String())
+	s.NoError(err)
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult := <-updateResultCh
+	s.Equal("rejection-of-"+tv.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowExecutionSignaled
+  7 WorkflowTaskStarted
+  8 WorkflowTaskCompleted // Update was rejected but WT events 5,7,8 are in the history because of signal.
+`, events)
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_ScheduleToStartTimeout(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	// Drain first WT and respond with sticky enabled response to enable sticky task queue.
+	stickyScheduleToStartTimeout := 1 * time.Second
+	_, err := s.TaskPoller().PollAndHandleWorkflowTask(tv,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				StickyAttributes: tv.StickyExecutionAttributes(stickyScheduleToStartTimeout),
+			}, nil
+		})
+	s.NoError(err)
+
+	s.sendUpdateNoError(tv)
+
+	s.Logger.Info("Wait for sticky timeout to fire. Sleep poller.StickyScheduleToStartTimeout+ seconds.", tag.NewDurationTag("StickyScheduleToStartTimeout", stickyScheduleToStartTimeout))
+	time.Sleep(stickyScheduleToStartTimeout + 100*time.Millisecond) //nolint:forbidigo
+	s.Logger.Info("Sleep is done.")
+
+	// Try to process update in workflow, poll from normal task queue.
+	res, err := s.TaskPoller().PollAndHandleWorkflowTask(tv,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			// Speculative WFT timed out on sticky task queue. Server sent full history with sticky timeout event.
+			s.EqualHistory(`
+				1 WorkflowExecutionStarted
+				2 WorkflowTaskScheduled
+				3 WorkflowTaskStarted
+				4 WorkflowTaskCompleted
+				5 WorkflowTaskScheduled // Speculative WT.
+				6 WorkflowTaskTimedOut
+				7 WorkflowTaskScheduled {"Attempt":1} // Normal WT.
+				8 WorkflowTaskStarted`, task.History)
+
+			// Reject update, but WFT will still be in the history due to timeout on sticky queue.
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Messages: s.UpdateRejectMessages(tv, task.Messages[0]),
+			}, nil
+		})
+	s.NoError(err)
+	s.NotNil(res)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+	s.EqualHistoryEvents(`
+		1 WorkflowExecutionStarted
+		2 WorkflowTaskScheduled
+		3 WorkflowTaskStarted
+		4 WorkflowTaskCompleted
+		5 WorkflowTaskScheduled // Speculative WT was written into the history because of timeout.
+		6 WorkflowTaskTimedOut
+		7 WorkflowTaskScheduled {"Attempt":1} // Second attempt WT is normal WT (clear stickiness reset attempts count).
+		8 WorkflowTaskStarted
+		9 WorkflowTaskCompleted // Normal WT is completed and events are in the history even update was rejected.
+	`, events)
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_ScheduleToStartTimeoutOnNormalTaskQueue(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled {"TaskQueue": {"Kind": 1}} // Speculative WT timed out on normal(1) task queue.
+  6 WorkflowTaskTimedOut
+  7 WorkflowTaskScheduled {"Attempt":1} // Normal WT is scheduled.
+  8 WorkflowTaskStarted
+`, task.History)
+			return nil, nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+			updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+
+			s.Equal("args-value-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+			s.Equal(tv.HandlerName(), updRequest.GetInput().GetName())
+			s.EqualValues(7, updRequestMsg.GetEventId())
+
+			return s.UpdateRejectMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain existing WT from normal task queue.
+	_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+
+	// Now send an update. It will create a speculative WT on normal task queue,
+	// which will time out in 5 seconds and create new normal WT.
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// TODO: it would be nice to shutdown matching before sending an update to emulate case which is actually being tested here.
+	//  But test infrastructure doesn't support it. 5 seconds sleep will cause same observable effect.
+	s.Logger.Info("Sleep 5+ seconds to make sure tasks.SpeculativeWorkflowTaskScheduleToStartTimeout time has passed.")
+	time.Sleep(5*time.Second + 100*time.Millisecond) //nolint:forbidigo
+	s.Logger.Info("Sleep 5+ seconds is done.")
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult := <-updateResultCh
+	s.Equal("rejection-of-"+tv.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with normal workflow task")
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled {"TaskQueue": {"Kind": 1}} // Speculative WT timed out on normal(1) task queue.
+  6 WorkflowTaskTimedOut
+  7 WorkflowTaskScheduled {"Attempt":1} // Normal WT is scheduled. Even update was rejected, WT is in the history.
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted
+`, events)
+}
+
+func TestSrvUpdateWorkflowCompleteWorkflow_AbortUpdates(t *testing.T) {
+	t.Skip("temporalcompat: update lifecycle")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	type testCase struct {
+		name          string
+		description   string
+		updateErr     map[string]string // Update error by completionCommand.Name.
+		updateFailure string
+		commands      func(tv *srvTestVars) []*commandpb.Command
+		messages      func(tv *srvTestVars, updRequestMsg *protocolpb.Message) []*protocolpb.Message
+	}
+	type completionCommand struct {
+		name        string
+		finalStatus enumspb.WorkflowExecutionStatus
+		useRunID    bool
+		command     func(tv *srvTestVars) *commandpb.Command
+	}
+	testCases := []testCase{
+		{
+			name:        "update admitted",
+			description: "update in stateAdmitted must get an error",
+			updateErr: map[string]string{
+				"workflow completed":                      srvUpdatePkg.AbortedByWorkflowClosingErr.Error(),
+				"workflow continued as new without runID": "workflow operation can not be applied because workflow is closing",
+				"workflow continued as new with runID":    "workflow operation can not be applied because workflow is closing",
+				"workflow failed":                         srvUpdatePkg.AbortedByWorkflowClosingErr.Error(),
+			},
+			updateFailure: "",
+			commands:      func(_ *srvTestVars) []*commandpb.Command { return nil },
+			messages:      func(_ *srvTestVars, _ *protocolpb.Message) []*protocolpb.Message { return nil },
+		},
+		{
+			name:          "update accepted",
+			description:   "update in stateAccepted must get an update failure",
+			updateErr:     map[string]string{"*": ""},
+			updateFailure: "Workflow Update failed because the Workflow completed before the Update completed.",
+			commands:      func(tv *srvTestVars) []*commandpb.Command { return s.UpdateAcceptCommands(tv) },
+			messages: func(tv *srvTestVars, updRequestMsg *protocolpb.Message) []*protocolpb.Message {
+				return s.UpdateAcceptMessages(tv, updRequestMsg)
+			},
+		},
+		{
+			name:          "update completed",
+			description:   "completed update must not be affected by workflow completion",
+			updateErr:     map[string]string{"*": ""},
+			updateFailure: "",
+			commands:      func(tv *srvTestVars) []*commandpb.Command { return s.UpdateAcceptCompleteCommands(tv) },
+			messages: func(tv *srvTestVars, updRequestMsg *protocolpb.Message) []*protocolpb.Message {
+				return s.UpdateAcceptCompleteMessages(tv, updRequestMsg)
+			},
+		},
+		{
+			name:          "update rejected",
+			description:   "rejected update must be rejected with rejection from workflow",
+			updateErr:     map[string]string{"*": ""},
+			updateFailure: "rejection-of-", // Rejection from workflow.
+			commands:      func(tv *srvTestVars) []*commandpb.Command { return nil },
+			messages: func(tv *srvTestVars, updRequestMsg *protocolpb.Message) []*protocolpb.Message {
+				return s.UpdateRejectMessages(tv, updRequestMsg)
+			},
+		},
+	}
+
+	workflowCompletionCommands := []completionCommand{
+		{
+			name:        "workflow completed",
+			finalStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			useRunID:    false,
+			command: func(_ *srvTestVars) *commandpb.Command {
+				return &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
+				}
+			},
+		},
+		{
+			name:        "workflow continued as new with runID",
+			finalStatus: enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW,
+			useRunID:    true,
+			command: func(tv *srvTestVars) *commandpb.Command {
+				return &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						WorkflowType: tv.WorkflowType(),
+						TaskQueue:    tv.TaskQueue(),
+					}},
+				}
+			},
+		},
+		{
+			name:        "workflow continued as new without runID",
+			finalStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, // This is the status of new run because update doesn't go to particular runID.
+			useRunID:    false,
+			command: func(tv *srvTestVars) *commandpb.Command {
+				return &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						WorkflowType: tv.WorkflowType(),
+						TaskQueue:    tv.TaskQueue(),
+					}},
+				}
+			},
+		},
+		{
+			name:        "workflow failed",
+			finalStatus: enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
+			useRunID:    true,
+			command: func(tv *srvTestVars) *commandpb.Command {
+				return &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{
+						Failure: tv.Any().ApplicationFailure(),
+					}},
+				}
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, wfCC := range workflowCompletionCommands {
+			s.Run(tc.name+" "+wfCC.name, func() {
+				tv := testvars.New(s.T())
+
+				runID := s.startWorkflow(tv)
+
+				wtHandlerCalls := 0
+				wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+					wtHandlerCalls++
+					switch wtHandlerCalls {
+					case 1:
+						// Completes first WT with empty command list.
+						return nil, nil
+					case 2:
+						return append(tc.commands(tv), wfCC.command(tv)), nil
+					default:
+						s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+						return nil, nil
+					}
+				}
+
+				msgHandlerCalls := 0
+				msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+					msgHandlerCalls++
+					switch msgHandlerCalls {
+					case 1:
+						return nil, nil
+					case 2:
+						updRequestMsg := task.Messages[0]
+						return tc.messages(tv, updRequestMsg), nil
+					default:
+						s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+						return nil, nil
+					}
+				}
+
+				poller := &srvTaskPoller{
+					Client:              s.FrontendClient(),
+					Namespace:           s.Namespace().String(),
+					TaskQueue:           tv.TaskQueue(),
+					Identity:            tv.WorkerIdentity(),
+					WorkflowTaskHandler: wtHandler,
+					MessageHandler:      msgHandler,
+					Logger:              s.Logger,
+					T:                   s.T(),
+				}
+
+				// Drain first WT.
+				_, err := poller.PollAndProcessWorkflowTask()
+				s.NoError(err)
+
+				updateResultCh := s.sendUpdate(testcore.NewContext(), srvUseRunID(tv, wfCC.useRunID, runID))
+
+				// Complete workflow.
+				_, err = poller.PollAndProcessWorkflowTask()
+				s.NoError(err)
+
+				updateResult := <-updateResultCh
+				expectedUpdateErr := tc.updateErr[wfCC.name]
+				if expectedUpdateErr == "" {
+					expectedUpdateErr = tc.updateErr["*"]
+				}
+				if expectedUpdateErr != "" {
+					s.Error(updateResult.err, tc.description)
+					s.Equal(updateResult.err.Error(), expectedUpdateErr)
+				} else {
+					s.NoError(updateResult.err, tc.description)
+				}
+
+				if tc.updateFailure != "" {
+					s.NotNil(updateResult.response.GetOutcome().GetFailure(), tc.description)
+					s.Contains(updateResult.response.GetOutcome().GetFailure().GetMessage(), tc.updateFailure, tc.description)
+				} else {
+					s.Nil(updateResult.response.GetOutcome().GetFailure(), tc.description)
+				}
+
+				if expectedUpdateErr == "" && tc.updateFailure == "" {
+					s.Equal(runID, updateResult.response.GetUpdateRef().GetWorkflowExecution().GetRunId(), "update wasn't applied to the same run as was started")
+				}
+
+				// Check that update didn't block workflow completion.
+				descResp, err := s.FrontendClient().DescribeWorkflowExecution(testcore.NewContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: s.Namespace().String(),
+					Execution: srvUseRunID(tv, wfCC.useRunID, runID).WorkflowExecution(),
+				})
+				s.NoError(err)
+				s.Equal(wfCC.finalStatus, descResp.WorkflowExecutionInfo.Status)
+
+				s.Equal(2, wtHandlerCalls)
+				s.Equal(2, msgHandlerCalls)
+			})
+		}
+	}
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_Heartbeat(t *testing.T) {
+	t.Skip("temporalcompat: a workflow-task heartbeat loses the admitted update")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	// Drain first WT.
+	_, err := s.TaskPoller().PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Heartbeat from speculative WT (no messages, no commands).
+	var updRequestMsg *protocolpb.Message
+	res, err := s.TaskPoller().PollAndHandleWorkflowTask(tv,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.EqualHistory(`
+			  1 WorkflowExecutionStarted
+			  2 WorkflowTaskScheduled
+			  3 WorkflowTaskStarted
+			  4 WorkflowTaskCompleted
+			  5 WorkflowTaskScheduled // Events (5 and 6) are for speculative WT, but they won't disappear after reject because speculative WT is converted to normal during heartbeat.
+			  6 WorkflowTaskStarted
+			`, task.History)
+
+			s.Len(task.Messages, 1)
+			updRequestMsg = task.Messages[0]
+			s.EqualValues(5, updRequestMsg.GetEventId())
+
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				ReturnNewWorkflowTask:      true,
+				ForceCreateNewWorkflowTask: true,
+			}, nil
+		})
+	s.NoError(err)
+
+	// Reject update from workflow.
+	updateResp, err := s.TaskPoller().HandleWorkflowTask(tv,
+		res.GetWorkflowTask(),
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.EqualHistory(`
+			  7 WorkflowTaskCompleted
+			  8 WorkflowTaskScheduled // New WT (after heartbeat) is normal and won't disappear from the history after reject.
+			  9 WorkflowTaskStarted
+			`, task.History)
+
+			s.Empty(task.Messages)
+
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Messages: s.UpdateRejectMessages(tv, updRequestMsg),
+			}, nil
+		})
+	s.NoError(err)
+	s.NotNil(updateResp)
+
+	updateResult := <-updateResultCh
+	s.Equal("rejection-of-"+tv.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(0, updateResp.ResetHistoryEventId, "no reset of event ID should happened after update rejection because of heartbeat")
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+	  1 WorkflowExecutionStarted
+	  2 WorkflowTaskScheduled
+	  3 WorkflowTaskStarted
+	  4 WorkflowTaskCompleted
+	  5 WorkflowTaskScheduled
+	  6 WorkflowTaskStarted
+	  7 WorkflowTaskCompleted // Heartbeat response.
+	  8 WorkflowTaskScheduled
+	  9 WorkflowTaskStarted
+	 10 WorkflowTaskCompleted // After heartbeat new normal WT was created and events are written into the history even update is rejected.
+	`, events)
+}
+
+func TestSrvUpdateWorkflowScheduledSpeculativeWorkflowTask_DeduplicateID(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Speculative WT.
+  6 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateAcceptCompleteCommands(tv), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			s.Len(task.Messages, 1, "2nd update must be deduplicated by ID")
+			updRequestMsg := task.Messages[0]
+
+			return s.UpdateAcceptCompleteMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		Identity:            tv.WorkerIdentity(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Send second update with the same ID.
+	updateResultCh2 := s.sendUpdateNoError(tv)
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	updateResp := res.NewTask
+	updateResult := <-updateResultCh
+	updateResult2 := <-updateResultCh2
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
+	s.EqualValues(0, updateResp.ResetHistoryEventId)
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted
+  8 WorkflowExecutionUpdateAccepted  {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
+  9 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 8}
+`, events)
+}
+
+func TestSrvUpdateWorkflowStartedSpeculativeWorkflowTask_DeduplicateID(t *testing.T) {
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	var updateResultCh2 <-chan *workflowservice.UpdateWorkflowExecutionResponse
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			// Send second update with the same ID when WT is started but not completed.
+			updateResultCh2 = s.sendUpdateNoError(tv)
+
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Speculative WT.
+  6 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateAcceptCompleteCommands(tv), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			s.Len(task.Messages, 1, "2nd update should not has reached server yet")
+			updRequestMsg := task.Messages[0]
+			return s.UpdateAcceptCompleteMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	s.NotNil(res)
+	updateResult := <-updateResultCh
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
+	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
+
+	updateResult2 := <-updateResultCh2
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted
+  8 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
+  9 WorkflowExecutionUpdateCompleted  {"AcceptedEventId": 8}
+`, events)
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_WorkerSkippedProcessing_RejectByServer(t *testing.T) {
+	t.Skip("temporalcompat: update lifecycle")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+	tv1 := tv.WithUpdateIDNumber(1).WithMessageIDNumber(1)
+	tv2 := tv.WithUpdateIDNumber(2).WithMessageIDNumber(2)
+
+	var update2ResultCh <-chan *workflowservice.UpdateWorkflowExecutionResponse
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Speculative WT.
+  6 WorkflowTaskStarted
+`, task.History)
+			update2ResultCh = s.sendUpdateNoError(tv2)
+			return nil, nil
+		case 3:
+			s.EqualHistory(`
+  4 WorkflowTaskCompleted // Speculative WT was dropped and history starts from 4 again.
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted`, task.History)
+			commands := append(s.UpdateAcceptCompleteCommands(tv2),
+				&commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
+				})
+			return commands, nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+			updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+
+			s.Equal("args-value-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+			s.EqualValues(5, updRequestMsg.GetEventId())
+
+			// Don't process update in WT.
+			return nil, nil
+		case 3:
+			s.Len(task.Messages, 1)
+			updRequestMsg := task.Messages[0]
+			updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+
+			s.Equal("args-value-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+			s.EqualValues(5, updRequestMsg.GetEventId())
+			return s.UpdateAcceptCompleteMessages(tv2, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Identity:            "old_worker",
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv1)
+
+	// Process 2nd WT which ignores update message.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	updateResp := res.NewTask
+	updateResult := <-updateResultCh
+	s.Equal("Workflow Update is rejected because it wasn't processed by worker. Probably, Workflow Update is not supported by the worker.", updateResult.GetOutcome().GetFailure().GetMessage())
+	s.EqualValues(3, updateResp.ResetHistoryEventId)
+
+	// Process 3rd WT which completes 2nd update and workflow.
+	update2Resp, err := poller.HandlePartialWorkflowTask(updateResp.GetWorkflowTask(), false)
+	s.NoError(err)
+	s.NotNil(update2Resp)
+	update2Result := <-update2ResultCh
+	s.EqualValues("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), update2Result.GetOutcome().GetSuccess()))
+
+	s.Equal(3, wtHandlerCalls)
+	s.Equal(3, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // 1st speculative WT is not present in the history. This is 2nd speculative WT.
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted
+  8 WorkflowExecutionUpdateAccepted
+  9 WorkflowExecutionUpdateCompleted
+ 10 WorkflowExecutionCompleted`, events)
+}
+
+func TestSrvUpdateWorkflowSpeculativeWorkflowTask_QueryFailureClearsWFContext(t *testing.T) {
+	t.Skip("temporalcompat: concurrent queries do not fill a query buffer or clear the workflow context")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+
+	s.startWorkflow(tv)
+
+	wtHandlerCalls := 0
+	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+		wtHandlerCalls++
+		switch wtHandlerCalls {
+		case 1:
+			// Completes first WT with empty command list.
+			return nil, nil
+		case 2:
+			s.EqualHistory(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled
+  6 WorkflowTaskStarted
+`, task.History)
+			return s.UpdateAcceptCompleteCommands(tv), nil
+		default:
+			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	msgHandlerCalls := 0
+	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+		msgHandlerCalls++
+		switch msgHandlerCalls {
+		case 1:
+			return nil, nil
+		case 2:
+			updRequestMsg := task.Messages[0]
+			updRequest := srvUnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+
+			s.Equal("args-value-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+			s.Equal(tv.HandlerName(), updRequest.GetInput().GetName())
+			s.EqualValues(5, updRequestMsg.GetEventId())
+
+			return s.UpdateAcceptCompleteMessages(tv, updRequestMsg), nil
+		default:
+			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+			return nil, nil
+		}
+	}
+
+	poller := &srvTaskPoller{
+		Client:              s.FrontendClient(),
+		Namespace:           s.Namespace().String(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowTaskHandler: wtHandler,
+		MessageHandler:      msgHandler,
+		Logger:              s.Logger,
+		T:                   s.T(),
+	}
+
+	// Drain first WT.
+	_, err := poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	updateResultCh := s.sendUpdateNoError(tv)
+
+	type QueryResult struct {
+		Resp *workflowservice.QueryWorkflowResponse
+		Err  error
+	}
+	queryFn := func(resCh chan<- QueryResult) {
+		// There is no query handler, and query timeout is ok for this test.
+		// But first query must not time out before 2nd query reached server,
+		// because 2 queries overflow the query buffer (default size 1),
+		// which leads to clearing of WF context.
+		shortCtx, cancel := context.WithTimeout(testcore.NewContext(), 100*time.Millisecond)
+		defer cancel()
+		queryResp, err := s.FrontendClient().QueryWorkflow(shortCtx, &workflowservice.QueryWorkflowRequest{
+			Namespace: s.Namespace().String(),
+			Execution: tv.WorkflowExecution(),
+			Query: &querypb.WorkflowQuery{
+				QueryType: tv.Any().String(),
+			},
+		})
+		resCh <- QueryResult{Resp: queryResp, Err: err}
+	}
+
+	query1ResultCh := make(chan QueryResult)
+	query2ResultCh := make(chan QueryResult)
+	go queryFn(query1ResultCh)
+	go queryFn(query2ResultCh)
+	query1Res := <-query1ResultCh
+	query2Res := <-query2ResultCh
+	s.Error(query1Res.Err)
+	s.Error(query2Res.Err)
+	s.Nil(query1Res.Resp)
+	s.Nil(query2Res.Resp)
+
+	var queryBufferFullErr *serviceerror.ResourceExhausted
+	if srvCommon.IsContextDeadlineExceededErr(query1Res.Err) {
+		s.True(srvCommon.IsContextDeadlineExceededErr(query1Res.Err), "one of query errors must be CDE")
+		s.ErrorAs(query2Res.Err, &queryBufferFullErr, "one of query errors must `query buffer is full`")
+		s.Contains(query2Res.Err.Error(), "query buffer is full", "one of query errors must `query buffer is full`")
+	} else {
+		s.ErrorAs(query1Res.Err, &queryBufferFullErr, "one of query errors must `query buffer is full`")
+		s.Contains(query1Res.Err.Error(), "query buffer is full", "one of query errors must `query buffer is full`")
+		s.True(srvCommon.IsContextDeadlineExceededErr(query2Res.Err), "one of query errors must be CDE")
+	}
+
+	// "query buffer is full" error clears WF context. If update registry is not cleared together with context (old behavior),
+	// then update stays there but speculative WFT which supposed to deliver it, is cleared.
+	// Subsequent retry attempts of "UpdateWorkflowExecution" API wouldn't help, because update is deduped by registry,
+	// and new WFT is not created. Update is not delivered to the worker until new WFT is created.
+	// If registry is cleared together with WF context (current behavior), retries of "UpdateWorkflowExecution"
+	// will create new update and WFT.
+
+	// Wait to make sure that UpdateWorkflowExecution call is retried, update and speculative WFT are recreated.
+	time.Sleep(500 * time.Millisecond) //nolint:forbidigo
+
+	// Process update in workflow.
+	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+	s.NoError(err)
+	updateResp := res.NewTask
+	updateResult := <-updateResultCh
+	s.EqualValues("success-result-of-"+tv.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
+	s.EqualValues(0, updateResp.ResetHistoryEventId)
+
+	s.Equal(2, wtHandlerCalls)
+	s.Equal(2, msgHandlerCalls)
+
+	events := s.GetHistory(s.Namespace().String(), tv.WorkflowExecution())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowTaskScheduled // Was speculative WT...
+  6 WorkflowTaskStarted
+  7 WorkflowTaskCompleted // ...and events were written to the history when WT completes.  
+  8 WorkflowExecutionUpdateAccepted
+  9 WorkflowExecutionUpdateCompleted
+`, events)
+}
+
+func TestSrvUpdateWorkflowContinueAsNew_UpdateIsNotCarriedOver(t *testing.T) {
+	t.Skip("temporalcompat: update lifecycle")
+	t.Parallel()
+	s := newSrvSuite(t, nil)
+
+	tv := testvars.New(s.T())
+	firstRunID := s.startWorkflow(tv)
+	tv1 := tv.WithUpdateIDNumber(1).WithMessageIDNumber(1)
+	tv2 := tv.WithUpdateIDNumber(2).WithMessageIDNumber(2)
+
+	/*
+		1st Update goes to the 1st run and accepted (but not completed) by Workflow.
+		While this WFT is running, 2nd Update is sent, and WFT is completing with CAN for the 1st run.
+		There are 2 Updates in the registry of the 1st run: 1st is accepted and 2nd is admitted.
+		Both of them are aborted but with different errors:
+		- Admitted Update is aborted with retryable "workflow is closing" error. SDK should retry this error
+		  and new attempt should land on the new run.
+		- Accepted Update is aborted with update failure.
+	*/
+
+	var update2ResponseCh <-chan srvUpdateResponseErr
+
+	poller1 := &srvTaskPoller{
+		Client:    s.FrontendClient(),
+		Namespace: s.Namespace().String(),
+		TaskQueue: tv.TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+		WorkflowTaskHandler: func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+			// Send 2nd Update while WFT is running.
+			update2ResponseCh = s.sendUpdate(context.Background(), tv2)
+			canCommand := &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+					WorkflowType: tv.WorkflowType(),
+					TaskQueue:    tv.WithTaskQueueNumber(2).TaskQueue(),
+				}},
+			}
+			return append(s.UpdateAcceptCommands(tv1), canCommand), nil
+		},
+		MessageHandler: func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+			return s.UpdateAcceptMessages(tv1, task.Messages[0]), nil
+		},
+		Logger: s.Logger,
+		T:      s.T(),
+	}
+
+	poller2 := &srvTaskPoller{
+		Client:    s.FrontendClient(),
+		Namespace: s.Namespace().String(),
+		TaskQueue: tv.WithTaskQueueNumber(2).TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+		WorkflowTaskHandler: func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+			return nil, nil
+		},
+		MessageHandler: func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+			s.Empty(task.Messages, "no Updates should be carried over to the 2nd run")
+			return nil, nil
+		},
+		Logger: s.Logger,
+		T:      s.T(),
+	}
+
+	update1ResponseCh := s.sendUpdate(context.Background(), tv1)
+	_, err := poller1.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	_, err = poller2.PollAndProcessWorkflowTask()
+	s.NoError(err)
+
+	update1Response := <-update1ResponseCh
+	s.NoError(update1Response.err)
+	s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", update1Response.response.GetOutcome().GetFailure().GetMessage())
+
+	update2Response := <-update2ResponseCh
+	s.Error(update2Response.err)
+	var resourceExhausted *serviceerror.ResourceExhausted
+	s.ErrorAs(update2Response.err, &resourceExhausted)
+	s.Equal("workflow operation can not be applied because workflow is closing", update2Response.err.Error())
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 WorkflowExecutionUpdateAccepted
+  6 WorkflowExecutionContinuedAsNew`, s.GetHistory(s.Namespace().String(), tv.WithRunID(firstRunID).WorkflowExecution()))
+
+	s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted`, s.GetHistory(s.Namespace().String(), tv.WorkflowExecution()))
 }

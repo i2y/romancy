@@ -81,6 +81,17 @@ func (srvPayloadsShim) Encode(values ...any) (*commonpb.Payloads, error) {
 	return converter.GetDefaultDataConverter().ToPayloads(values...)
 }
 
+func (srvPayloadsShim) ToString(ps *commonpb.Payloads) string {
+	if ps == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(ps.Payloads))
+	for _, p := range ps.Payloads {
+		parts = append(parts, string(p.GetData()))
+	}
+	return strings.Join(parts, ",")
+}
+
 var payload = srvPayloadShim{}
 
 type srvPayloadShim struct{}
@@ -91,6 +102,14 @@ func (srvPayloadShim) EncodeString(v string) *commonpb.Payload {
 		panic(err)
 	}
 	return p
+}
+
+func (srvPayloadShim) Encode(v any) (*commonpb.Payload, error) {
+	return converter.GetDefaultDataConverter().ToPayload(v)
+}
+
+func (srvPayloadShim) Decode(p *commonpb.Payload, value any) error {
+	return converter.GetDefaultDataConverter().FromPayload(p, value)
 }
 
 var convert = srvConvertShim{}
@@ -114,14 +133,15 @@ var tag = srvTagShim{}
 
 type srvTagShim struct{}
 
-func (srvTagShim) Error(error) srvLogField               { return srvLogField{} }
-func (srvTagShim) WorkflowRunID(string) srvLogField      { return srvLogField{} }
-func (srvTagShim) WorkflowNamespace(string) srvLogField  { return srvLogField{} }
-func (srvTagShim) WorkflowID(string) srvLogField         { return srvLogField{} }
-func (srvTagShim) WorkflowActivityID(string) srvLogField { return srvLogField{} }
-func (srvTagShim) Counter(any) srvLogField               { return srvLogField{} }
-func (srvTagShim) NewInt(string, any) srvLogField        { return srvLogField{} }
-func (srvTagShim) Number(any) srvLogField                { return srvLogField{} }
+func (srvTagShim) Error(error) srvLogField                { return srvLogField{} }
+func (srvTagShim) WorkflowRunID(string) srvLogField       { return srvLogField{} }
+func (srvTagShim) WorkflowNamespace(string) srvLogField   { return srvLogField{} }
+func (srvTagShim) WorkflowID(string) srvLogField          { return srvLogField{} }
+func (srvTagShim) WorkflowActivityID(string) srvLogField  { return srvLogField{} }
+func (srvTagShim) Counter(any) srvLogField                { return srvLogField{} }
+func (srvTagShim) NewInt(string, any) srvLogField         { return srvLogField{} }
+func (srvTagShim) NewDurationTag(string, any) srvLogField { return srvLogField{} }
+func (srvTagShim) Number(any) srvLogField                 { return srvLogField{} }
 
 var consts = srvConstsShim{
 	ErrWorkflowClosing:      errors.New("workflow operation can not be applied because workflow is closing"),
@@ -290,6 +310,14 @@ var searchattribute = srvSearchAttributeShim{
 	TemporalWorkflowVersioningBehavior: "TemporalWorkflowVersioningBehavior",
 	BatcherUser:                        "BatcherUser",
 	BatcherNamespace:                   "BatcherNamespace",
+	BinaryChecksums:                    "BinaryChecksums",
+	BuildIds:                           "BuildIds",
+	CloseTime:                          "CloseTime",
+	ExecutionStatus:                    "ExecutionStatus",
+	ScheduleID:                         "ScheduleId",
+	TemporalNamespaceDivision:          "TemporalNamespaceDivision",
+	TemporalScheduledById:              "TemporalScheduledById",
+	TemporalScheduledStartTime:         "TemporalScheduledStartTime",
 }
 
 type srvSearchAttributeShim struct {
@@ -298,6 +326,18 @@ type srvSearchAttributeShim struct {
 	TemporalWorkflowVersioningBehavior string
 	BatcherUser                        string
 	BatcherNamespace                   string
+	BinaryChecksums                    string
+	BuildIds                           string
+	CloseTime                          string
+	ExecutionStatus                    string
+	ScheduleID                         string
+	TemporalNamespaceDivision          string
+	TemporalScheduledById              string
+	TemporalScheduledStartTime         string
+}
+
+func (srvSearchAttributeShim) QueryWithAnyNamespaceDivision(query string) string {
+	return query
 }
 
 type srvDynamicConfigSetting struct{ name string }
@@ -316,7 +356,42 @@ type srvDynamicConfigShim struct {
 	WorkflowIdReuseMinimalInterval srvDynamicConfigSetting
 }
 
-var srvUpdatePkg = srvUpdateShim{AbortedByWorkflowClosingErr: errors.New("workflow is closing")}
+var scheduler = srvSchedulerShim{
+	WorkflowIDPrefix:  "temporal-sys-scheduler:",
+	WorkflowType:      "temporal-sys-scheduler",
+	NamespaceDivision: "TemporalScheduler",
+}
+
+type srvSchedulerShim struct {
+	WorkflowIDPrefix  string
+	WorkflowType      string
+	NamespaceDivision string
+}
+
+var protorequire = srvProtoRequireShim{}
+
+type srvProtoRequireShim struct{}
+
+// ProtoSliceEqual is common/testing/protorequire's: two slices of protos of
+// the same length whose elements are equal one by one.
+func (srvProtoRequireShim) ProtoSliceEqual(t require.TestingT, a, b any) {
+	if th, ok := t.(interface{ Helper() }); ok {
+		th.Helper()
+	}
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	if av.Len() != bv.Len() {
+		t.FailNow()
+	}
+	for i := 0; i < av.Len(); i++ {
+		x, _ := av.Index(i).Interface().(proto.Message)
+		y, _ := bv.Index(i).Interface().(proto.Message)
+		if !proto.Equal(x, y) {
+			require.Fail(t, fmt.Sprintf("Proto mismatch at index %d:\nwant: %v\ngot:  %v", i, x, y))
+		}
+	}
+}
+
+var srvUpdatePkg = srvUpdateShim{AbortedByWorkflowClosingErr: serviceerror.NewNotFound("workflow update was aborted by closing workflow")}
 
 type srvUpdateShim struct {
 	AbortedByWorkflowClosingErr error
@@ -784,6 +859,14 @@ func (srvAny) Payloads() *commonpb.Payloads          { return srvMustPayloads("t
 func (srvAny) String() string                        { return "test" }
 func (srvAny) Int() int                              { return 1 }
 func (srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(10 * time.Hour) }
+func (srvAny) ApplicationFailure() *failurepb.Failure {
+	return &failurepb.Failure{
+		Message: "test",
+		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+			Type: "test",
+		}},
+	}
+}
 
 // --- update workflow helpers ----------------------------------------------------
 //
@@ -1415,15 +1498,66 @@ func srvErrorType(err error) string {
 // --- small subset of common/testing/taskpoller -------------------------------
 
 var errSrvNoWorkflowTaskAvailable = errors.New("taskpoller test helper timed out while waiting for the PollWorkflowTaskQueue API response, meaning no workflow task was ever created")
-var errSrvNoActivityTaskAvailable = errors.New("no activity task available")
+var errSrvNoActivityTaskAvailable = errors.New("taskpoller test helper timed out while waiting for the PollActivityTaskQueue API response, meaning no activity task was ever created")
 
-var taskpoller = srvTaskpollerShim{}
+var taskpoller = srvTaskpollerShim{
+	NoWorkflowTaskAvailable: errSrvNoWorkflowTaskAvailable,
+	NoActivityTaskAvailable: errSrvNoActivityTaskAvailable,
+}
 
-type srvTaskpollerShim struct{}
+type srvTaskpollerShim struct {
+	NoWorkflowTaskAvailable error
+	NoActivityTaskAvailable error
+}
 
 // DrainWorkflowTask returns an empty RespondWorkflowTaskCompletedRequest.
 func (srvTaskpollerShim) DrainWorkflowTask(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 	return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+}
+
+// CompleteActivityTask returns a RespondActivityTaskCompletedRequest with an
+// auto-generated Result from tv.Any().Payloads().
+func (srvTaskpollerShim) CompleteActivityTask(tv *srvTestVars) func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+	return func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+		return &workflowservice.RespondActivityTaskCompletedRequest{Result: tv.Any().Payloads()}, nil
+	}
+}
+
+type srvTaskpollerOptions struct {
+	tv      *srvTestVars
+	timeout time.Duration
+	ctx     context.Context
+}
+
+type srvTaskpollerOptionFunc func(*srvTaskpollerOptions)
+
+// WithTimeout is the server taskpoller's per-call timeout, capped at this
+// harness's poll timeout so a missing task fails instead of hanging.
+func (srvTaskpollerShim) WithTimeout(timeout time.Duration) srvTaskpollerOptionFunc {
+	return func(o *srvTaskpollerOptions) {
+		if timeout < o.timeout {
+			o.timeout = timeout
+		}
+	}
+}
+
+func (srvTaskpollerShim) WithContext(ctx context.Context) srvTaskpollerOptionFunc {
+	return func(o *srvTaskpollerOptions) { o.ctx = ctx }
+}
+
+func srvNewTaskpollerOptions(tv *srvTestVars, opts []srvTaskpollerOptionFunc) *srvTaskpollerOptions {
+	res := &srvTaskpollerOptions{tv: tv, timeout: srvPollTimeout}
+	for _, f := range opts {
+		f(res)
+	}
+	return res
+}
+
+func srvTaskpollerContext(opts *srvTaskpollerOptions) (context.Context, context.CancelFunc) {
+	if opts.ctx != nil {
+		return context.WithTimeout(opts.ctx, opts.timeout)
+	}
+	return context.WithTimeout(context.Background(), opts.timeout)
 }
 
 type srvModernTaskPoller struct {
@@ -1432,59 +1566,150 @@ type srvModernTaskPoller struct {
 	namespace string
 }
 
+// The spelling above is kept out of the exported surface; this alias is the
+// actual workflow half of the poller.
+type srvWorkflowTaskPoller struct {
+	*srvModernTaskPoller
+	pollWorkflowTaskRequest *workflowservice.PollWorkflowTaskQueueRequest
+}
+
+type srvActivityTaskPoller struct {
+	*srvModernTaskPoller
+	pollActivityTaskRequest *workflowservice.PollActivityTaskQueueRequest
+}
+
 func (s *srvSuite) TaskPoller() *srvModernTaskPoller {
 	return &srvModernTaskPoller{t: s.t, client: s.FrontendClient(), namespace: s.Namespace().String()}
+}
+
+func (p *srvModernTaskPoller) PollWorkflowTask(req *workflowservice.PollWorkflowTaskQueueRequest) *srvWorkflowTaskPoller {
+	return &srvWorkflowTaskPoller{srvModernTaskPoller: p, pollWorkflowTaskRequest: req}
+}
+
+func (p *srvModernTaskPoller) PollActivityTask(req *workflowservice.PollActivityTaskQueueRequest) *srvActivityTaskPoller {
+	return &srvActivityTaskPoller{srvModernTaskPoller: p, pollActivityTaskRequest: req}
 }
 
 func (p *srvModernTaskPoller) PollAndHandleWorkflowTask(
 	tv *srvTestVars,
 	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	return p.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{}).HandleTask(tv, handler, opts...)
+}
+
+// HandleWorkflowTask invokes handler with a workflow task the test already
+// has (usually one returned in RespondWorkflowTaskCompletedResponse).
+func (p *srvModernTaskPoller) HandleWorkflowTask(
+	tv *srvTestVars,
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
 ) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
 	p.t.Helper()
-	ctx, cancel := srvPollCtx()
+	options := srvNewTaskpollerOptions(tv, opts)
+	ctx, cancel := srvTaskpollerContext(options)
 	defer cancel()
-	req := &workflowservice.PollWorkflowTaskQueueRequest{
-		Namespace: p.namespace,
-		TaskQueue: tv.TaskQueue(),
-		Identity:  tv.WorkerIdentity(),
+	wp := srvWorkflowTaskPoller{srvModernTaskPoller: p}
+	return wp.handleTask(ctx, options, task, handler)
+}
+
+func (p *srvWorkflowTaskPoller) HandleTask(
+	tv *srvTestVars,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	p.t.Helper()
+	options := srvNewTaskpollerOptions(tv, opts)
+	ctx, cancel := srvTaskpollerContext(options)
+	defer cancel()
+	return p.pollAndHandleTask(ctx, options, handler)
+}
+
+func (p *srvWorkflowTaskPoller) pollTask(ctx context.Context, opts *srvTaskpollerOptions) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
+	p.t.Helper()
+	req := &workflowservice.PollWorkflowTaskQueueRequest{}
+	if p.pollWorkflowTaskRequest != nil {
+		req = proto.Clone(p.pollWorkflowTaskRequest).(*workflowservice.PollWorkflowTaskQueueRequest)
+	}
+	if req.Namespace == "" {
+		req.Namespace = p.namespace
+	}
+	if req.TaskQueue == nil {
+		req.TaskQueue = opts.tv.TaskQueue()
+	}
+	if req.Identity == "" {
+		req.Identity = opts.tv.WorkerIdentity()
 	}
 	resp, err := p.client.PollWorkflowTaskQueue(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to poll workflow task: %w", err)
-	}
-	if resp == nil || len(resp.TaskToken) == 0 {
-		return nil, fmt.Errorf("failed to poll workflow task: %w", errSrvNoWorkflowTaskAvailable)
-	}
-	// As taskpoller's pollTask: it reads the rest of the history, and
-	// hands the handler the poll's response as it came.
-	if resp.History == nil {
-		return nil, errors.New("failed to poll workflow task: history is nil")
-	}
-	if len(resp.History.Events) == 0 && req.TaskQueue.GetKind() != enumspb.TASK_QUEUE_KIND_STICKY {
-		return nil, errors.New("failed to poll workflow task: history events are empty")
-	}
-	for token := resp.NextPageToken; token != nil; {
-		page, err := p.client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
-			Namespace:     p.namespace,
-			Execution:     resp.WorkflowExecution,
-			NextPageToken: token,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to poll workflow task: %w", err)
+		if srvIsPollTimeout(err) {
+			return nil, errSrvNoWorkflowTaskAvailable
 		}
-		token = page.NextPageToken
-	}
-	reply, handlerErr := handler(resp)
-	if handlerErr != nil {
-		_, err = p.client.RespondWorkflowTaskFailed(testcore.NewContext(), &workflowservice.RespondWorkflowTaskFailedRequest{
-			Namespace: p.namespace,
-			TaskToken: resp.TaskToken,
-			Cause:     enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
-			Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(handlerErr),
-			Identity:  tv.WorkerIdentity(),
-		})
 		return nil, err
 	}
+	if resp == nil || len(resp.TaskToken) == 0 {
+		return nil, errSrvNoWorkflowTaskAvailable
+	}
+
+	history := resp.History
+	if history == nil {
+		return nil, errors.New("history is nil")
+	}
+	events := history.Events
+	if len(events) == 0 && req.TaskQueue.GetKind() != enumspb.TASK_QUEUE_KIND_STICKY {
+		return nil, errors.New("history events are empty")
+	}
+	nextPageToken := resp.NextPageToken
+	for nextPageToken != nil {
+		resp, err := p.client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:     p.namespace,
+			Execution:     resp.WorkflowExecution,
+			NextPageToken: nextPageToken,
+		})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, resp.History.Events...)
+		nextPageToken = resp.NextPageToken
+	}
+	return resp, nil
+}
+
+func (p *srvWorkflowTaskPoller) pollAndHandleTask(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	p.t.Helper()
+	task, err := p.pollTask(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to poll workflow task: %w", err)
+	}
+	return p.handleTask(ctx, opts, task, handler)
+}
+
+func (p *srvWorkflowTaskPoller) handleTask(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	p.t.Helper()
+	reply, handlerErr := handler(task)
+	if handlerErr != nil {
+		return nil, p.respondTaskFailed(ctx, opts, task.TaskToken, handlerErr)
+	}
+	return p.respondTaskCompleted(ctx, opts, task, reply)
+}
+
+func (p *srvWorkflowTaskPoller) respondTaskCompleted(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	reply *workflowservice.RespondWorkflowTaskCompletedRequest,
+) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+	p.t.Helper()
 	if reply == nil {
 		return nil, errors.New("missing RespondWorkflowTaskCompletedRequest return")
 	}
@@ -1492,42 +1717,175 @@ func (p *srvModernTaskPoller) PollAndHandleWorkflowTask(
 		reply.Namespace = p.namespace
 	}
 	if len(reply.TaskToken) == 0 {
-		reply.TaskToken = resp.TaskToken
+		reply.TaskToken = task.TaskToken
 	}
 	if reply.Identity == "" {
-		reply.Identity = tv.WorkerIdentity()
+		reply.Identity = opts.tv.WorkerIdentity()
 	}
-	return p.client.RespondWorkflowTaskCompleted(testcore.NewContext(), reply)
+	return p.client.RespondWorkflowTaskCompleted(ctx, reply)
+}
+
+func (p *srvWorkflowTaskPoller) respondTaskFailed(ctx context.Context, opts *srvTaskpollerOptions, taskToken []byte, taskErr error) error {
+	p.t.Helper()
+	_, err := p.client.RespondWorkflowTaskFailed(ctx, &workflowservice.RespondWorkflowTaskFailedRequest{
+		Namespace: p.namespace,
+		TaskToken: taskToken,
+		Cause:     enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+		Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(taskErr),
+		Identity:  opts.tv.WorkerIdentity(),
+	})
+	return err
+}
+
+func (p *srvWorkflowTaskPoller) HandleLegacyQuery(
+	tv *srvTestVars,
+	handler func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondQueryTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
+) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
+	p.t.Helper()
+	options := srvNewTaskpollerOptions(tv, opts)
+	ctx, cancel := srvTaskpollerContext(options)
+	defer cancel()
+	task, err := p.pollTask(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	reply, handlerErr := handler(task)
+	return p.respondQueryTaskCompleted(ctx, task, reply, handlerErr)
+}
+
+func (p *srvWorkflowTaskPoller) respondQueryTaskCompleted(
+	ctx context.Context,
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	reply *workflowservice.RespondQueryTaskCompletedRequest,
+	handlerErr error,
+) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
+	p.t.Helper()
+	if task == nil {
+		return nil, errors.New("missing PollWorkflowTaskQueueResponse")
+	}
+	if task.Query == nil {
+		return nil, errors.New("missing Legacy Query in PollWorkflowTaskQueueResponse")
+	}
+	if reply == nil {
+		return nil, errors.New("missing RespondQueryTaskCompletedRequest")
+	}
+	if reply.Namespace == "" {
+		reply.Namespace = p.namespace
+	}
+	if len(reply.TaskToken) == 0 {
+		reply.TaskToken = task.TaskToken
+	}
+	if handlerErr != nil {
+		reply.ErrorMessage = handlerErr.Error()
+		reply.Failure = &failurepb.Failure{Message: handlerErr.Error()}
+		reply.CompletedType = enumspb.QUERY_RESULT_TYPE_FAILED
+	} else {
+		reply.CompletedType = enumspb.QUERY_RESULT_TYPE_ANSWERED
+		if reply.QueryResult == nil {
+			reply.QueryResult = payloads.EncodeString("query-result")
+		}
+	}
+	return p.client.RespondQueryTaskCompleted(ctx, reply)
 }
 
 func (p *srvModernTaskPoller) PollAndHandleActivityTask(
 	tv *srvTestVars,
 	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	return p.PollActivityTask(&workflowservice.PollActivityTaskQueueRequest{}).HandleTask(tv, handler, opts...)
+}
+
+// HandleActivityTask invokes handler with an activity task the test already has.
+func (p *srvModernTaskPoller) HandleActivityTask(
+	tv *srvTestVars,
+	task *workflowservice.PollActivityTaskQueueResponse,
+	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
 ) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
 	p.t.Helper()
-	ctx, cancel := srvPollCtx()
+	options := srvNewTaskpollerOptions(tv, opts)
+	ctx, cancel := srvTaskpollerContext(options)
 	defer cancel()
-	resp, err := p.client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-		Namespace: p.namespace,
-		TaskQueue: tv.TaskQueue(),
-		Identity:  tv.WorkerIdentity(),
-	})
+	ap := srvActivityTaskPoller{srvModernTaskPoller: p}
+	return ap.handleTask(ctx, options, task, handler)
+}
+
+func (p *srvActivityTaskPoller) HandleTask(
+	tv *srvTestVars,
+	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+	opts ...srvTaskpollerOptionFunc,
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	p.t.Helper()
+	options := srvNewTaskpollerOptions(tv, opts)
+	ctx, cancel := srvTaskpollerContext(options)
+	defer cancel()
+	return p.pollAndHandleTask(ctx, options, handler)
+}
+
+func (p *srvActivityTaskPoller) pollTask(ctx context.Context, opts *srvTaskpollerOptions) (*workflowservice.PollActivityTaskQueueResponse, error) {
+	p.t.Helper()
+	req := &workflowservice.PollActivityTaskQueueRequest{}
+	if p.pollActivityTaskRequest != nil {
+		req = proto.Clone(p.pollActivityTaskRequest).(*workflowservice.PollActivityTaskQueueRequest)
+	}
+	if req.Namespace == "" {
+		req.Namespace = p.namespace
+	}
+	if req.TaskQueue == nil {
+		req.TaskQueue = opts.tv.TaskQueue()
+	}
+	if req.Identity == "" {
+		req.Identity = opts.tv.WorkerIdentity()
+	}
+	resp, err := p.client.PollActivityTaskQueue(ctx, req)
 	if err != nil {
+		if srvIsPollTimeout(err) {
+			return nil, errSrvNoActivityTaskAvailable
+		}
 		return nil, err
 	}
 	if resp == nil || len(resp.TaskToken) == 0 {
 		return nil, errSrvNoActivityTaskAvailable
 	}
-	reply, handlerErr := handler(resp)
-	if handlerErr != nil {
-		_, err = p.client.RespondActivityTaskFailed(testcore.NewContext(), &workflowservice.RespondActivityTaskFailedRequest{
-			Namespace: p.namespace,
-			TaskToken: resp.TaskToken,
-			Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(handlerErr),
-			Identity:  tv.WorkerIdentity(),
-		})
-		return nil, err
+	return resp, nil
+}
+
+func (p *srvActivityTaskPoller) pollAndHandleTask(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	p.t.Helper()
+	task, err := p.pollTask(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to poll activity task: %w", err)
 	}
+	return p.handleTask(ctx, opts, task, handler)
+}
+
+func (p *srvActivityTaskPoller) handleTask(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	task *workflowservice.PollActivityTaskQueueResponse,
+	handler func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error),
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	p.t.Helper()
+	reply, handlerErr := handler(task)
+	if handlerErr != nil {
+		return nil, p.respondTaskFailed(ctx, opts, task, handlerErr)
+	}
+	return p.respondTaskCompleted(ctx, opts, task, reply)
+}
+
+func (p *srvActivityTaskPoller) respondTaskCompleted(
+	ctx context.Context,
+	opts *srvTaskpollerOptions,
+	task *workflowservice.PollActivityTaskQueueResponse,
+	reply *workflowservice.RespondActivityTaskCompletedRequest,
+) (*workflowservice.RespondActivityTaskCompletedResponse, error) {
+	p.t.Helper()
 	if reply == nil {
 		return nil, errors.New("missing RespondActivityTaskCompletedRequest return")
 	}
@@ -1535,12 +1893,23 @@ func (p *srvModernTaskPoller) PollAndHandleActivityTask(
 		reply.Namespace = p.namespace
 	}
 	if len(reply.TaskToken) == 0 {
-		reply.TaskToken = resp.TaskToken
+		reply.TaskToken = task.TaskToken
 	}
 	if reply.Identity == "" {
-		reply.Identity = tv.WorkerIdentity()
+		reply.Identity = opts.tv.WorkerIdentity()
 	}
-	return p.client.RespondActivityTaskCompleted(testcore.NewContext(), reply)
+	return p.client.RespondActivityTaskCompleted(ctx, reply)
+}
+
+func (p *srvActivityTaskPoller) respondTaskFailed(ctx context.Context, opts *srvTaskpollerOptions, task *workflowservice.PollActivityTaskQueueResponse, taskErr error) error {
+	p.t.Helper()
+	_, err := p.client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+		Namespace: p.namespace,
+		TaskToken: task.TaskToken,
+		Failure:   temporal.GetDefaultFailureConverter().ErrorToFailure(taskErr),
+		Identity:  opts.tv.WorkerIdentity(),
+	})
+	return err
 }
 
 // --- compact history assertions (adapted from go.temporal.io/server, MIT) ----
