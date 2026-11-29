@@ -116,8 +116,8 @@ func TestSrvClientMiscTooManyChildWorkflows(t *testing.T) {
 // TestTooManyPendingActivities verifies that we don't allow users to schedule new activities when they've already
 // reached the limit for pending activities.
 func TestSrvClientMiscTooManyPendingActivities(t *testing.T) {
-	t.Skip("temporalcompat: completion after a pending-activity-limit workflow-task failure waits for the workflow-task timeout and misses the 10s expectation")
-	t.Parallel()
+	// Not parallel: the workflow completes when the dropped workflow task
+	// times out, about 0.1s before the test stops waiting, as on a server.
 	s := newSrvSuite(t, srvClientLimits)
 	timeout := time.Minute * 5
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

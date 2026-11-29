@@ -203,6 +203,7 @@ type Frontend struct {
 	inflight    map[string]*wtItem    // the workflow task in flight, by run ID
 	runs        map[string]*localRun  // runs this process is running, by run ID
 	upd         updNotifier           // update RPCs waiting for a stage
+	hist        broadcast             // history long polls waiting for a change
 	pollers     pollerTracker         // pollers this process has seen
 	// schedTimers wake the schedule instances whose last step ran here, by
 	// instance ID (schedules.go).
@@ -651,6 +652,7 @@ func (f *Frontend) takeWT(it *wtItem, identity, queue string) {
 // takeAt marks the task taken by a worker at now. It holds f.mu, under
 // which inflightHistory copies the started event it writes.
 func (f *Frontend) takeAt(it *wtItem, identity, queue string, now *timestamppb.Timestamp) {
+	defer f.hist.notify() // the started event is in the history now
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	it.takeLocked(identity, queue, now)
@@ -837,7 +839,8 @@ func (f *Frontend) dropAT(it *atItem) {
 // their attempts, and marks the run so that a poll drops the tasks an
 // attempt queues until then (atTerminated): no worker gets one after the
 // terminate returned, as a Temporal server's matching drops the task of a
-// closed run (RecordActivityTaskStarted refuses it).
+// closed run (RecordActivityTaskStarted refuses it). It wakes the history
+// long polls of this process too.
 func (f *Frontend) runTerminated(runID string) {
 	f.mu.Lock()
 	if lr := f.runs[runID]; lr != nil {
@@ -853,6 +856,7 @@ func (f *Frontend) runTerminated(runID string) {
 	for _, it := range its {
 		it.q.remove(it)
 	}
+	f.hist.notify() // the terminated event is in the history now
 }
 
 // atTerminated reports whether a terminate closed the run of an activity

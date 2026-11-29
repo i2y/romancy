@@ -905,6 +905,7 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 	// As on a Temporal server, the history has what the requests that
 	// returned before this one wrote.
 	s.f.awaitSettled(ctx, runID)
+	changed := s.f.hist.changed() // before reading: a change after the read wakes the long poll
 	events, open, err := s.f.historyNow(ctx, wfID, runID)
 	if err != nil {
 		return nil, err
@@ -918,13 +919,18 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 	case !tok.Paging && longPoll && tok.Running:
 		// A long poll waits, at most pollWait, for an event after the
 		// ones handed out, or the close.
+		// As a Temporal server's history long poll, it wakes when the
+		// history changes here; another process's changes reach it at its
+		// next look.
 		deadline := time.Now().Add(pollWait)
 		for open && nextEventID(events) <= tok.Next && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-changed:
 			case <-time.After(250 * time.Millisecond):
 			}
+			changed = s.f.hist.changed()
 			if events, open, err = s.f.historyNow(ctx, wfID, runID); err != nil {
 				return nil, err
 			}
@@ -964,6 +970,7 @@ func (s *service) GetWorkflowExecutionHistory(ctx context.Context, req *workflow
 func (s *service) closeEvent(ctx context.Context, wfID, runID string, longPoll bool) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
 	deadline := time.Now().Add(pollWait)
 	for {
+		changed := s.f.hist.changed() // before reading: a change after the read wakes the wait
 		v, err := s.f.view(ctx, wfID, runID)
 		if err != nil {
 			return nil, err
@@ -989,7 +996,8 @@ func (s *service) closeEvent(ctx context.Context, wfID, runID string, longPoll b
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-changed:
+		case <-time.After(250 * time.Millisecond): // another process's changes
 		}
 	}
 }

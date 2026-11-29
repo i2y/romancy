@@ -172,6 +172,7 @@ type closeSpec struct {
 func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error) {
 	abort := func(err error) error { return abortOn(fmt.Sprintf("record round %d", in.Round.K), err) }
 	st := f.app.Storage()
+	afterCommit(ctx, st, func(context.Context) { f.hist.notify() }) // the round is in the history then
 	path := wfPath(in.Namespace, in.WorkflowID)
 	rec, version, err := lockRecord[wfRecord](ctx, st, path)
 	if err != nil {
