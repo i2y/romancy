@@ -336,6 +336,8 @@ func (a *App) initStorage() error {
 	// Create the replay engine
 	a.engine = replay.NewEngine(a.storage, a.hooks, a.config.workerID)
 
+	a.engine.SetChannelWaitHook(a.recheckChannelWait)
+
 	// Set up compensation runner to execute compensations via the global registry
 	a.engine.SetCompensationRunner(func(ctx context.Context, instanceID, funcName string, arg []byte) error {
 		executor, ok := GetCompensationExecutor(funcName)
@@ -1979,6 +1981,48 @@ func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storag
 		if result != nil && sub.Mode == storage.ChannelModeCompeting {
 			break
 		}
+	}
+}
+
+// recheckChannelWait delivers a message that is already pending when a
+// run's channel wait commits. The registration checks for pending messages
+// in its own transaction, and a publish wakes the waiters it finds after its
+// commit, but under READ COMMITTED both checks can miss: the registration's
+// check runs before the publish commits, and the publisher's scan runs
+// before the registration commits. This check runs after the registration
+// commits, so it sees such a publish; a publish that commits later finds
+// the wait itself. Without it, the leader's requeue sweep
+// (RequeueChannelWaitsWithPending, every WithStaleLockInterval) would
+// deliver the message. The delivery takes the instance's lock, so it races
+// safely with the publisher's own delivery.
+func (a *App) recheckChannelWait(ctx context.Context, instanceID string, channels []string) {
+	if a.storage == nil || (a.ctx != nil && a.ctx.Err() != nil) {
+		return
+	}
+	// The run's context may be cancelled already; the check must still run.
+	ctx = context.WithoutCancel(ctx)
+	for _, channel := range channels {
+		messages, err := a.storage.GetPendingChannelMessagesForInstance(ctx, instanceID, channel)
+		if err != nil {
+			a.logLoopError("error checking pending messages after a wait", err, "instance_id", instanceID, "channel", channel)
+			continue
+		}
+		if len(messages) == 0 {
+			continue
+		}
+		result, err := a.storage.DeliverChannelMessageWithLock(
+			ctx, instanceID, channel, messages[0],
+			storage.NewLockIdentity(a.config.workerID), int(a.config.staleLockTimeout.Seconds()))
+		if err != nil {
+			a.logLoopError("error delivering a pending message after a wait", err, "instance_id", instanceID, "channel", channel)
+			continue
+		}
+		if result != nil {
+			a.WakeResumption()
+		}
+		// Delivered, or another delivery holds the lock: the wait is
+		// ended or being ended either way.
+		return
 	}
 }
 

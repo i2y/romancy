@@ -40,6 +40,7 @@ type Engine struct {
 	hooks              hooks.WorkflowHooks
 	workerID           string
 	compensationRunner CompensationRunner
+	channelWaitHook    ChannelWaitHook
 }
 
 // NewEngine creates a new replay engine.
@@ -722,11 +723,15 @@ func (e *Engine) handleChannelMessageSuspend(ctx context.Context, instanceID str
 	// registered=false means a message was already pending at registration
 	// time: the instance is left 'running' and unlocked so a resumption
 	// replays it and Receive drains the pending message.
-	if _, err := e.storage.RegisterChannelReceiveAndReleaseLock(ctx, instanceID, sig.Channel, lockID, sig.ActivityID, timeoutAt, sig.AlsoChannels...); err != nil {
+	registered, err := e.storage.RegisterChannelReceiveAndReleaseLock(ctx, instanceID, sig.Channel, lockID, sig.ActivityID, timeoutAt, sig.AlsoChannels...)
+	if err != nil {
 		if errors.Is(err, storage.ErrInstanceTerminated) {
 			return nil // cancelled during this run: no wait is registered
 		}
 		return fmt.Errorf("failed to register channel receive: %w", err)
+	}
+	if registered && e.channelWaitHook != nil {
+		e.channelWaitHook(ctx, instanceID, append([]string{sig.Channel}, sig.AlsoChannels...))
 	}
 
 	return nil
@@ -846,6 +851,15 @@ type CompensationRunner func(ctx context.Context, instanceID, funcName string, a
 // SetCompensationRunner sets the compensation runner for the engine.
 func (e *Engine) SetCompensationRunner(runner CompensationRunner) {
 	e.compensationRunner = runner
+}
+
+// ChannelWaitHook is called after a run has committed a channel wait on
+// channels, with the instance unlocked.
+type ChannelWaitHook func(ctx context.Context, instanceID string, channels []string)
+
+// SetChannelWaitHook sets the hook called after a channel wait commits.
+func (e *Engine) SetChannelWaitHook(hook ChannelWaitHook) {
+	e.channelWaitHook = hook
 }
 
 // executeCompensations runs all pending compensations for a workflow in LIFO order.

@@ -236,3 +236,39 @@ func TestTimerCheckDoesNotSpinOnLockedInstance(t *testing.T) {
 	require.Equal(t, storage.StatusWaitingForTimer, inst.Status, "a timer locked by another holder was processed")
 	require.Equal(t, 1, countTimers(t, app.Storage(), id), "the locked instance's timer was consumed")
 }
+
+// A publish whose wake missed the wait (it ran before the wait committed,
+// while the wait's own check ran before the publish committed) is delivered
+// by the check that runs after the wait commits, not by the requeue sweep.
+func TestRecheckAfterWaitDeliversMissedMessage(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	wf := DefineWorkflow("timing_missed_wake", func(ctx *WorkflowContext, _ struct{}) (string, error) {
+		if err := Subscribe(ctx, "missed", ModeBroadcast); err != nil {
+			return "", err
+		}
+		msg, err := Receive[string](ctx, "missed")
+		if err != nil {
+			return "", err
+		}
+		return msg.Data, nil
+	})
+	RegisterWorkflow(app, wf)
+	id, err := StartWorkflow(ctx, app, wf, struct{}{})
+	require.NoError(t, err)
+	require.True(t, waitForStatus(t, ctx, app, id, storage.StatusWaitingForMessage, 2*time.Second))
+
+	// Store the message without the publisher's wake, as in the race.
+	_, err = app.Storage().PublishToChannel(ctx, "missed", []byte(`"late"`), nil)
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	inst, err := app.Storage().GetInstance(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, storage.StatusWaitingForMessage, inst.Status, "something else delivered the message")
+
+	app.recheckChannelWait(ctx, id, []string{"missed"})
+	inst = completedInstance(t, ctx, app, id, 2*time.Second)
+	require.Equal(t, "late", timingStringOutput(t, inst))
+}
