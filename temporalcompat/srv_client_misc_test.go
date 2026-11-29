@@ -119,6 +119,7 @@ func TestSrvClientMiscTooManyChildWorkflows(t *testing.T) {
 func TestSrvClientMiscTooManyPendingActivities(t *testing.T) {
 	// Not parallel: the workflow completes when the dropped workflow task
 	// times out, about 0.1s before the test stops waiting, as on a server.
+	srvSkipUnderRace(t, "the workflow completes about 0.1s before the test stops waiting")
 	s := newSrvSuite(t, srvClientLimits)
 	timeout := time.Minute * 5
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

@@ -1163,6 +1163,7 @@ func TestSrvWorkflowCompleteWorkflowTaskAndCreateNewOne(t *testing.T) {
 
 func TestSrvWorkflowWorkflowTaskAndActivityTaskTimeoutsWorkflow(t *testing.T) {
 	t.Parallel()
+	srvSkipUnderRace(t, "an activity times out unless the test completes it within 1s of scheduling it")
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 
 	tv := testvars.New(s.T())

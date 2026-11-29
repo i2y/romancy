@@ -726,6 +726,15 @@ func (s *srvSuite) SdkClient() client.Client { return s.env.client }
 func (s *srvSuite) Worker() worker.Worker    { return s.worker }
 func (s *srvSuite) TaskQueue() string        { return s.taskQueue }
 
+// srvSkipUnderRace skips a ported test whose timing leaves less room than
+// the race detector's slowdown takes away; it runs without the detector.
+func srvSkipUnderRace(t *testing.T, why string) {
+	t.Helper()
+	if raceDetector {
+		t.Skip("timing, under the race detector: " + why)
+	}
+}
+
 // InjectHook is the shape of the server harness hook injection. There are no
 // hooks behind it; every ported subtest that uses one skips first.
 func (s *srvSuite) InjectHook(srvTesthooksKey, any) func() { return func() {} }
