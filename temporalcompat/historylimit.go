@@ -324,10 +324,13 @@ func (r *run) completionOverLimit(b *wtBuild, speculative bool, last int64, newT
 // of the task in flight past a history limit: the completion is not
 // written; the task fails with FORCE_CLOSE_COMMAND, the inputs that came
 // meanwhile follow (TerminateWorkflow), then the run's terminated event, by
-// the history service.
+// the history service. forceTerminateWorkflow clears the run's mutable
+// state first: the queries its registry holds fail with
+// ErrBufferedQueryCleared.
 func (r *run) forceTerminate(b *wtBuild, speculative bool, reason string) error {
 	r.log.Warn("workflow task completion past the history limit: the run is terminated", "reason", reason)
 	r.f.forgetSticky(r.runID)
+	r.f.clearQueries(r.runID)
 	evs, err := r.forceClosed(b, true, speculative)
 	if err != nil {
 		return err

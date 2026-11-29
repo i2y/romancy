@@ -409,7 +409,7 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 	}
 	r.deadline, r.expires = runDeadline(in, attrs)
 	local, release := f.register(r.runID)
-	defer release()
+	defer func() { release(r.closeEvent != nil) }()
 	r.local = local
 	out, err := r.execute()
 	r.answerInline() // the run stopped before the next task: none goes out
@@ -1057,7 +1057,14 @@ func (r *run) workflowTask() (err error) {
 				} else {
 					refused = notFound
 				}
-				return r.taskTimedOut(round, sched, started, id, retryLater)
+				if err := r.taskTimedOut(round, sched, started, id, retryLater); err != nil {
+					return err
+				}
+				// The server still takes the completion's answers to
+				// queries; the queries it does not answer wait for the
+				// next task, which is scheduled (handleBufferedQueries).
+				r.f.answerQueries(r.wfID, r.runID, c.GetQueryResults(), true)
+				return nil
 			}
 			done := newEvent(time.Now(), &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
@@ -1073,6 +1080,12 @@ func (r *run) workflowTask() (err error) {
 				if errors.Is(err, romancy.ErrRunAborted) {
 					return err
 				}
+				// A refused completion clears the run's mutable state on a
+				// Temporal server, whether it fails the task
+				// (failWorkflowTask) or returns its error: the queries the
+				// registry holds fail with ErrBufferedQueryCleared, and
+				// the completion's answers to them are not taken.
+				r.f.clearQueries(r.runID)
 				refusal, dropped, rerr := r.refuseTask(err, c, round, sched, started, id, failTask)
 				if refused == nil { // else failTask terminated the run past a history limit
 					refused = refusal
@@ -1113,7 +1126,11 @@ func (r *run) workflowTask() (err error) {
 					return err
 				}
 				if n == 0 {
-					return r.dropSpeculative(sticky, &tm.out, res.reply)
+					if err := r.dropSpeculative(sticky, &tm.out, res.reply); err != nil {
+						return err
+					}
+					_, err := r.answerQueries(c, false)
+					return err
 				}
 			}
 			unhandled := func() []*historypb.HistoryEvent {
@@ -1144,6 +1161,7 @@ func (r *run) workflowTask() (err error) {
 						return err
 					}
 					r.f.forgetSticky(r.runID)
+					r.f.clearQueries(r.runID) // as failWorkflowTask clears the run's mutable state
 					refused = unhandledRefusal()
 					_, err := r.record(alt, "", nil, nil, nil)
 					return err
@@ -1169,6 +1187,7 @@ func (r *run) workflowTask() (err error) {
 			if closing != nil && !closed {
 				// A message reached the inbox before the round was recorded.
 				r.f.forgetSticky(r.runID)
+				r.f.clearQueries(r.runID) // as failWorkflowTask clears the run's mutable state
 				refused = unhandledRefusal()
 				return nil
 			}
@@ -1184,17 +1203,15 @@ func (r *run) workflowTask() (err error) {
 				})
 			r.heartbeat = c.GetForceCreateNewWorkflowTask()
 			r.effects()
-			if c.GetReturnNewWorkflowTask() && closing == nil {
-				due, err := r.taskDue()
-				if err != nil {
-					return err
-				}
-				if due {
-					// The RPC returns once the next task is started for its
-					// worker (dispatch).
-					r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
-					ack = nil
-				}
+			due, err := r.answerQueries(c, closing != nil)
+			if err != nil {
+				return err
+			}
+			if c.GetReturnNewWorkflowTask() && due {
+				// The RPC returns once the next task is started for its
+				// worker (dispatch).
+				r.inline = &inlineTask{ack: ack, reply: res.reply, identity: c.GetIdentity()}
+				ack = nil
 			}
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
@@ -1322,6 +1339,30 @@ func (r *run) taskDue() (bool, error) {
 	}
 	n, err := r.newInputs(true)
 	return n > 0, err
+}
+
+// answerQueries hands the QueryResults of a completion that is written to
+// the run's query registry (Frontend.answerQueries) and reports whether the
+// next workflow task is due. As on a Temporal server (handleBufferedQueries
+// with newWorkflowTask), the queries the completion did not answer wait
+// for that task, or are unblocked when none is due: none is after a
+// completion that closed the run. When no query waits and the worker asked
+// for no task, whether one is due does not matter: a query that comes now
+// waits for the next task, or for the run to wait for inputs with none
+// taken (restIdle).
+func (r *run) answerQueries(c *workflowservice.RespondWorkflowTaskCompletedRequest, closing bool) (due bool, err error) {
+	if closing {
+		r.f.answerQueries(r.wfID, r.runID, c.GetQueryResults(), false)
+		return false, nil
+	}
+	if !c.GetReturnNewWorkflowTask() && !r.f.holdsQueries(r.runID) {
+		return false, nil
+	}
+	if due, err = r.taskDue(); err != nil {
+		return false, err
+	}
+	r.f.answerQueries(r.wfID, r.runID, c.GetQueryResults(), due)
+	return due, nil
 }
 
 // heartbeatTimedOut reports whether a completion only heartbeats the task
@@ -1861,7 +1902,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 	it.resp.StartedEventId, it.resp.Messages = b.started.EventId, msgs
 	it.resp.History = &historypb.History{Events: r.taskEvents(full, partial)}
 	it.resp.Attempt = 1
-	it.takeLocked(tr.identity, tr.tq.GetName(), now)
+	r.f.takeLocked(it, tr.identity, tr.tq.GetName(), now)
 	return nil
 }
 
@@ -2553,7 +2594,7 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		// (inline): none is due now.
 		r.answerInline()
 		if len(r.live) > 0 || (has && time.Until(deadline) <= r.f.opts.WaitInProcess) {
-			r.local.idle.Store(idle)
+			r.restIdle(idle)
 			d, err := r.waitInProcess(until, inputs)
 			r.local.idle.Store(false)
 			if err != nil {
@@ -2577,7 +2618,7 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		}
 		r.log.Info("wait: Receive on the inbox (the run suspends)", "timeout", time.Until(deadline).Round(time.Millisecond).String(),
 			"has_timeout", has, "receive_id", receiveID(r.receives+1))
-		r.local.idle.Store(idle)
+		r.restIdle(idle)
 		msg, timedOut, err := r.receive(opts...)
 		r.local.idle.Store(false)
 		if err != nil {
@@ -2591,6 +2632,22 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			inputs = append(inputs, in...)
 		}
 	}
+}
+
+// restIdle publishes whether the run waits for inputs with none taken
+// (localRun.idle). A run that waits so has no workflow task in flight or
+// due: the queries its registry holds are unblocked, as after a completion
+// that leaves no task due (Frontend.answerQueries), under the f.mu that a
+// query's choice holds (Frontend.bufferQuery).
+func (r *run) restIdle(idle bool) {
+	if !idle {
+		r.local.idle.Store(false)
+		return
+	}
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	r.local.idle.Store(true)
+	r.f.endQueriesLocked(r.runID, queryUnblocked, nil)
 }
 
 // waitInProcess waits, with activities running, for an outcome, a timer, the

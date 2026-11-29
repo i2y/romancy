@@ -130,7 +130,6 @@ func TestSrvQueryWorkflowQueryWorkflow_Consistent_PiggybackQuery(t *testing.T) {
 }
 
 func TestSrvQueryWorkflowQueryWorkflow_QueryWhileBackoff(t *testing.T) {
-	t.Skip("temporalcompat: a delayed start answers a query NotFound / first-task-not-completed instead of waiting or Workflow-task-not-scheduled")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -183,7 +182,13 @@ func TestSrvQueryWorkflowQueryWorkflow_QueryWhileBackoff(t *testing.T) {
 			assert.NotNil(t, workflowRun)
 			assert.NotEmpty(t, workflowRun.GetRunID())
 
-			queryResp, err := s.SdkClient().QueryWorkflow(ctx, tv.WorkflowID(), workflowRun.GetRunID(), tv.QueryType())
+			// temporalcompat: the server's test runs SDK v1.34, whose
+			// newGRPCContext gives a call half of ctx's time; SDK v1.52 gives
+			// it its RPC timeout (10s) within ctx's deadline. The query gets
+			// contextTimeout, as in the server's test.
+			queryCtx, queryCancel := context.WithTimeout(ctx, tc.contextTimeout)
+			defer queryCancel()
+			queryResp, err := s.SdkClient().QueryWorkflow(queryCtx, tv.WorkflowID(), workflowRun.GetRunID(), tv.QueryType())
 
 			if tc.err != nil {
 				assert.Error(t, err)
@@ -304,7 +309,6 @@ func TestSrvQueryWorkflowQueryWorkflow_QueryFailedWorkflowTask(t *testing.T) {
 }
 
 func TestSrvQueryWorkflowQueryWorkflow_ClosedWithoutWorkflowTaskStarted(t *testing.T) {
-	t.Skip("temporalcompat: querying a terminated never-started workflow says first task not completed, not closed before start")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 	testname := s.T().Name()
@@ -332,7 +336,6 @@ func TestSrvQueryWorkflowQueryWorkflow_ClosedWithoutWorkflowTaskStarted(t *testi
 }
 
 func TestSrvQueryWorkflowQueryWorkflow_FailurePropagated(t *testing.T) {
-	t.Skip("temporalcompat: a query made before the first workflow task is not attached to that task")
 	t.Parallel()
 	taskQueue := "srv-query-failure-propagated-tq"
 	s := newSrvSuite(t, nil, taskQueue)

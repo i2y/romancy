@@ -12,6 +12,14 @@ import (
 // check under the workflow ID's lock.
 func SetBeforeCloseRound(f *Frontend, fn func(wfID string)) { f.beforeCloseRound = fn }
 
+// BufferedQueries is how many queries the query registry of run runID
+// holds.
+func BufferedQueries(f *Frontend, runID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.queries[runID])
+}
+
 // SetBeforeAttemptRecorded makes the frontend call fn once an activity
 // attempt ended, before the run records how.
 func SetBeforeAttemptRecorded(f *Frontend, fn func(activityID string, attempt int32)) {

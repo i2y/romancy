@@ -205,6 +205,9 @@ type Frontend struct {
 	upd         updNotifier           // update RPCs waiting for a stage
 	hist        broadcast             // history long polls waiting for a change
 	pollers     pollerTracker         // pollers this process has seen
+	// queries are the runs' query registries (query.go): the queries that
+	// wait for a workflow task, by run ID, then query ID.
+	queries map[string]map[string]*bufferedQuery
 	// schedTimers wake the schedule instances whose last step ran here, by
 	// instance ID (schedules.go).
 	schedTimers map[string]*time.Timer
@@ -363,7 +366,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
 		wts: map[string]*wtItem{}, ats: map[string]*atItem{}, pendingActs: map[actKey]*actState{},
 		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
-		schedTimers: map[string]*time.Timer{},
+		queries: map[string]map[string]*bufferedQuery{}, schedTimers: map[string]*time.Timer{},
 	}
 	f.reuseInterval.Store(int64(opts.WorkflowIDReuseMinimalInterval))
 	f.schedRecurAfter.Store(scheduleRecurAfter)
@@ -655,11 +658,14 @@ func (f *Frontend) takeAt(it *wtItem, identity, queue string, now *timestamppb.T
 	defer f.hist.notify() // the started event is in the history now
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	it.takeLocked(identity, queue, now)
+	f.takeLocked(it, identity, queue, now)
 }
 
-// takeLocked is takeAt for a caller that holds f.mu.
-func (it *wtItem) takeLocked(identity, queue string, now *timestamppb.Timestamp) {
+// takeLocked is takeAt for a caller that holds f.mu. As on a Temporal
+// server (CreateRecordWorkflowTaskStartedResponseWithRawHistory), a
+// workflow task carries the queries its run's registry holds when it
+// starts.
+func (f *Frontend) takeLocked(it *wtItem, identity, queue string, now *timestamppb.Timestamp) {
 	it.once.Do(func() {
 		it.polledFrom = queue
 		if it.started != nil { // a query task has no events
@@ -668,6 +674,7 @@ func (it *wtItem) takeLocked(identity, queue string, now *timestamppb.Timestamp)
 			if it.resp.GetAttempt() <= 1 && !it.speculative && it.started.TaskId == 0 {
 				it.started.TaskId = nextTaskID() // written now, unlike a transient or speculative task's
 			}
+			it.resp.Queries = f.bufferedQueriesLocked(it.runID)
 		}
 		it.resp.StartedTime = now
 		close(it.taken)
@@ -1114,7 +1121,9 @@ func (f *Frontend) forgetStickyQueue(q string) {
 type localRun struct {
 	wake chan struct{} // an inbox message was published in this process
 	// idle is set while the run waits for inputs with none taken: no
-	// workflow task is in flight and none is due. A query waits for it.
+	// workflow task is in flight and none is due, and a query goes to a
+	// worker at once. The driver sets it under f.mu (run.restIdle), as it
+	// unblocks the queries the run's registry holds.
 	idle atomic.Bool
 	// wtAttempt and closeAttempted are a Temporal server's
 	// ExecutionInfo.WorkflowTaskAttempt and IsWorkflowCloseAttempted, which
@@ -1238,16 +1247,24 @@ func (f *Frontend) updateBlocked(runID string) error {
 	return nil
 }
 
-// register marks a run as running in this process until release.
-func (f *Frontend) register(runID string) (lr *localRun, release func()) {
+// register marks a run as running in this process until release, which
+// tells whether the run closed. The queries its registry holds then look at
+// the run again (queryRetry), unless it closed: a Temporal server keeps
+// buffered the queries that no completion of a workflow task answered or
+// unblocked before the run closed (a terminate, a run timeout), until
+// their deadline.
+func (f *Frontend) register(runID string) (lr *localRun, release func(closed bool)) {
 	lr = &localRun{wake: make(chan struct{}, 1), freeze: make(chan freezeReq), gone: make(chan struct{})}
 	f.mu.Lock()
 	f.runs[runID] = lr
 	f.mu.Unlock()
-	return lr, func() {
+	return lr, func(closed bool) {
 		f.mu.Lock()
 		if f.runs[runID] == lr {
 			delete(f.runs, runID)
+			if !closed {
+				f.endQueriesLocked(runID, queryRetry, nil)
+			}
 		}
 		f.mu.Unlock()
 		close(lr.gone)

@@ -199,7 +199,9 @@ func TestQueryAfterWorkerRestart(t *testing.T) {
 	}
 }
 
-// TestQueryNotReady queries a workflow no worker has run: WorkflowNotReady.
+// TestQueryNotReady queries a workflow no worker has run: as on a Temporal
+// server, the query waits for the first workflow task until its deadline
+// (DeadlineExceeded), as the server buffers it.
 func TestQueryNotReady(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, nil) // the worker registers nothing on this queue
@@ -210,9 +212,13 @@ func TestQueryNotReady(t *testing.T) {
 	}
 	qctx, qcancel := rpcCtx(2 * time.Second)
 	defer qcancel()
+	start := time.Now()
 	_, err := e.client.QueryWorkflow(qctx, "unready", "", "sum")
-	var notReady *serviceerror.WorkflowNotReady
-	if !errors.As(err, &notReady) {
-		t.Fatalf("query: %v, want WorkflowNotReady", err)
+	var timedOut *serviceerror.DeadlineExceeded
+	if !errors.As(err, &timedOut) {
+		t.Fatalf("query: %v (%T), want DeadlineExceeded", err, err)
+	}
+	if d := time.Since(start); d < 1900*time.Millisecond {
+		t.Fatalf("the query returned after %s, before its deadline", d)
 	}
 }
