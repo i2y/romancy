@@ -130,6 +130,8 @@ The attributes are those of an event that the CloudEvents endpoint of Romancy, E
 
 #### Error Handling
 
+A timeout fires once its deadline has passed. The leader's timeout loop wakes at the earliest pending deadline; a wait that starts on the leader's process wakes the loop at once, and one that starts on another worker is seen when the loop next wakes, at the latest after `WithMessageCheckInterval` (5s by default). SQLite and MySQL compare times to the second, so there a timeout can fire up to about a second late.
+
 ```go
 func waitForPaymentCompletion(ctx *romancy.WorkflowContext) error {
 	event, err := romancy.WaitEvent[map[string]any](ctx, "payment.completed",
@@ -215,6 +217,10 @@ func Sleep(
 #### Options
 
 - `WithSleepID(id string)`: Set custom timer ID (auto-generated if not provided)
+
+#### When a Sleep Ends
+
+A sleep ends at its deadline, which Romancy stores rounded up to a whole second (SQLite and MySQL compare times to the second): it never ends early, and can end up to about a second late. The leader's timer loop wakes at the earliest pending deadline. A sleep that starts on the leader's process wakes the loop at once; one that starts on another worker is seen when the loop next wakes, at the latest after `WithTimerCheckInterval` (10s by default).
 
 #### Example
 

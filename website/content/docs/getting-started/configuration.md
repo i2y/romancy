@@ -244,6 +244,12 @@ app := romancy.NewApp(
 | `WithChannelMessageRetention(d)` | Message retention period | `24h` |
 | `WithWorkflowResumptionInterval(d)` | Workflow resumption frequency | `1s` |
 
+The timer, message-timeout and recur intervals are backstops, not the usual delay of a wait:
+
+- The leader's timer and message-timeout loops wake at the earliest pending deadline, or after their interval if that comes first. A run on the leader's process that suspends with a new deadline wakes the loop at once; a deadline registered by another worker is seen at the loop's next wake.
+- When a run calls `Recur`, the worker that ran it makes the instance runnable at once, and its resumption loop starts the next iteration. The recur sweep only catches instances whose worker stopped first.
+- SQLite and MySQL compare times to the second, so a wait can end up to about a second after its deadline there. Timers are rounded up, so a sleep never ends early.
+
 ## Singleton Task Configuration
 
 Control which background tasks run as singletons (only one worker executes at a time).

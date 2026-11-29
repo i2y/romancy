@@ -211,6 +211,9 @@ func (m *mockStorage) RegisterTimerSubscription(ctx context.Context, sub *storag
 func (m *mockStorage) FindExpiredTimers(ctx context.Context, limit int) ([]*storage.TimerSubscription, error) {
 	return nil, nil
 }
+func (m *mockStorage) NextTimerExpiry(ctx context.Context) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
 func (m *mockStorage) RemoveTimerSubscription(ctx context.Context, instanceID, timerID string) error {
 	return nil
 }
@@ -287,6 +290,9 @@ func (m *mockStorage) CleanupOldChannelMessages(ctx context.Context, olderThan t
 }
 func (m *mockStorage) FindExpiredChannelSubscriptions(ctx context.Context, limit int) ([]*storage.ChannelSubscription, error) {
 	return nil, nil
+}
+func (m *mockStorage) NextChannelTimeout(ctx context.Context) (time.Time, bool, error) {
+	return time.Time{}, false, nil
 }
 
 // GroupManager stubs

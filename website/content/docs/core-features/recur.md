@@ -97,7 +97,7 @@ The steps commit together. A run that lost its lease to another worker changes n
 
 Subscriptions do not carry over, so each iteration calls `Subscribe` again. The broadcast delivery cursors do carry over: a broadcast channel subscribed again continues after the last message delivered before the `Recur`, so a message published between `Recur` and the next `Subscribe` is still delivered. (A channel the instance never subscribed to before starts after its latest message.) Competing messages wait in the channel until a subscriber receives them.
 
-If the app stops after the `Recur` commits, nothing is lost: on startup, and periodically, the app picks up `recurred` instances and runs their next iteration.
+When the run that calls `Recur` ends, the same worker immediately makes the instance runnable again and wakes the resumption loop, so the next iteration normally starts without a polling delay. If the app stops after the `Recur` commits, nothing is lost: on startup, and periodically as a backstop, the app picks up `recurred` instances and runs their next iteration.
 
 ## Basic Usage
 

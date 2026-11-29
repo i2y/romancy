@@ -1067,6 +1067,24 @@ func (s *MySQLStorage) FindExpiredTimers(ctx context.Context, limit int) ([]*Tim
 	return timers, rows.Err()
 }
 
+// NextTimerExpiry returns the earliest pending timer expiry in UTC.
+func (s *MySQLStorage) NextTimerExpiry(ctx context.Context) (time.Time, bool, error) {
+	conn := s.getConn(ctx)
+	var expiresAt sql.NullTime
+	if err := conn.QueryRowContext(ctx, `
+		SELECT MIN(t.expires_at)
+		FROM workflow_timer_subscriptions t
+		JOIN workflow_instances w ON t.instance_id = w.instance_id
+		WHERE w.framework = 'go'
+	`).Scan(&expiresAt); err != nil {
+		return time.Time{}, false, err
+	}
+	if !expiresAt.Valid {
+		return time.Time{}, false, nil
+	}
+	return expiresAt.Time.UTC(), true, nil
+}
+
 // --- Outbox Manager ---
 
 // AddOutboxEvent adds an event to the outbox.
@@ -2294,6 +2312,25 @@ func (s *MySQLStorage) FindExpiredChannelSubscriptions(ctx context.Context, limi
 		subs = append(subs, &sub)
 	}
 	return subs, rows.Err()
+}
+
+// NextChannelTimeout returns the earliest pending channel wait timeout in UTC.
+func (s *MySQLStorage) NextChannelTimeout(ctx context.Context) (time.Time, bool, error) {
+	conn := s.getConn(ctx)
+	var timeoutAt sql.NullTime
+	if err := conn.QueryRowContext(ctx, `
+		SELECT MIN(cs.timeout_at)
+		FROM channel_subscriptions cs
+		JOIN workflow_instances w ON cs.instance_id = w.instance_id
+		WHERE cs.activity_id IS NOT NULL AND cs.timeout_at IS NOT NULL
+		AND w.framework = 'go'
+	`).Scan(&timeoutAt); err != nil {
+		return time.Time{}, false, err
+	}
+	if !timeoutAt.Valid {
+		return time.Time{}, false, nil
+	}
+	return timeoutAt.Time.UTC(), true, nil
 }
 
 // ========================================

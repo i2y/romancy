@@ -286,6 +286,11 @@ type TimerSubscriptionManager interface {
 	// limit specifies the maximum number of timers to return (0 = default 100).
 	FindExpiredTimers(ctx context.Context, limit int) ([]*TimerSubscription, error)
 
+	// NextTimerExpiry returns the earliest expiry of the timers FindExpiredTimers
+	// returns once they are due, without the due-time condition. ok is false when
+	// no such timer exists. The time is in UTC.
+	NextTimerExpiry(ctx context.Context) (at time.Time, ok bool, err error)
+
 	// RemoveTimerSubscription removes a timer subscription.
 	RemoveTimerSubscription(ctx context.Context, instanceID, timerID string) error
 }
@@ -477,6 +482,12 @@ type ChannelManager interface {
 	// FindExpiredChannelSubscriptions finds channel subscriptions that have timed out.
 	// limit specifies the maximum number of subscriptions to return (0 = default 100).
 	FindExpiredChannelSubscriptions(ctx context.Context, limit int) ([]*ChannelSubscription, error)
+
+	// NextChannelTimeout returns the earliest timeout of the registered channel
+	// waits FindExpiredChannelSubscriptions returns once they are due, without
+	// the due-time condition. ok is false when no such wait exists. The time is
+	// in UTC.
+	NextChannelTimeout(ctx context.Context) (at time.Time, ok bool, err error)
 }
 
 // ========================================

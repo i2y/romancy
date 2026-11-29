@@ -74,6 +74,12 @@ type App struct {
 	resumeWakeEvent chan struct{}
 	outboxWakeEvent chan struct{}
 
+	// Deadline wake channels for the leader's timer and receive-timeout loops.
+	timerDeadlineWake  chan struct{}
+	channelTimeoutWake chan struct{}
+	// timerCheckObserver is set only by tests that count timer checks.
+	timerCheckObserver func()
+
 	// Leader election state
 	isLeader           atomic.Bool
 	leaderCtx          context.Context
@@ -105,17 +111,19 @@ func NewApp(opts ...Option) *App {
 	}
 
 	return &App{
-		config:          config,
-		hooks:           config.hooks,
-		workflows:       make(map[string]any),
-		workflowRunners: make(map[string]replay.WorkflowRunner),
-		workflowHashes:  make(map[string]string),
-		eventHandlers:   make(map[string]string),
-		resumptionSem:   semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
-		timerSem:        semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
-		messageSem:      semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
-		resumeWakeEvent: make(chan struct{}, 1),
-		outboxWakeEvent: make(chan struct{}, 1),
+		config:             config,
+		hooks:              config.hooks,
+		workflows:          make(map[string]any),
+		workflowRunners:    make(map[string]replay.WorkflowRunner),
+		workflowHashes:     make(map[string]string),
+		eventHandlers:      make(map[string]string),
+		resumptionSem:      semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
+		timerSem:           semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
+		messageSem:         semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
+		resumeWakeEvent:    make(chan struct{}, 1),
+		outboxWakeEvent:    make(chan struct{}, 1),
+		timerDeadlineWake:  make(chan struct{}, 1),
+		channelTimeoutWake: make(chan struct{}, 1),
 	}
 }
 
@@ -768,23 +776,90 @@ func (a *App) cleanupStaleLocks() error {
 	return nil
 }
 
-// runTimerCheckWithContext periodically checks for expired timers with a cancellable context.
+// runTimerCheckWithContext checks for expired timers when the earliest
+// pending timer is due, falling back to its configured interval as the
+// backstop for deadlines this process did not see registered.
 func (a *App) runTimerCheckWithContext(ctx context.Context) {
 	defer a.wg.Done()
+	a.runDeadlineLoop(ctx, a.timerDeadlineWake, a.config.timerCheckInterval,
+		a.storage.NextTimerExpiry, a.checkExpiredTimers,
+		"error checking expired timers", "error reading next timer expiry", a.timerCheckObserver)
+}
 
-	ticker := time.NewTicker(addJitter(a.config.timerCheckInterval))
-	defer ticker.Stop()
+// runDeadlineLoop runs check when the earliest deadline returned by
+// nextDeadline is due and at least every interval. kick asks it to read the
+// earliest deadline again because this process registered a newer one.
+func (a *App) runDeadlineLoop(
+	ctx context.Context,
+	kick <-chan struct{},
+	interval time.Duration,
+	nextDeadline func(context.Context) (time.Time, bool, error),
+	check func() error,
+	checkErrorMessage string,
+	deadlineErrorMessage string,
+	observer func(),
+) {
+	timer := time.NewTimer(a.planDeadlineWake(interval, nextDeadline, deadlineErrorMessage))
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := a.checkExpiredTimers(); err != nil {
-				a.logLoopError("error checking expired timers", err)
+		case <-kick:
+			resetDeadlineTimer(timer, a.planDeadlineWake(interval, nextDeadline, deadlineErrorMessage))
+		case <-timer.C:
+			if observer != nil {
+				observer()
 			}
+			if err := check(); err != nil {
+				a.logLoopError(checkErrorMessage, err)
+			}
+			resetDeadlineTimer(timer, a.planDeadlineWake(interval, nextDeadline, deadlineErrorMessage))
 		}
 	}
+}
+
+// resetDeadlineTimer replaces timer's wake, draining a concurrent expiry so
+// it cannot be mistaken for the new one.
+func resetDeadlineTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
+// planDeadlineWake answers how long the loop waits before its next check.
+// An overdue deadline that the last check could not process is retried only
+// often enough to cross the databases' one-second clock resolution; after
+// two seconds it is left to the backstop interval rather than spinning.
+func (a *App) planDeadlineWake(
+	interval time.Duration,
+	nextDeadline func(context.Context) (time.Time, bool, error),
+	deadlineErrorMessage string,
+) time.Duration {
+	at, ok, err := nextDeadline(a.ctx)
+	if err != nil {
+		a.logLoopError(deadlineErrorMessage, err)
+		return interval
+	}
+	if !ok {
+		return addJitter(interval)
+	}
+	now := time.Now()
+	if at.After(now) {
+		if until := at.Sub(now); until < interval {
+			return until
+		}
+		return interval
+	}
+	if now.Sub(at) < 2*time.Second {
+		return 200 * time.Millisecond
+	}
+	return interval
 }
 
 // checkExpiredTimers processes expired timers.
@@ -1149,7 +1224,7 @@ func (a *App) runWorkflow(ctx context.Context, instanceID, workflowName string, 
 	}
 
 	err := a.engine.StartWorkflowWithLockID(ctx, instanceID, workflowName, input, runner, lockID)
-	a.afterInstanceEnd(ctx, instanceID)
+	a.afterRun(ctx, instanceID)
 	return err
 }
 
@@ -1220,7 +1295,7 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 	}
 
 	err = a.engine.ResumeWorkflowWithLockID(ctx, instanceID, lockID, runner)
-	a.afterInstanceEnd(ctx, instanceID)
+	a.afterRun(ctx, instanceID)
 	return err
 }
 
@@ -1359,7 +1434,7 @@ func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) err
 		Duration:     time.Since(instance.StartedAt),
 	})
 
-	a.afterInstanceEnd(ctx, instanceID)
+	a.afterRun(ctx, instanceID)
 	return nil
 }
 
@@ -1889,27 +1964,42 @@ func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storag
 	}
 }
 
-// afterInstanceEnd runs the end-of-instance work of instanceID when a run
-// or a cancellation just made it terminal: the DOWNs of its watchers are
-// published now rather than by the next leader sweep, the watchers waiting
-// on them are woken, and its linked children are cancelled. It answers
-// nothing: a failure is logged and left to the leader sweep, the backstop
-// of a process that stops in the middle of this work. Once shutdown has
-// begun it does nothing — the sweep of another worker is the backstop.
-func (a *App) afterInstanceEnd(ctx context.Context, instanceID string) {
+// afterRun runs the after-run work of instanceID. A run that ended in a
+// recur is made runnable here rather than by the next leader sweep; a run
+// that suspended with a deadline kicks the leader loop that fires that kind
+// of deadline, so a deadline registered after the loop planned its wake is
+// not forced to wait for it. When the instance is terminal, the DOWNs of
+// its watchers are published now rather than by the next leader sweep, the
+// watchers waiting on them are woken, and its linked children are
+// cancelled. It answers nothing: a failure is logged and left to the leader
+// sweep, the backstop of a process that stops in the middle of this work.
+// Once shutdown has begun it does nothing — the sweep of another worker is
+// the backstop.
+func (a *App) afterRun(ctx context.Context, instanceID string) {
 	if a.storage == nil || (a.ctx != nil && a.ctx.Err() != nil) {
 		return
 	}
 	// The run's context may already be cancelled (the lock was lost, the
-	// worker is stopping): the end-of-instance work must not be cut short
-	// by it.
+	// worker is stopping): the after-run work must not be cut short by it.
 	ctx = context.WithoutCancel(ctx)
 	instance, err := a.storage.GetInstance(ctx, instanceID)
 	if err != nil {
 		a.logLoopError("error reading ended instance", err, "instance_id", instanceID)
 		return
 	}
-	if instance == nil || !storage.IsTerminalStatus(instance.Status) {
+	if instance == nil {
+		return
+	}
+
+	switch instance.Status {
+	case storage.StatusRecurred:
+		a.restartRecurredInstance(ctx, instanceID)
+	case storage.StatusWaitingForTimer:
+		signalDeadlineLoop(a.timerDeadlineWake)
+	case storage.StatusWaitingForMessage:
+		signalDeadlineLoop(a.channelTimeoutWake)
+	}
+	if !storage.IsTerminalStatus(instance.Status) {
 		return
 	}
 
@@ -1928,6 +2018,50 @@ func (a *App) afterInstanceEnd(ctx context.Context, instanceID string) {
 		return
 	}
 	a.cancelLinkedTargets(ctx, links)
+}
+
+// signalDeadlineLoop leaves a wake for a deadline loop without blocking the
+// run that registered the deadline. The buffer is one because one pending
+// wake is enough: the loop reads the earliest deadline again either way.
+func signalDeadlineLoop(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// restartRecurredInstance makes a recurred instance runnable on the worker
+// whose run recurred it. It does not resume the instance in this call chain:
+// a workflow that recurs without waiting would otherwise recurse without
+// bound. If another run or the leader takes the lock first, that path owns
+// the restart.
+func (a *App) restartRecurredInstance(ctx context.Context, instanceID string) {
+	lockID := storage.NewLockIdentity(a.config.workerID)
+	acquired, err := a.storage.TryAcquireLock(
+		ctx,
+		instanceID,
+		lockID,
+		int(a.config.staleLockTimeout.Seconds()),
+	)
+	if err != nil {
+		a.logLoopError("error locking recurred workflow", err, "instance_id", instanceID)
+		return
+	}
+	if !acquired {
+		return
+	}
+
+	if err := a.storage.UpdateInstanceStatusIfLocked(ctx, instanceID, storage.StatusRunning, "", lockID); err != nil {
+		_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID)
+		if !errors.Is(err, storage.ErrInstanceTerminated) {
+			a.logLoopError("error restarting recurred workflow", err, "instance_id", instanceID)
+		}
+		return
+	}
+	if err := storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID); err != nil {
+		a.logLoopError("error releasing recurred workflow lock", err, "instance_id", instanceID)
+	}
+	a.WakeResumption()
 }
 
 // cancelLinkedTargets cancels the targets of linked-child monitors whose
@@ -2008,23 +2142,14 @@ func (a *App) WorkerID() string {
 // Channel Message Handling
 // ========================================
 
-// runChannelTimeoutCheckWithContext periodically checks for channel subscription timeouts with a cancellable context.
+// runChannelTimeoutCheckWithContext checks for channel receive timeouts
+// when the earliest one is due, falling back to its configured interval as
+// the backstop for deadlines this process did not see registered.
 func (a *App) runChannelTimeoutCheckWithContext(ctx context.Context) {
 	defer a.wg.Done()
-
-	ticker := time.NewTicker(addJitter(a.config.messageCheckInterval))
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := a.checkChannelTimeouts(); err != nil {
-				a.logLoopError("error checking channel timeouts", err)
-			}
-		}
-	}
+	a.runDeadlineLoop(ctx, a.channelTimeoutWake, a.config.messageCheckInterval,
+		a.storage.NextChannelTimeout, a.checkChannelTimeouts,
+		"error checking channel timeouts", "error reading next channel timeout", nil)
 }
 
 // checkChannelTimeouts handles expired channel subscriptions.
