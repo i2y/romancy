@@ -13,6 +13,10 @@ import (
 // check under the workflow ID's lock.
 func SetBeforeCloseRound(f *Frontend, fn func(wfID string)) { f.beforeCloseRound = fn }
 
+// SetBeforeWake makes the frontend call fn when it wakes a run for a
+// message put into its inbox, after the commit.
+func SetBeforeWake(f *Frontend, fn func(runID string)) { f.beforeWake = fn }
+
 // BufferedQueries is how many queries the query registry of run runID
 // holds.
 func BufferedQueries(f *Frontend, runID string) int {

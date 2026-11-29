@@ -515,7 +515,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		return nil, s.f.overLimit(ctx, err)
 	}
 	if sent != nil {
-		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+		s.f.wakeRun(ctx, sent.runID)
 	}
 	s.f.started(res)
 	return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: res.runID, Started: res.started}, nil
@@ -560,8 +560,6 @@ func (s *service) signalWithStartIn(ctx context.Context, req *workflowservice.Si
 
 type sentMessage struct {
 	runID string
-	id    int64
-	data  []byte
 }
 
 type startResult struct {
@@ -767,7 +765,7 @@ func (f *Frontend) useExisting(tx context.Context, req *workflowservice.StartWor
 	}
 	ev.WorkerMayIgnore = true
 	st := f.app.Storage()
-	id, data, err := publishInbox(tx, st, rec.RunID, InboxMessage{Kind: "options", Event: pj(ev)})
+	id, err := publishInbox(tx, st, rec.RunID, InboxMessage{Kind: "options", Event: pj(ev)})
 	if err != nil {
 		return startResult{}, err
 	}
@@ -778,7 +776,7 @@ func (f *Frontend) useExisting(tx context.Context, req *workflowservice.StartWor
 	if err := writeRecord(tx, st, wfPath(rec.Namespace, rec.WorkflowID), rec, version); err != nil {
 		return startResult{}, err
 	}
-	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, rec.RunID, id, data) })
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, rec.RunID) })
 	return res, nil
 }
 
@@ -887,7 +885,7 @@ func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution,
 		return f.overLimit(ctx, err)
 	}
 	if sent != nil {
-		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+		f.wakeRun(ctx, sent.runID)
 	}
 	return nil
 }
@@ -986,16 +984,18 @@ func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workf
 			if err := s.f.checkHistoryLimit(tx, rec.WorkflowID, rec.RunID, whenIdle(2), settled); err != nil {
 				return err
 			}
-			id, data, err := publishInbox(tx, s.store(), rec.RunID, m)
-			sent = &sentMessage{runID: rec.RunID, id: id, data: data}
-			return err
+			if _, err := publishInbox(tx, s.store(), rec.RunID, m); err != nil {
+				return err
+			}
+			sent = &sentMessage{runID: rec.RunID}
+			return nil
 		})
 	})
 	if err != nil {
 		return nil, s.f.overLimit(ctx, err)
 	}
 	if sent != nil {
-		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+		s.f.wakeRun(ctx, sent.runID)
 	}
 	return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil
 }

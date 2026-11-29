@@ -382,18 +382,21 @@ type terminateRecord struct {
 
 // publishInbox puts a message into a run's inbox, in tx. Waking the run is
 // the caller's, after the commit (wakeRun).
-func publishInbox(tx context.Context, st storage.Storage, runID string, m InboxMessage) (msgID int64, data []byte, err error) {
-	if data, err = json.Marshal(m); err != nil {
-		return 0, nil, err
+func publishInbox(tx context.Context, st storage.Storage, runID string, m InboxMessage) (msgID int64, err error) {
+	data, err := json.Marshal(m)
+	if err != nil {
+		return 0, err
 	}
-	msgID, err = st.PublishToChannel(tx, inboxChannel(runID), data, nil)
-	return msgID, data, err
+	return st.PublishToChannel(tx, inboxChannel(runID), data, nil)
 }
 
 // wakeRun makes a run see a new inbox message: a run that waits in this
 // process looks at its inbox now, and a suspended run is resumed (romancy
 // records the Receive and the resumption loop picks the instance up).
-func (f *Frontend) wakeRun(ctx context.Context, runID string, msgID int64, data []byte) {
+func (f *Frontend) wakeRun(ctx context.Context, runID string) {
+	if f.beforeWake != nil {
+		f.beforeWake(runID)
+	}
 	f.poke(runID)
 	st := f.app.Storage()
 	ch := inboxChannel(runID)
@@ -403,12 +406,35 @@ func (f *Frontend) wakeRun(ctx context.Context, runID string, msgID int64, data 
 		return
 	}
 	for _, sub := range subs {
-		if _, err := st.DeliverChannelMessageWithLock(ctx, sub.InstanceID, ch,
-			&storage.ChannelMessage{ID: msgID, Channel: ch, Data: data},
-			storage.NewLockIdentity(f.app.WorkerID()), 300); err != nil {
+		if err := f.deliverOldest(ctx, sub.InstanceID, ch); err != nil {
 			f.log.Warn("wake: deliver", "run", runID, "error", err)
 		}
 	}
 	f.app.WakeResumption()
 	f.awaitTallied(ctx, runID)
+}
+
+// deliverOldest hands a waiting run the oldest message of its inbox, which
+// need not be the one that woke it. A later message delivered first would
+// move the run's cursor past an earlier one whose own wake came too late,
+// the run no longer waiting, and the run would never see the earlier one.
+// The run's lock, taken before the inbox is read, keeps the run from taking
+// messages in between: an earlier wake cannot deliver one it already took.
+func (f *Frontend) deliverOldest(ctx context.Context, instanceID, ch string) error {
+	st := f.app.Storage()
+	lockID := storage.NewLockIdentity(f.app.WorkerID())
+	return f.inTx(ctx, func(tx context.Context) error {
+		if ok, err := st.TryAcquireLock(tx, instanceID, lockID, 300); err != nil || !ok {
+			return err
+		}
+		pending, err := st.GetPendingChannelMessagesForInstance(tx, instanceID, ch)
+		if err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			return st.ReleaseLock(tx, instanceID, lockID)
+		}
+		_, err = st.DeliverChannelMessageWithLock(tx, instanceID, ch, pending[0], lockID, 300)
+		return err
+	})
 }

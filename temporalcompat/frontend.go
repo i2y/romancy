@@ -262,7 +262,8 @@ type Frontend struct {
 	// has its own transaction through the operation's RPC handler.
 	batchStepAct *romancy.Activity[batchStepIn, batchStepOut]
 
-	beforeCloseRound func(wfID string) // tests: runs before a closing round is recorded
+	beforeCloseRound func(wfID string)  // tests: runs before a closing round is recorded
+	beforeWake       func(runID string) // tests: runs when a run is woken for an inbox message
 	// tests: runs once an activity attempt ended, before it is recorded
 	beforeAttemptRecorded func(activityID string, attempt int32)
 }

@@ -278,11 +278,10 @@ func (f *Frontend) childOf(tx context.Context, in transferIn, rec *wfRecord, chi
 // wakes the run after the commit.
 func (f *Frontend) sendIn(tx context.Context, runID string, m InboxMessage) error {
 	st := f.app.Storage()
-	id, data, err := publishInbox(tx, st, runID, m)
-	if err != nil {
+	if _, err := publishInbox(tx, st, runID, m); err != nil {
 		return err
 	}
-	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, runID, id, data) })
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, runID) })
 	return nil
 }
 
@@ -328,7 +327,7 @@ func (f *Frontend) signalExternal(tx context.Context, in transferIn, initiated i
 		return nil, err
 	}
 	st := f.app.Storage()
-	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, sent.runID, sent.id, sent.data) })
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, sent.runID) })
 	return newEvent(time.Now(), &historypb.ExternalWorkflowExecutionSignaledEventAttributes{
 		InitiatedEventId: initiated, Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(),
 		WorkflowExecution: target, Control: a.GetControl(), //nolint:staticcheck // Control correlates the SDK's command

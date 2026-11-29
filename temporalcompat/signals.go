@@ -61,13 +61,12 @@ func (f *Frontend) takeSignal(tx context.Context, rec *wfRecord, version int64, 
 	if err := addSignalRequested(tx, st, f.opts.Namespace, rec.RunID, requestID); err != nil {
 		return nil, err
 	}
-	id, data, err := publishInbox(tx, st, rec.RunID, m)
-	if err != nil {
+	if _, err := publishInbox(tx, st, rec.RunID, m); err != nil {
 		return nil, err
 	}
 	rec.Signals++
 	if err := writeRecord(tx, st, wfPath(f.opts.Namespace, rec.WorkflowID), rec, version); err != nil {
 		return nil, err
 	}
-	return &sentMessage{runID: rec.RunID, id: id, data: data}, nil
+	return &sentMessage{runID: rec.RunID}, nil
 }

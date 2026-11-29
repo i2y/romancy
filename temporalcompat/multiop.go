@@ -227,7 +227,7 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 	if res.started {
 		f.started(res)
 	} else if sent != nil {
-		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+		f.wakeRun(ctx, sent.runID)
 	}
 	ref := &updatepb.UpdateRef{WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: startResp.GetRunId()}, UpdateId: id}
 	if outcome != nil {

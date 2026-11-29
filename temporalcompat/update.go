@@ -370,7 +370,7 @@ func (f *Frontend) admitUpdate(ctx context.Context, req *workflowservice.UpdateW
 		return "", err
 	}
 	if sent != nil {
-		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+		f.wakeRun(ctx, sent.runID)
 	}
 	return runID, nil
 }
@@ -484,14 +484,14 @@ func readUpdate(ctx context.Context, st storage.Storage, path string) (*updRecor
 // is the caller's, after the commit.
 func admitIn(tx context.Context, st storage.Storage, ns, runID string, upd *updatepb.Request, version int64) (*sentMessage, error) {
 	id := upd.GetMeta().GetUpdateId()
-	msgID, data, err := publishInbox(tx, st, runID, InboxMessage{Kind: "update", Update: pj(upd)})
+	msgID, err := publishInbox(tx, st, runID, InboxMessage{Kind: "update", Update: pj(upd)})
 	if err != nil {
 		return nil, err
 	}
 	if err := writeRecord(tx, st, updPath(ns, runID, id), updRecord{UpdateID: id, Stage: updAdmitted, Msg: msgID, Size: updateSize(upd)}, version); err != nil {
 		return nil, err
 	}
-	return &sentMessage{runID: runID, id: msgID, data: data}, nil
+	return &sentMessage{runID: runID}, nil
 }
 
 // validateUpdate checks an update request as a Temporal server's frontend

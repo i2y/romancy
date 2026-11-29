@@ -1,11 +1,14 @@
 package temporalcompat_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +24,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/i2y/romancy"
+	"github.com/i2y/romancy/internal/storage"
 	"github.com/i2y/romancy/temporalcompat"
 )
 
@@ -81,6 +85,80 @@ func TestSignalNeverLostAtClose(t *testing.T) {
 		}
 	}
 	t.Logf("closing tasks that failed with UNHANDLED_COMMAND: %d of 25", unhandled)
+}
+
+// TestSignalWakesInOrder: a run that waits gets two signals in the order
+// they were accepted when the wake of the second comes before the wake of
+// the first. The wake delivers the oldest message of the run's inbox, not
+// the one it came for, so the run's cursor never passes the first signal.
+func TestSignalWakesInOrder(t *testing.T) {
+	t.Parallel()
+	const wfName = "wake-order-workflow"
+	wf := func(ctx workflow.Context) ([]int, error) {
+		got := make([]int, 0, 2)
+		ch := workflow.GetSignalChannel(ctx, "s")
+		for range 2 {
+			var v int
+			ch.Receive(ctx, &v)
+			got = append(got, v)
+		}
+		return got, nil
+	}
+	e := newEnv(t, func(reg worker.Registry) { registerWorkflow(reg, wfName, wf) })
+	const id = "wake-order"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: id}, wfName)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		inst, err := e.app.Storage().GetInstance(context.Background(), run.GetRunID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inst.Status == storage.StatusWaitingForMessage {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the run is %s, want it waiting for a message", inst.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The first signal's wake waits until the second signal, woken first,
+	// was accepted.
+	first, release := make(chan struct{}), make(chan struct{})
+	var wakes atomic.Int32
+	temporalcompat.SetBeforeWake(e.frontend, func(string) {
+		if wakes.Add(1) == 1 {
+			close(first)
+			<-release
+		}
+	})
+	sent := make(chan error, 1)
+	go func() {
+		ctx, cancel := rpcCtx(10 * time.Second)
+		defer cancel()
+		sent <- e.client.SignalWorkflow(ctx, id, "", "s", 0)
+	}()
+	select {
+	case <-first:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first signal never woke the run")
+	}
+	ctx, cancel := rpcCtx(10 * time.Second)
+	defer cancel()
+	err := e.client.SignalWorkflow(ctx, id, "", "s", 1)
+	close(release)
+	if err != nil {
+		t.Fatalf("signal 1: %v", err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatalf("signal 0: %v", err)
+	}
+	var got []int
+	if err := getWorkflowResult(t, run, &got); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+	if !slices.Equal(got, []int{0, 1}) {
+		t.Fatalf("the workflow got the signals %v, want [0 1]", got)
+	}
 }
 
 // TestSignalAtCloseUnhandled sends a signal at the last moment: after the
