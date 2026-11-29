@@ -422,8 +422,12 @@ type run struct {
 	timers          map[string]*timerState
 	children        map[int64]*childState    // by initiated event ID
 	externals       map[int64]*externalState // signals and cancel requests sent, by initiated event ID
-	updates         map[string]*updState     // updates taken and not completed, by update ID
-	admitted        []string                 // of which neither accepted nor rejected, in the order taken
+	// resetClose: a reset terminated the run, and the run it made takes
+	// over the children (closeSteps applies no parent close policy). Set
+	// by terminated.
+	resetClose bool
+	updates    map[string]*updState // updates taken and not completed, by update ID
+	admitted   []string             // of which neither accepted nor rejected, in the order taken
 	// completedUpdates are the updates the run completed (an
 	// UpdateCompleted event), which a Temporal server still finds.
 	completedUpdates map[string]bool
@@ -686,10 +690,17 @@ var errRunTimedOut = errors.New("temporalcompat: the run timed out")
 var errTerminated = errors.New("temporalcompat: the run was terminated")
 
 // terminated ends the romancy instance of a run that a terminate closed:
-// the run applies its parent close policy first (closeSteps).
+// the run applies its parent close policy first (closeSteps), unless a
+// reset terminated it (runRecord.ResetTerminated), whose run takes over
+// the children.
 func (r *run) terminated() (Output, error) {
 	r.restedFinal()
 	r.closeEvent = newEvent(time.Now(), &historypb.WorkflowExecutionTerminatedEventAttributes{})
+	rr, err := readRecord[runRecord](r.ctx.Context(), r.s, runPath(r.ns, r.runID))
+	if err != nil {
+		return Output{}, fmt.Errorf("read run record: %v: %w", err, romancy.ErrRunAborted)
+	}
+	r.resetClose = rr != nil && rr.ResetTerminated
 	if err := r.closeSteps(); err != nil {
 		return Output{}, err
 	}

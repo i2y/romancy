@@ -28,12 +28,18 @@ import (
 // is terminated first (identity "history-resetter"), so the inputs it
 // holds are written and reapplied.
 //
-// Not as on a Temporal server: a reset point with child workflows pending
-// is refused, as a server refuses it when AllowResetWithPendingChildren is
-// off (its default is on: the server reconnects the children to the reset
-// run); post-reset operations are not supported; a reset point inside an
-// event batch is refused only where the batch can be told from the history
-// (atBatchEnd).
+// The children that the base run initiated before the point and had not
+// closed there go on, as with the server's default
+// AllowResetWithPendingChildren: the terminate applies no parent close
+// policy (closeSteps), the reset run takes their events after the point
+// (reapplyEvents), and their close reaches it (notifyParent).
+//
+// Not as on a Temporal server: post-reset operations are not supported; a
+// reset point inside an event batch is refused only where the batch can be
+// told from the history (atBatchEnd); a reset run starts again a child
+// whose start the base run had not recorded, and the start fails if that
+// child runs (the server finds the child and records its start:
+// verifyChildWorkflow).
 func (s *service) ResetWorkflowExecution(ctx context.Context, req *workflowservice.ResetWorkflowExecutionRequest) (*workflowservice.ResetWorkflowExecutionResponse, error) {
 	switch {
 	case req.GetRequestId() == "":
@@ -113,9 +119,6 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 		return startResult{}, serviceerror.NewInvalidArgumentf(
 			"StateRebuilder unable to Rebuild mutable state to event ID: %v, version: %v, this event must be at the boundary", point, 0)
 	}
-	if len(pendingChildren(base[:point])) > 0 {
-		return startResult{}, serviceerror.NewInvalidArgument("WorkflowResetter encountered pending child workflows.")
-	}
 	task := taskAt(base[:point])
 	if task == nil {
 		return startResult{}, serviceerror.NewInvalidArgumentf(
@@ -147,8 +150,11 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 		next = continuedAs(nv.events)
 	}
 	now := time.Now().UTC()
-	events, updates := resetEvents(prefix, task, later, resetExcludes(req), req.GetReason(), baseRunID, resetRunID,
+	events, updates, err := resetEvents(prefix, task, later, resetExcludes(req), req.GetReason(), baseRunID, resetRunID,
 		now, f.suggestContinueAsNew)
+	if err != nil {
+		return startResult{}, err
+	}
 	attrs := events[0].GetWorkflowExecutionStartedEventAttributes()
 	in := StartInput{
 		Namespace: ns, WorkflowID: wfID, RunID: resetRunID, Attrs: pj(attrs), StartTime: now,
@@ -169,6 +175,9 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 	next := &wfRecord{
 		Namespace: ns, WorkflowID: wfID, RunID: resetRunID, FirstRunID: attrs.GetFirstExecutionRunId(), Open: true,
 		Status: statusRunning, RequestID: req.GetRequestId(), Schedule: rec.Schedule, Signals: countEvents(events, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED),
+		// The children it took over: a terminate leaves the parent close
+		// policy to the run's instance.
+		Children: countEvents(events, enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED) > 0,
 	}
 	if err := writeRecord(tx, st, path, next, version); err != nil {
 		return startResult{}, err
@@ -180,6 +189,9 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 	}
 	if rr != nil {
 		rr.ResetRunID = resetRunID
+		if res.terminated == baseRunID {
+			rr.ResetTerminated = true
+		}
 		if err := writeRecord(tx, st, basePath, rr, rrVersion); err != nil {
 			return startResult{}, err
 		}
@@ -373,7 +385,7 @@ func excludesAll(ex map[enumspb.ResetReapplyExcludeType]bool) bool {
 func resetEvents(prefix []*historypb.HistoryEvent, task *resetTask, later []*historypb.HistoryEvent,
 	ex map[enumspb.ResetReapplyExcludeType]bool, reason, baseRunID, resetRunID string, now time.Time,
 	suggest func(size, count int64) bool,
-) (events []*historypb.HistoryEvent, updates []string) {
+) (events []*historypb.HistoryEvent, updates []string, err error) {
 	events = make([]*historypb.HistoryEvent, 0, len(prefix)+2)
 	var size int64
 	for _, e := range prefix {
@@ -413,26 +425,66 @@ func resetEvents(prefix []*historypb.HistoryEvent, task *resetTask, later []*his
 		}))
 	}
 	if !excludesAll(ex) {
-		for _, e := range reapplyEvents(later, ex, now) {
+		reapplied, err := reapplyEvents(later, ex, now, resetChildren(prefix), id)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, e := range reapplied {
 			if a := e.GetWorkflowExecutionUpdateAdmittedEventAttributes(); a != nil {
 				updates = append(updates, a.GetRequest().GetMeta().GetUpdateId())
 			}
 			add(e)
 		}
 	}
-	return append(events, withTaskIDs(added)...), updates
+	return append(events, withTaskIDs(added)...), updates, nil
+}
+
+// resetChild is a child that a reset run has pending: initiated before the
+// reset point and not closed there (the server's child execution info).
+type resetChild struct {
+	attrs   *historypb.StartChildWorkflowExecutionInitiatedEventAttributes
+	started int64 // its ChildWorkflowExecutionStarted event in the reset run (0: none yet)
+}
+
+// resetChildren are the children pending at the end of events, by
+// initiated event ID.
+func resetChildren(events []*historypb.HistoryEvent) map[int64]*resetChild {
+	pending := map[int64]*resetChild{}
+	for _, e := range events {
+		if a := e.GetStartChildWorkflowExecutionInitiatedEventAttributes(); a != nil {
+			pending[e.GetEventId()] = &resetChild{attrs: a}
+		} else if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+			if c := pending[a.GetInitiatedEventId()]; c != nil {
+				c.started = e.GetEventId()
+			}
+		} else if id, ok := childClosedID(e); ok {
+			delete(pending, id)
+		}
+	}
+	return pending
 }
 
 // reapplyEvents are the events a reset reapplies from later, written at
 // now, as a Temporal server reapplies them (reapplyEvents with isReset):
 // signals, unless ex excludes them; updates admitted, or accepted with
 // their request (an accepted one without it follows its admission), as
-// updates admitted again, unless ex excludes them. Cancel requests and
-// terminates are not reapplied by a reset, nor are the events of a pending
-// child (there is none: resetIn refuses them).
-func reapplyEvents(later []*historypb.HistoryEvent, ex map[enumspb.ResetReapplyExcludeType]bool, now time.Time) []*historypb.HistoryEvent {
+// updates admitted again, unless ex excludes them; and the events of the
+// children the reset run has pending (children), whatever ex
+// (reapplyChildEvents), the first of the events getting event ID next.
+// Cancel requests and terminates are not reapplied by a reset.
+func reapplyEvents(later []*historypb.HistoryEvent, ex map[enumspb.ResetReapplyExcludeType]bool, now time.Time,
+	children map[int64]*resetChild, next int64,
+) ([]*historypb.HistoryEvent, error) {
 	var out []*historypb.HistoryEvent
 	for _, e := range later {
+		if ev, isChild, err := reapplyChild(e, children, now, next+int64(len(out))); err != nil {
+			return nil, err
+		} else if isChild {
+			if ev != nil {
+				out = append(out, ev)
+			}
+			continue
+		}
 		switch e.GetEventType() {
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
 			if ex[enumspb.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL] {
@@ -462,7 +514,108 @@ func reapplyEvents(later []*historypb.HistoryEvent, ex map[enumspb.ResetReapplyE
 			}))
 		}
 	}
-	return out
+	return out, nil
+}
+
+// reapplyChild is the event that a reset reapplies for e, as the server's
+// reapplyChildEvents writes it through the child's info
+// (AddChildWorkflowExecutionStartedEvent, ...), when e is a child's event
+// after the initiated one (isChild); nil when the reset run does not have
+// the child pending, or has its start already. The event's namespace, its
+// workflow type on a close and the started event a close names are the
+// reset run's; id is the event's ID. As on the server, the child is found
+// by initiated event ID alone, so the event of a child of a run that
+// continued the base run as new applies to the child with that ID; a
+// start failure of a started child or a close of a child not started
+// fails the reset (createInternalServerError).
+func reapplyChild(e *historypb.HistoryEvent, children map[int64]*resetChild, now time.Time, id int64) (ev *historypb.HistoryEvent, isChild bool, err error) {
+	initiated, ok := childClosedID(e)
+	if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+		initiated, ok = a.GetInitiatedEventId(), true
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	c := children[initiated]
+	if c == nil {
+		return nil, true, nil
+	}
+	ns, nsID, typ := c.attrs.GetNamespace(), c.attrs.GetNamespaceId(), &commonpb.WorkflowType{Name: c.attrs.GetWorkflowType().GetName()}
+	invalid := func(action string) (*historypb.HistoryEvent, bool, error) {
+		return nil, true, serviceerror.NewInternal(action + " operation failed")
+	}
+	var attrs proto.Message
+	switch a := e.Attributes.(type) {
+	case *historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes:
+		if c.started != 0 {
+			return nil, true, nil
+		}
+		at := a.ChildWorkflowExecutionStartedEventAttributes
+		c.started = id
+		return newEvent(now, &historypb.ChildWorkflowExecutionStartedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, InitiatedEventId: initiated,
+			WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: at.GetWorkflowType(), Header: at.GetHeader(),
+		}), true, nil
+	case *historypb.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes:
+		if c.started != 0 {
+			return invalid("add-childworkflow-initiation-failed-event")
+		}
+		at := a.StartChildWorkflowExecutionFailedEventAttributes
+		delete(children, initiated)
+		return newEvent(now, &historypb.StartChildWorkflowExecutionFailedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowId: at.GetWorkflowId(), WorkflowType: at.GetWorkflowType(),
+			Cause: at.GetCause(), Control: at.GetControl(), InitiatedEventId: initiated, //nolint:staticcheck // as the server
+		}), true, nil
+	case *historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes:
+		if c.started == 0 {
+			return invalid("add-childworkflow-completed-event")
+		}
+		at := a.ChildWorkflowExecutionCompletedEventAttributes
+		attrs = &historypb.ChildWorkflowExecutionCompletedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: typ,
+			InitiatedEventId: initiated, StartedEventId: c.started, Result: at.GetResult(),
+		}
+	case *historypb.HistoryEvent_ChildWorkflowExecutionFailedEventAttributes:
+		if c.started == 0 {
+			return invalid("add-childworkflow-failed-event")
+		}
+		at := a.ChildWorkflowExecutionFailedEventAttributes
+		attrs = &historypb.ChildWorkflowExecutionFailedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: typ,
+			InitiatedEventId: initiated, StartedEventId: c.started, Failure: at.GetFailure(), RetryState: at.GetRetryState(),
+		}
+	case *historypb.HistoryEvent_ChildWorkflowExecutionCanceledEventAttributes:
+		if c.started == 0 {
+			return invalid("add-childworkflow-canceled-event")
+		}
+		at := a.ChildWorkflowExecutionCanceledEventAttributes
+		attrs = &historypb.ChildWorkflowExecutionCanceledEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: typ,
+			InitiatedEventId: initiated, StartedEventId: c.started, Details: at.GetDetails(),
+		}
+	case *historypb.HistoryEvent_ChildWorkflowExecutionTimedOutEventAttributes:
+		if c.started == 0 {
+			return invalid("add-childworkflow-timedout-event")
+		}
+		at := a.ChildWorkflowExecutionTimedOutEventAttributes
+		attrs = &historypb.ChildWorkflowExecutionTimedOutEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: typ,
+			InitiatedEventId: initiated, StartedEventId: c.started, RetryState: at.GetRetryState(),
+		}
+	case *historypb.HistoryEvent_ChildWorkflowExecutionTerminatedEventAttributes:
+		if c.started == 0 {
+			return invalid("add-childworkflow-terminated-event")
+		}
+		at := a.ChildWorkflowExecutionTerminatedEventAttributes
+		attrs = &historypb.ChildWorkflowExecutionTerminatedEventAttributes{
+			Namespace: ns, NamespaceId: nsID, WorkflowExecution: at.GetWorkflowExecution(), WorkflowType: typ,
+			InitiatedEventId: initiated, StartedEventId: c.started,
+		}
+	default:
+		return nil, true, nil
+	}
+	delete(children, initiated)
+	return newEvent(now, attrs), true, nil
 }
 
 // countEvents is the number of events of type t.

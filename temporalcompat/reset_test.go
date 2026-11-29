@@ -1,6 +1,7 @@
 package temporalcompat_test
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -21,6 +23,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/i2y/romancy/internal/storage"
 	"github.com/i2y/romancy/temporalcompat"
 )
 
@@ -228,39 +231,160 @@ func TestResetRepeatsByRequestID(t *testing.T) {
 // TestResetRefusesPendingChildren: a reset point with a child workflow
 // pending is refused, as a Temporal server refuses it when
 // AllowResetWithPendingChildren is off.
-func TestResetRefusesPendingChildren(t *testing.T) {
-	t.Parallel()
+const (
+	evChildInitiated  = enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED
+	evChildStarted    = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED
+	evChildTerminated = enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED
+)
+
+// unservedChildQueue is a task queue that no process of the tests serves:
+// a child started there stays open until the test closes it.
+const unservedChildQueue = idleTaskQueue + "-children"
+
+// childStartCommand starts the child wfID+"-child" on unservedChildQueue,
+// terminated when its parent closes.
+func childStartCommand(wfID string) *commandpb.Command {
+	return childCommand(&commandpb.StartChildWorkflowExecutionCommandAttributes{
+		WorkflowId: wfID + "-child", TaskQueue: &taskqueuepb.TaskQueue{Name: unservedChildQueue},
+		ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
+	})
+}
+
+// parentWithChild starts wfID, whose first task starts a child that stays
+// open, and completes the task after the child's start: 1 Started, 2
+// WTSched, 3 WTStarted, 4 WTDone, 5 Initiated, 6 ChildStarted, 7 WTSched,
+// 8 WTStarted, 9 WTDone. It returns the run's ID.
+func parentWithChild(t *testing.T, wfID string) (*env, *handWorker, string) {
+	t.Helper()
 	e := newEnv(t, func(worker.Registry) {})
 	h := newHandWorker(t, e)
-	const wfID = "reset-children"
 	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "reset-workflow")
-	terminateAtEnd(t, e, wfID, run.GetRunID())
-	if err := h.complete(h.poll(1), &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
-		Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
-			WorkflowId: wfID + "-child", WorkflowType: &commonpb.WorkflowType{Name: "child"},
-			TaskQueue: &taskqueuepb.TaskQueue{Name: idleTaskQueue + "-children"},
-		}},
-	}); err != nil {
-		t.Fatalf("complete: %v", err)
-	}
+	terminateAtEnd(t, e, wfID, "")
 	terminateAtEnd(t, e, wfID+"-child", "")
-	wt := h.poll(1) // after ChildWorkflowExecutionStarted
-	if err := h.complete(wt); err != nil {
-		t.Fatalf("complete: %v", err)
+	if err := h.complete(h.poll(1), childStartCommand(wfID)); err != nil {
+		t.Fatalf("complete with the child's start: %v", err)
 	}
-	events := collectHistory(t, e.client, wfID, run.GetRunID())
-	last := events[len(events)-1]
-	if last.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
-		t.Fatalf("history: %s", compact(events))
+	if err := h.complete(h.poll(1)); err != nil {
+		t.Fatalf("complete the task after the child's start: %v", err)
 	}
-	_, err := h.reset(wfID, "", last.GetEventId(), "r")
-	requireInvalidArgumentMessage(t, "pending child", err, "WorkflowResetter encountered pending child workflows.")
-	resetRunID, err := h.reset(wfID, "", 4, "r") // before the child
+	requireHistory(t, "the parent", collectHistory(t, e.client, wfID, run.GetRunID()),
+		evStarted, evWTSched, evWTStarted, evWTDone, evChildInitiated, evChildStarted, evWTSched, evWTStarted, evWTDone)
+	return e, h, run.GetRunID()
+}
+
+// waitInstanceEnded waits for the romancy instance of runID to end: the
+// run's driver has taken its close steps.
+func waitInstanceEnded(t *testing.T, e *env, runID string) {
+	t.Helper()
+	waitForCondition(t, "the instance of run "+runID+" ends", 10*time.Second, func() (bool, error) {
+		inst, err := e.app.Storage().GetInstance(context.Background(), runID)
+		if err != nil || inst == nil {
+			return false, err
+		}
+		return inst.Status == storage.StatusCompleted || inst.Status == storage.StatusFailed || inst.Status == storage.StatusCancelled, nil
+	})
+}
+
+// TestResetTakesOverPendingChildren: as on a Temporal server with its
+// default AllowResetWithPendingChildren, a reset to a point after a
+// child's start leaves the child running (the terminate of the base run
+// applies no parent close policy: processCloseExecution), the reset run
+// has the child pending, and the child's close reaches the open run
+// through every reset in between (RecordChildExecutionCompleted follows
+// the closed parent's ResetRunId).
+func TestResetTakesOverPendingChildren(t *testing.T) {
+	t.Parallel()
+	const wfID = "reset-children"
+	childID := wfID + "-child"
+	e, h, baseRunID := parentWithChild(t, wfID)
+	r1, err := h.reset(wfID, baseRunID, 9, "r1")
 	if err != nil {
-		t.Fatalf("reset before the child: %v", err)
+		t.Fatalf("reset after the child's start: %v", err)
 	}
-	terminateAtEnd(t, e, wfID, resetRunID)
+	waitInstanceEnded(t, e, baseRunID)
+	if s := describeRaw(t, e, childID, "").GetWorkflowExecutionInfo().GetStatus(); s != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		t.Fatalf("the child is %s after the reset, want it running", s)
+	}
+	requireHistory(t, "the reset run", collectHistory(t, e.client, wfID, r1),
+		evStarted, evWTSched, evWTStarted, evWTDone, evChildInitiated, evChildStarted, evWTSched, evWTStarted, evWTFailed, evWTSched)
+	if p := describeRaw(t, e, wfID, r1).GetPendingChildren(); len(p) != 1 || p[0].GetWorkflowId() != childID || p[0].GetInitiatedId() != 5 {
+		t.Fatalf("the reset run's pending children: %v", p)
+	}
+	if err := h.complete(h.poll(1)); err != nil { // 11 WTStarted, 12 WTDone
+		t.Fatalf("complete the reset run's task: %v", err)
+	}
+	r2, err := h.reset(wfID, r1, 12, "r2")
+	if err != nil {
+		t.Fatalf("reset the reset run: %v", err)
+	}
+	if err := h.terminate(childID, ""); err != nil {
+		t.Fatalf("terminate the child: %v", err)
+	}
+	wt := h.poll(1)
+	events := wt.GetHistory().GetEvents()
+	if wt.GetWorkflowExecution().GetRunId() != r2 {
+		t.Fatalf("polled the task of run %s, want the second reset's, %s", wt.GetWorkflowExecution().GetRunId(), r2)
+	}
+	requireHistory(t, "the task after the child's close", events,
+		evStarted, evWTSched, evWTStarted, evWTDone, evChildInitiated, evChildStarted, evWTSched, evWTStarted, evWTFailed,
+		evWTSched, evWTStarted, evWTFailed, evWTSched, evChildTerminated, evWTStarted)
+	if a := events[13].GetChildWorkflowExecutionTerminatedEventAttributes(); a.GetInitiatedEventId() != 5 || a.GetStartedEventId() != 6 ||
+		a.GetWorkflowExecution().GetWorkflowId() != childID {
+		t.Fatalf("the child's close: %v", a)
+	}
+}
+
+// TestResetRunAppliesItsParentClosePolicy: the children a reset run took
+// over are its own: its close applies their parent close policy.
+func TestResetRunAppliesItsParentClosePolicy(t *testing.T) {
+	t.Parallel()
+	const wfID = "reset-children-close"
+	childID := wfID + "-child"
+	e, h, baseRunID := parentWithChild(t, wfID)
+	if _, err := h.reset(wfID, baseRunID, 9, "r1"); err != nil {
+		t.Fatalf("reset after the child's start: %v", err)
+	}
+	if err := h.terminate(wfID, ""); err != nil {
+		t.Fatalf("terminate the reset run: %v", err)
+	}
+	waitForStatus(t, e, childID, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+	if a := lastEvent(t, e, childID, "").GetWorkflowExecutionTerminatedEventAttributes(); a.GetReason() != "by parent close policy" || a.GetIdentity() != "history-service" {
+		t.Fatalf("the child's terminate: %v", a)
+	}
+}
+
+// TestResetOfAnOlderRunAppliesTheParentClosePolicy: as on a Temporal
+// server, a reset of a run that is not the current one terminates the
+// current run without a ResetRunId of its own, so that run applies its
+// parent close policy (processCloseExecution); the child's close then
+// reaches the new reset run, which has it pending, through the base run's
+// ResetRunId.
+func TestResetOfAnOlderRunAppliesTheParentClosePolicy(t *testing.T) {
+	t.Parallel()
+	const wfID = "reset-older-run"
+	childID := wfID + "-child"
+	e, h, baseRunID := parentWithChild(t, wfID)
+	if _, err := h.reset(wfID, baseRunID, 9, "r1"); err != nil {
+		t.Fatalf("reset after the child's start: %v", err)
+	}
+	r2, err := h.reset(wfID, baseRunID, 9, "r2") // the base run again: the first reset's run is terminated
+	if err != nil {
+		t.Fatalf("reset the base run again: %v", err)
+	}
+	waitForStatus(t, e, childID, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+	if a := lastEvent(t, e, childID, "").GetWorkflowExecutionTerminatedEventAttributes(); a.GetReason() != "by parent close policy" {
+		t.Fatalf("the child's terminate: %v", a)
+	}
+	var events []*historypb.HistoryEvent
+	waitForCondition(t, "the child's close in the second reset's run", 5*time.Second, func() (bool, error) {
+		events = collectHistory(t, e.client, wfID, r2)
+		return len(events) >= 11, nil
+	})
+	requireHistory(t, "the second reset's run", events, evStarted, evWTSched, evWTStarted, evWTDone, evChildInitiated, evChildStarted,
+		evWTSched, evWTStarted, evWTFailed, evWTSched, evChildTerminated)
+	if a := events[10].GetChildWorkflowExecutionTerminatedEventAttributes(); a.GetInitiatedEventId() != 5 || a.GetStartedEventId() != 6 {
+		t.Fatalf("the child's close: %v", a)
+	}
 }
 
 // TestResetDescribe: the reset run shows the reset as its last, starts and

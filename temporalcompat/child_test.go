@@ -193,7 +193,10 @@ func TestChildWorkflowAlreadyStarted(t *testing.T) {
 	}
 	for _, ev := range collectHistory(t, e.client, "taken-parent", run.GetRunID()) {
 		if a := ev.GetStartChildWorkflowExecutionFailedEventAttributes(); a != nil {
-			if a.GetCause() != enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS || a.GetInitiatedEventId() == 0 {
+			// As the server's AddStartChildWorkflowExecutionFailedEvent, with
+			// no WorkflowTaskCompletedEventId.
+			if a.GetCause() != enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS || a.GetInitiatedEventId() == 0 ||
+				a.GetWorkflowTaskCompletedEventId() != 0 {
 				t.Fatalf("failed event: %v", a)
 			}
 			return

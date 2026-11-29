@@ -217,8 +217,10 @@ func (f *Frontend) startChild(tx context.Context, in transferIn, ev *historypb.H
 	if errors.As(err, &exists) {
 		return newEvent(time.Now(), &historypb.StartChildWorkflowExecutionFailedEventAttributes{
 			Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(), WorkflowId: a.GetWorkflowId(), WorkflowType: a.GetWorkflowType(),
-			Cause:   enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS,
-			Control: a.GetControl(), InitiatedEventId: initiated, WorkflowTaskCompletedEventId: a.GetWorkflowTaskCompletedEventId(), //nolint:staticcheck // Control correlates the SDK's command
+			Cause: enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS,
+			// As the server's AddStartChildWorkflowExecutionFailedEvent:
+			// WorkflowTaskCompletedEventId is empty ("not used at all").
+			Control: a.GetControl(), InitiatedEventId: initiated, //nolint:staticcheck // Control correlates the SDK's command
 		}), nil
 	}
 	if err != nil {
@@ -481,9 +483,13 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 
 // notifyParent tells a run's parent that the run closed, in the transaction
 // that closes it: a "child" message to the inbox of the parent's run when
-// that run is still the open run of its workflow ID. (A parent that closed
-// has applied its close policy to the child, or applies it.) It takes the
-// parent's record lock after the caller's lock on the child's record.
+// that run is still the open run of its workflow ID, or when a reset closed
+// it and the run the reset made (or that run's reset, and so on) is, as a
+// Temporal server's RecordChildExecutionCompleted follows the closed
+// parent's ResetRunId; that run takes the message if it has the child
+// pending. (A parent that closed otherwise has applied its close policy to
+// the child, or applies it.) It takes the parent's record lock after the
+// caller's lock on the child's record.
 func (f *Frontend) notifyParent(tx context.Context, ns string, p *parentNote, child execRef, closeEv *historypb.HistoryEvent) error {
 	if p == nil || closeEv.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW {
 		return nil
@@ -493,11 +499,36 @@ func (f *Frontend) notifyParent(tx context.Context, ns string, p *parentNote, ch
 	if err != nil {
 		return err
 	}
-	if prec == nil || prec.RunID != p.RunID || !prec.Open {
+	if prec == nil || !prec.Open {
 		return nil
 	}
+	if prec.RunID != p.RunID {
+		reached, err := f.resetReaches(tx, ns, p.RunID, prec.RunID)
+		if err != nil || !reached {
+			return err
+		}
+	}
 	c := child
-	return f.sendIn(tx, p.RunID, InboxMessage{Kind: "child", Initiated: p.Initiated, Child: &c, Event: pj(closeEv)})
+	return f.sendIn(tx, prec.RunID, InboxMessage{Kind: "child", Initiated: p.Initiated, Child: &c, Event: pj(closeEv)})
+}
+
+// maxResetRedirects bounds the resets a child's close follows to its
+// parent's open run, a Temporal server's maxResetRedirectCount.
+const maxResetRedirects = 100
+
+// resetReaches reports whether the resets of run from, one after the
+// other, lead to run to.
+func (f *Frontend) resetReaches(tx context.Context, ns, from, to string) (bool, error) {
+	for range maxResetRedirects {
+		rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(ns, from))
+		if err != nil || rr == nil || rr.ResetRunID == "" {
+			return false, err
+		}
+		if from = rr.ResetRunID; from == to {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // --- the run's side ---------------------------------------------------------
@@ -607,7 +638,10 @@ func (r *run) closeSteps() error {
 				return err
 			}
 		}
-		if c.runID == "" || policy == enumspb.PARENT_CLOSE_POLICY_ABANDON {
+		if c.runID == "" || policy == enumspb.PARENT_CLOSE_POLICY_ABANDON || r.resetClose {
+			// As the server's processCloseExecution: a run that a reset
+			// terminated leaves its children to the run the reset made,
+			// which takes them over.
 			continue
 		}
 		in := parentCloseIn{

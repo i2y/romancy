@@ -51,7 +51,6 @@ func srvResetWithChildSuite(t *testing.T) *srvSuite {
 }
 
 func TestSrvWorkflowResetWithChildResetWithChild_AfterStartingChild(t *testing.T) {
-	t.Skip("temporalcompat: reset with pending children")
 	t.Parallel()
 	s := srvResetWithChildSuite(t)
 	wfID := "reset-workflow-with-running-child-after-starting-child"
@@ -105,7 +104,6 @@ func TestSrvWorkflowResetWithChildResetWithChild_AfterStartingChild(t *testing.T
 }
 
 func TestSrvWorkflowResetWithChildResetWithChild_AfterChildCompletes(t *testing.T) {
-	t.Skip("temporalcompat: reset with pending children")
 	t.Parallel()
 	s := srvResetWithChildSuite(t)
 	wfID := "reset-workflow-with-running-child-after-completes"
@@ -155,7 +153,6 @@ func TestSrvWorkflowResetWithChildResetWithChild_AfterChildCompletes(t *testing.
 }
 
 func TestSrvWorkflowResetWithChildResetWithChild_AfterChildTerminated(t *testing.T) {
-	t.Skip("temporalcompat: reset with pending children")
 	t.Parallel()
 	s := srvResetWithChildSuite(t)
 	wfID := "reset-workflow-with-child-after-child-terminates"

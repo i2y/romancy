@@ -90,6 +90,13 @@ type runRecord struct {
 	RootRunID        string          `json:"root_run_id,omitempty"`
 	// ResetRunID is the run that the last reset of this run created.
 	ResetRunID string `json:"reset_run_id,omitempty"`
+	// ResetTerminated: a reset of this run terminated it (identity
+	// history-resetter). Its close applies no parent close policy: the
+	// reset run takes over the children, as a Temporal server skips the
+	// policy for a run that the resetter terminated and that has a
+	// ResetRunId (processCloseExecution). A reset of an older run
+	// terminates the current run without either.
+	ResetTerminated bool `json:"reset_terminated,omitempty"`
 	// NewRunID is the run that this run's close started: continue-as-new,
 	// a retry, the next cron run (updateStage).
 	NewRunID string `json:"new_run_id,omitempty"`
