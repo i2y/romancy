@@ -96,15 +96,15 @@ func (r *run) bufferedEvents(m InboxMessage, t *bufferTally) []*historypb.Histor
 		t.cancel = true
 		return []*historypb.HistoryEvent{cancelRequestedEvent(m)}
 	case "child":
-		ev := r.childClosedEvent(m)
-		if ev == nil || t.closing[m.Initiated] {
+		events := r.childEvents(m)
+		if len(events) == 0 || t.closing[m.Initiated] {
 			return nil
 		}
 		if t.closing == nil {
 			t.closing = map[int64]bool{}
 		}
 		t.closing[m.Initiated] = true
-		return []*historypb.HistoryEvent{ev}
+		return events
 	case "options":
 		return []*historypb.HistoryEvent{optionsUpdatedEvent(m)}
 	}

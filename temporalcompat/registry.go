@@ -88,6 +88,10 @@ type runRecord struct {
 	ParentRunID      string          `json:"parent_run_id,omitempty"`
 	RootWorkflowID   string          `json:"root_workflow_id,omitempty"`
 	RootRunID        string          `json:"root_run_id,omitempty"`
+	// OriginalRunID is the OriginalExecutionRunId of the run's started
+	// event: the run itself, or for a reset run the run its resets began
+	// from (verifyChild).
+	OriginalRunID string `json:"original_run_id,omitempty"`
 	// ResetRunID is the run that the last reset of this run created.
 	ResetRunID string `json:"reset_run_id,omitempty"`
 	// ResetTerminated: a reset of this run terminated it (identity
@@ -275,6 +279,7 @@ func createRun(tx context.Context, st storage.Storage, nr newRun) error {
 		ParentRunID:      nr.attrs.GetParentWorkflowExecution().GetRunId(),
 		RootWorkflowID:   nr.attrs.GetRootWorkflowExecution().GetWorkflowId(),
 		RootRunID:        nr.attrs.GetRootWorkflowExecution().GetRunId(),
+		OriginalRunID:    nr.attrs.GetOriginalExecutionRunId(),
 	}
 	if sa := nr.attrs.GetSearchAttributes(); len(sa.GetIndexedFields()) > 0 {
 		rr.SearchAttributes = pj(sa)

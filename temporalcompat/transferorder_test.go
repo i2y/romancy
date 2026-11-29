@@ -4,10 +4,14 @@ import (
 	"testing"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+
+	"github.com/i2y/romancy/temporalcompat"
 )
 
 // signaledParent starts wfID; a signal comes while a worker has its first
@@ -115,5 +119,63 @@ func TestResetReappliesAChildStart(t *testing.T) {
 	}
 	if got := describeRaw(t, e, childID, "").GetWorkflowExecutionInfo().GetExecution().GetRunId(); got != childRun {
 		t.Fatalf("the child's run is %s, want %s: the reset run started it again", got, childRun)
+	}
+}
+
+// TestResetRunFindsTheChildTheBaseRunStarted: a reset that reapplies
+// nothing leaves the reset run a child initiated before the reset point
+// with no start. As on a Temporal server (verifyChildWorkflow), the run
+// finds the child the base run started instead of starting it again: it
+// records the child's start before a worker takes its first task, and
+// gets the child's close.
+func TestResetRunFindsTheChildTheBaseRunStarted(t *testing.T) {
+	t.Parallel()
+	const wfID = "reset-finds-child"
+	childID := wfID + "-child"
+	e, h, runID, _ := signaledParent(t, wfID, false)
+	if err := h.complete(h.poll(1)); err != nil { // 9 WTStarted, 10 WTDone
+		t.Fatalf("complete the next task: %v", err)
+	}
+	base := collectHistory(t, e.client, wfID, runID)
+	childRun := base[7].GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution().GetRunId()
+	resp, err := h.ws.ResetWorkflowExecution(h.ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: temporalcompat.Namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID},
+		Reason: resetReason, WorkflowTaskFinishEventId: 8, RequestId: "r", // the task scheduled at 7
+		// Every type, as the server's shouldExcludeAllReapplyEvents counts
+		// them, the deprecated one too.
+		ResetReapplyExcludeTypes: []enumspb.ResetReapplyExcludeType{
+			enumspb.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL, enumspb.RESET_REAPPLY_EXCLUDE_TYPE_UPDATE,
+			enumspb.RESET_REAPPLY_EXCLUDE_TYPE_NEXUS, enumspb.RESET_REAPPLY_EXCLUDE_TYPE_CANCEL_REQUEST, //nolint:staticcheck // see above
+		},
+	})
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	resetRunID := resp.GetRunId()
+	wt := h.poll(1)
+	if wt.GetWorkflowExecution().GetRunId() != resetRunID {
+		t.Fatalf("polled the task of run %s, want the reset run's, %s", wt.GetWorkflowExecution().GetRunId(), resetRunID)
+	}
+	events := wt.GetHistory().GetEvents()
+	requireHistory(t, "the reset run's first task", events, evStarted, evWTSched, evWTStarted, evWTDone, evChildInitiated, evSignaled,
+		evWTSched, evWTStarted, evWTFailed, evWTSched, evChildStarted, evWTStarted)
+	if a := events[10].GetChildWorkflowExecutionStartedEventAttributes(); a.GetInitiatedEventId() != 5 || a.GetWorkflowExecution().GetRunId() != childRun {
+		t.Fatalf("the child's start: %v", a)
+	}
+	if err := h.complete(wt); err != nil { // 13 WTDone
+		t.Fatalf("complete the reset run's task: %v", err)
+	}
+	if got := describeRaw(t, e, childID, "").GetWorkflowExecutionInfo().GetExecution().GetRunId(); got != childRun {
+		t.Fatalf("the child's run is %s, want %s: the reset run started it again", got, childRun)
+	}
+	if err := h.terminate(childID, ""); err != nil {
+		t.Fatalf("terminate the child: %v", err)
+	}
+	waitForCondition(t, "the child's close in the reset run", 5*time.Second, func() (bool, error) {
+		events = collectHistory(t, e.client, wfID, resetRunID)
+		return len(events) >= 14, nil
+	})
+	if a := events[13].GetChildWorkflowExecutionTerminatedEventAttributes(); a.GetStartedEventId() != 11 || a.GetWorkflowExecution().GetRunId() != childRun {
+		t.Fatalf("the child's close: %v", events[13])
 	}
 }

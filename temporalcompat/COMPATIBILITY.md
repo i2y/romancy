@@ -139,11 +139,7 @@ The server's mutable state size limit has no counterpart.
 write batch, so its pages can hold a few more.
 
 **Reset** refuses a reset point inside an event batch only where the
-history shows the batch. Pending children are kept, as on the server. But a
-reset run starts again a child initiated before the reset point if the base
-run's history does not show its start. While that child runs, the start
-fails with `WORKFLOW_ALREADY_EXISTS`; the server instead finds the child and
-records its start.
+history shows the batch.
 
 **Eager workflow start** returns the first task only when the process that
 receives the start serves the task queue and drives the new run. Otherwise

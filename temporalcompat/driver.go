@@ -62,6 +62,10 @@ type StartInput struct {
 type ResetStart struct {
 	BaseRunID string          `json:"base_run_id"`
 	History   json.RawMessage `json:"history"` // protojson History, from event 1
+	// Point is the last event of the base run that History begins with: a
+	// Temporal server's LowestCommonAncestorEventId. A child initiated up
+	// to it may run already, started by the base run (startChild).
+	Point int64 `json:"point,omitempty"`
 }
 
 // firstEvents are the events a run begins with: event 1, made from its
@@ -248,7 +252,8 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 			return Round{}, abort(err)
 		}
 		if c.Next == nil && len(events) > 0 {
-			if err := f.notifyParent(ctx, in.Namespace, c.Parent, execRef{WorkflowID: in.WorkflowID, RunID: in.RunID}, events[len(events)-1]); err != nil {
+			child := execRef{WorkflowID: in.WorkflowID, RunID: in.RunID, FirstRunID: rec.FirstRunID}
+			if err := f.notifyParent(ctx, in.Namespace, c.Parent, child, events[len(events)-1]); err != nil {
 				return Round{}, abort(err)
 			}
 		}
@@ -635,8 +640,11 @@ func (r *run) execute() (Output, error) {
 	}
 	if r.k == 0 && r.wtAttempt == 1 && r.in.Reset != nil {
 		// The reset scheduled a normal task, never a speculative one, and
-		// the activities pending at the reset point go out at once.
-		r.forceTask = true
+		// the activities pending at the reset point go out at once. The
+		// children it has not started and the signals and cancel requests
+		// it has not sent come after the task's scheduled event, as the
+		// transfer tasks of a Temporal server's reset run (workflowTask).
+		r.forceTask, r.lateTransfers = true, true
 		r.effects()
 	}
 	if r.k == 0 && r.wtAttempt == 1 && r.in.Reset == nil {

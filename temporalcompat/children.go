@@ -1,6 +1,7 @@
 package temporalcompat
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,10 +52,12 @@ func namespaceID(ns string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("romancy-temporalcompat:"+ns)).String()
 }
 
-// execRef is a workflow execution in an inbox message.
+// execRef is a workflow execution in an inbox message; a child's close
+// names the first run of the child's chain too.
 type execRef struct {
 	WorkflowID string `json:"workflow_id"`
 	RunID      string `json:"run_id,omitempty"`
+	FirstRunID string `json:"first_run_id,omitempty"`
 }
 
 func (e *execRef) proto() *commonpb.WorkflowExecution {
@@ -115,6 +118,11 @@ type transferIn struct {
 	RunID      string          `json:"run_id"`
 	Root       *execRef        `json:"root,omitempty"` // the run's root execution (nil: the run is its own)
 	Initiated  json.RawMessage `json:"initiated"`      // protojson HistoryEvent
+	// Original is set for a child that a reset run's history initiated
+	// before the reset point (ResetStart.Point): the run's
+	// OriginalExecutionRunId. The base run may have started the child
+	// (verifyChild).
+	Original string `json:"original,omitempty"`
 }
 
 // transferOut is a transfer's outcome: the event the run records next. It
@@ -207,6 +215,21 @@ func (f *Frontend) startChild(tx context.Context, in transferIn, ev *historypb.H
 	if link.root == nil {
 		link.root = link.parent
 	}
+	if in.Original != "" {
+		first, ok, err := f.verifyChild(tx, in, a.GetWorkflowId())
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			// As the server records the start of the child it found: the
+			// first run of the child's chain.
+			return newEvent(time.Now(), &historypb.ChildWorkflowExecutionStartedEventAttributes{
+				Namespace: a.GetNamespace(), NamespaceId: a.GetNamespaceId(), InitiatedEventId: initiated,
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId(), RunId: first},
+				WorkflowType:      a.GetWorkflowType(), Header: a.GetHeader(),
+			}), nil
+		}
+	}
 	res, err := f.startIn(tx, req, nil, link, "")
 	var exists *serviceerror.WorkflowExecutionAlreadyStarted
 	if errors.As(err, &exists) {
@@ -227,6 +250,31 @@ func (f *Frontend) startChild(tx context.Context, in transferIn, ev *historypb.H
 		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.GetWorkflowId(), RunId: res.runID},
 		WorkflowType:      a.GetWorkflowType(), Header: a.GetHeader(),
 	}), nil
+}
+
+// verifyChild is a Temporal server's verifyChildWorkflow: for a child that
+// a reset run's history initiated before the reset point, the current run
+// of the child's workflow ID is that child when its parent is the run the
+// resets began from (in.Original), or a run whose resets began from it too.
+// It returns the first run of that child's chain; ok is false when there
+// is none, and the child is started.
+func (f *Frontend) verifyChild(tx context.Context, in transferIn, childID string) (first string, ok bool, err error) {
+	st := f.app.Storage()
+	rec, err := readRecord[wfRecord](tx, st, wfPath(f.opts.Namespace, childID))
+	if err != nil || rec == nil {
+		return "", false, err
+	}
+	rr, err := readRecord[runRecord](tx, st, runPath(f.opts.Namespace, rec.RunID))
+	if err != nil || rr == nil || rr.ParentWorkflowID != in.WorkflowID {
+		return "", false, err
+	}
+	if rr.ParentRunID != in.Original {
+		prr, err := readRecord[runRecord](tx, st, runPath(f.opts.Namespace, rr.ParentRunID))
+		if err != nil || prr == nil || prr.OriginalRunID != in.Original {
+			return "", false, err
+		}
+	}
+	return rec.FirstRunID, true, nil
 }
 
 // reach takes the record lock of the execution a signal or a cancel request
@@ -454,7 +502,8 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 		attrs := &historypb.WorkflowExecutionStartedEventAttributes{}
 		if err := json.Unmarshal(inst.InputData, &in); err == nil && decodeInto(in.Attrs, attrs) == nil {
 			closeEv := newEvent(at, &historypb.WorkflowExecutionTerminatedEventAttributes{Reason: reason, Identity: identity, Details: details})
-			if err := f.notifyParent(tx, ns, parentOf(attrs), execRef{WorkflowID: rec.WorkflowID, RunID: runID}, closeEv); err != nil {
+			child := execRef{WorkflowID: rec.WorkflowID, RunID: runID, FirstRunID: rec.FirstRunID}
+			if err := f.notifyParent(tx, ns, parentOf(attrs), child, closeEv); err != nil {
 				return err
 			}
 		}
@@ -577,6 +626,9 @@ func (r *run) transfer(id int64) (*historypb.HistoryEvent, error) {
 	if root := r.attrs.GetRootWorkflowExecution(); root.GetWorkflowId() != "" {
 		in.Root = &execRef{WorkflowID: root.GetWorkflowId(), RunID: root.GetRunId()}
 	}
+	if orig := r.attrs.GetOriginalExecutionRunId(); c != nil && r.in.Reset != nil && id <= r.in.Reset.Point && orig != "" && orig != r.runID {
+		in.Original = orig
+	}
 	act := r.ctx
 	if c != nil {
 		if fz := r.freezeForChild(initiated, id); fz != nil {
@@ -680,20 +732,51 @@ func (r *run) freezeForChild(initiated *historypb.HistoryEvent, id int64) *froze
 // childEvent is the event of a child's close message, or nil when the run
 // has no such open child.
 func (r *run) childEvent(m InboxMessage) []*historypb.HistoryEvent {
+	events := r.childEvents(m)
+	if len(events) == 0 {
+		return nil
+	}
+	c := r.children[m.Initiated]
+	c.closing = true
+	if len(events) == 2 { // the start came with the close: no transfer starts the child
+		c.transferred, c.runID = true, events[0].GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution().GetRunId()
+	}
+	return events
+}
+
+// childEvents are the events of a child's close (InboxMessage Kind child),
+// none for a child the run does not wait for; childEvent takes them. A
+// close that comes before the run recorded or took the child's start, as a
+// reset run's can, comes after a start event, as a Temporal server's
+// RecordChildExecutionCompleted records the start first
+// (recordStartedEventIfMissing), with the first run of the child's chain.
+func (r *run) childEvents(m InboxMessage) []*historypb.HistoryEvent {
 	ev := r.childClosedEvent(m)
 	if ev == nil {
 		return nil
 	}
-	r.children[m.Initiated].closing = true
-	return []*historypb.HistoryEvent{ev}
+	c := r.children[m.Initiated]
+	if c.runID != "" || c.started != 0 {
+		return []*historypb.HistoryEvent{ev}
+	}
+	started := newEvent(ev.GetEventTime().AsTime(), &historypb.ChildWorkflowExecutionStartedEventAttributes{
+		Namespace: c.attrs.GetNamespace(), NamespaceId: c.attrs.GetNamespaceId(), InitiatedEventId: m.Initiated,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: m.Child.WorkflowID, RunId: cmp.Or(m.Child.FirstRunID, m.Child.RunID)},
+		WorkflowType:      c.attrs.GetWorkflowType(), Header: c.attrs.GetHeader(),
+	})
+	return []*historypb.HistoryEvent{started, ev}
 }
 
-// childClosedEvent is the event of a child's close (InboxMessage Kind
-// child), nil for one the run does not wait for; childEvent marks the
-// child closing.
+// childClosedEvent is the close event of a child's close (InboxMessage
+// Kind child), nil for one the run does not wait for: as on a Temporal
+// server, a close from a chain other than the child's started run
+// (ChildFirstExecutionRunId) is not the child's.
 func (r *run) childClosedEvent(m InboxMessage) *historypb.HistoryEvent {
 	c := r.children[m.Initiated]
 	if c == nil || c.closing || m.Child == nil || m.Child.WorkflowID != c.attrs.GetWorkflowId() {
+		return nil
+	}
+	if c.runID != "" && m.Child.FirstRunID != "" && m.Child.FirstRunID != c.runID {
 		return nil
 	}
 	closed := &historypb.HistoryEvent{}
