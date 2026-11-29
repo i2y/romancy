@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +16,8 @@ import (
 	"github.com/cloudevents/sdk-go/v2/event"
 	cehttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/cloudevents/sdk-go/v2/types"
+
+	"github.com/i2y/romancy/internal/mediatype"
 )
 
 // cloudEventReadError is a request that the endpoint refuses with 400:
@@ -194,16 +195,8 @@ func cloudEventData(e *event.Event) (data []byte, binary bool, err error) {
 
 // isJSONMediaType reports whether data of mediaType is JSON: */json or
 // */*+json (the JSON format of CloudEvents, §3.1).
-func isJSONMediaType(mediaType string) bool {
-	return strings.HasSuffix(mediaType, "/json") || strings.HasSuffix(mediaType, "+json")
-}
+func isJSONMediaType(mediaType string) bool { return mediatype.IsJSON(mediaType) }
 
 // mediaTypeOf is the media type of a content type, lowercased and without
 // its parameters.
-func mediaTypeOf(contentType string) string {
-	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
-		return mediaType
-	}
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.ToLower(strings.TrimSpace(mediaType))
-}
+func mediaTypeOf(contentType string) string { return mediatype.Of(contentType) }

@@ -1090,10 +1090,11 @@ func (s *MySQLStorage) NextTimerExpiry(ctx context.Context) (time.Time, bool, er
 // AddOutboxEvent adds an event to the outbox.
 func (s *MySQLStorage) AddOutboxEvent(ctx context.Context, event *OutboxEvent) error {
 	conn := s.getConn(ctx)
+	data, binary, dataType := outboxDataColumns(event)
 	_, err := conn.ExecContext(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, event.EventID, event.EventType, event.EventSource, string(event.EventData), event.DataType, event.ContentType, event.Status)
+		INSERT INTO outbox_events (event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, event.EventID, event.EventType, event.EventSource, data, binary, dataType, event.ContentType, event.Status)
 	return err
 }
 
@@ -1103,7 +1104,7 @@ func (s *MySQLStorage) AddOutboxEvent(ctx context.Context, event *OutboxEvent) e
 func (s *MySQLStorage) GetPendingOutboxEvents(ctx context.Context, limit int) ([]*OutboxEvent, error) {
 	conn := s.getConn(ctx)
 	rows, err := conn.QueryContext(ctx, `
-		SELECT event_id, event_type, event_source, event_data, data_type, content_type, status, retry_count, created_at
+		SELECT event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status, retry_count, created_at
 		FROM outbox_events
 		WHERE status = 'pending'
 		ORDER BY created_at ASC
@@ -1119,7 +1120,7 @@ func (s *MySQLStorage) GetPendingOutboxEvents(ctx context.Context, limit int) ([
 		var e OutboxEvent
 		var eventData sql.NullString
 
-		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.EventDataBinary, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		if eventData.Valid {
@@ -1147,7 +1148,7 @@ func (s *MySQLStorage) ClaimOutboxEvents(ctx context.Context, staleBefore time.T
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT event_id, event_type, event_source, event_data, data_type, content_type, status, retry_count, created_at
+		SELECT event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status, retry_count, created_at
 		FROM outbox_events
 		WHERE status = 'pending'
 		OR (status = 'processing' AND COALESCE(claimed_at, published_at) < ?)
@@ -1164,7 +1165,7 @@ func (s *MySQLStorage) ClaimOutboxEvents(ctx context.Context, staleBefore time.T
 	for rows.Next() {
 		var e OutboxEvent
 		var eventData sql.NullString
-		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.EventDataBinary, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &e.CreatedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}

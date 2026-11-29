@@ -443,6 +443,17 @@ sequenceDiagram
 - Claims events atomically, so the relayers of several workers can share one database
 - At-least-once delivery guarantee
 
+### The CloudEvent the Relayer Sends
+
+The relayer sends each event in binary mode: its attributes are `ce-*` headers, its data is the body, and `Content-Type` is the event's `datacontenttype`.
+
+- `id`, `type` and `source` are the ones the event was sent with, and `time` is when it was written to the outbox.
+- `[]byte` data is sent as those bytes, with the content type `application/octet-stream` unless `outbox.WithContentType` sets another. Any other data is sent as its JSON, with `application/json` by default.
+- With a content type that is not JSON (`text/plain`, `application/xml`, ...), a string is sent as its text, and any other value as its JSON text.
+- Edda (0.19.0 and later) and shikibu (0.5.0 and later) store and send outbox events the same way. Rows do not say which runtime wrote them, so the relayer of any runtime that shares the database sends every event.
+
+So a romancy, Edda or shikibu CloudEvents endpoint reads an event back as it was sent: bytes as bytes, a JSON value as the same value, a string sent as `text/plain` as the same string.
+
 ---
 
 ## Outbox Relayer Configuration

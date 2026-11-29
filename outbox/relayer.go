@@ -12,6 +12,7 @@ import (
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 
+	"github.com/i2y/romancy/internal/mediatype"
 	"github.com/i2y/romancy/internal/storage"
 )
 
@@ -270,14 +271,8 @@ func (r *Relayer) defaultSender(ctx context.Context, event *storage.OutboxEvent)
 	ce.SetType(event.EventType)
 	ce.SetSource(event.EventSource)
 	ce.SetTime(event.CreatedAt)
-
-	// Parse event data
-	var data any
-	if err := json.Unmarshal(event.EventData, &data); err != nil {
-		return fmt.Errorf("failed to parse event data: %w", err)
-	}
-	if err := ce.SetData(event.ContentType, data); err != nil {
-		return fmt.Errorf("failed to set event data: %w", err)
+	if err := setOutboxData(&ce, event); err != nil {
+		return err
 	}
 
 	// Create HTTP client
@@ -297,6 +292,41 @@ func (r *Relayer) defaultSender(ctx context.Context, event *storage.OutboxEvent)
 		return fmt.Errorf("event not acknowledged: %w", result)
 	}
 
+	return nil
+}
+
+// setOutboxData sets the data of the CloudEvent for an outbox row the way
+// the ingress reads it back as it was written, whichever runtime wrote the
+// row (SEMANTICS §3d): a binary row's bytes as they are; JSON data with a
+// JSON type as its JSON; with any other type, a JSON string as its text and
+// other JSON as its JSON text. A row whose data_type is not binary is JSON
+// (romancy wrote an empty data_type before).
+func setOutboxData(ce *cloudevents.Event, event *storage.OutboxEvent) error {
+	binary := event.DataType == storage.DataTypeBinary
+	contentType := event.ContentType
+	if contentType == "" {
+		contentType = "application/json"
+		if binary {
+			contentType = "application/octet-stream"
+		}
+	}
+	ce.SetDataContentType(contentType)
+	ce.DataBase64 = false
+	switch {
+	case binary:
+		ce.DataEncoded = event.EventDataBinary
+	case !json.Valid(event.EventData):
+		return fmt.Errorf("failed to parse event data: not JSON")
+	case mediatype.IsJSON(mediatype.Of(contentType)):
+		ce.DataEncoded = event.EventData
+	default:
+		var text string
+		if json.Unmarshal(event.EventData, &text) == nil {
+			ce.DataEncoded = []byte(text)
+		} else {
+			ce.DataEncoded = event.EventData
+		}
+	}
 	return nil
 }
 

@@ -1085,10 +1085,11 @@ func (s *SQLiteStorage) NextTimerExpiry(ctx context.Context) (time.Time, bool, e
 // AddOutboxEvent adds an event to the outbox.
 func (s *SQLiteStorage) AddOutboxEvent(ctx context.Context, event *OutboxEvent) error {
 	conn := s.getConn(ctx)
+	data, binary, dataType := outboxDataColumns(event)
 	_, err := conn.ExecContext(ctx, `
-		INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, event.EventID, event.EventType, event.EventSource, string(event.EventData), event.DataType, event.ContentType, event.Status)
+		INSERT INTO outbox_events (event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, event.EventID, event.EventType, event.EventSource, data, binary, dataType, event.ContentType, event.Status)
 	return err
 }
 
@@ -1096,7 +1097,7 @@ func (s *SQLiteStorage) AddOutboxEvent(ctx context.Context, event *OutboxEvent) 
 func (s *SQLiteStorage) GetPendingOutboxEvents(ctx context.Context, limit int) ([]*OutboxEvent, error) {
 	conn := s.getConn(ctx)
 	rows, err := conn.QueryContext(ctx, `
-		SELECT event_id, event_type, event_source, event_data, data_type, content_type, status, retry_count, created_at
+		SELECT event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status, retry_count, created_at
 		FROM outbox_events
 		WHERE status = 'pending'
 		ORDER BY created_at ASC
@@ -1133,7 +1134,7 @@ func (s *SQLiteStorage) ClaimOutboxEvents(ctx context.Context, staleBefore time.
 			ORDER BY created_at ASC
 			LIMIT ?
 		)
-		RETURNING event_id, event_type, event_source, event_data, data_type, content_type, status, retry_count, created_at
+		RETURNING event_id, event_type, event_source, event_data, event_data_binary, data_type, content_type, status, retry_count, created_at
 	`, nowStr, staleStr, limit)
 	if err != nil {
 		return nil, err
@@ -1160,7 +1161,7 @@ func scanOutboxEvents(rows *sql.Rows) ([]*OutboxEvent, error) {
 		var e OutboxEvent
 		var eventData sql.NullString
 		var createdAtStr string
-		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &createdAtStr); err != nil {
+		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.EventDataBinary, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &createdAtStr); err != nil {
 			return nil, err
 		}
 		e.CreatedAt, _ = parseSQLiteTime(createdAtStr)

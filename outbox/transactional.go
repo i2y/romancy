@@ -44,7 +44,9 @@ func (a *contextAdapter) Value(key any) any {
 type SendEventOptions struct {
 	// EventID is the CloudEvents ID. If empty, a UUID will be generated.
 	EventID string
-	// ContentType is the MIME type of the data. Defaults to "application/json".
+	// ContentType is the media type of the data (the event's
+	// datacontenttype). Defaults to "application/octet-stream" for []byte
+	// data and "application/json" for any other data.
 	ContentType string
 }
 
@@ -58,7 +60,9 @@ func WithEventID(id string) SendEventOption {
 	}
 }
 
-// WithContentType sets the content type.
+// WithContentType sets the content type: the media type of the data. A
+// JSON string sent with a type that is not JSON is sent as its text, and any
+// other JSON value as its JSON text (SEMANTICS §3d).
 func WithContentType(contentType string) SendEventOption {
 	return func(o *SendEventOptions) {
 		o.ContentType = contentType
@@ -68,6 +72,9 @@ func WithContentType(contentType string) SendEventOption {
 // SendEventTransactional sends an event through the transactional outbox.
 // The event is stored in the database within the current transaction (if any)
 // and will be delivered asynchronously by the outbox relayer.
+//
+// []byte data is sent as bytes; any other data is sent as its JSON
+// (SEMANTICS §3d), as Publish does on a channel.
 //
 // This ensures that the event is only sent if the activity/transaction commits,
 // providing exactly-once delivery guarantees when combined with idempotent consumers.
@@ -83,9 +90,7 @@ func SendEventTransactional[T any](
 		return fmt.Errorf("storage not available in workflow context")
 	}
 
-	options := &SendEventOptions{
-		ContentType: "application/json",
-	}
+	options := &SendEventOptions{}
 	for _, opt := range opts {
 		opt(options)
 	}
@@ -96,23 +101,33 @@ func SendEventTransactional[T any](
 		eventID = uuid.New().String()
 	}
 
-	// Serialize data
-	dataBytes, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("failed to serialize event data: %w", err)
-	}
-
 	// Create outbox event
 	event := &storage.OutboxEvent{
 		EventID:     eventID,
 		EventType:   eventType,
 		EventSource: eventSource,
-		EventData:   dataBytes,
 		ContentType: options.ContentType,
 		Status:      "pending",
 		RetryCount:  0,
 		CreatedAt:   time.Now(),
 		UpdatedAt:   time.Now(),
+	}
+	if raw, ok := any(data).([]byte); ok {
+		event.DataType = storage.DataTypeBinary
+		event.EventDataBinary = raw
+		if event.ContentType == "" {
+			event.ContentType = "application/octet-stream"
+		}
+	} else {
+		dataBytes, err := json.Marshal(data)
+		if err != nil {
+			return fmt.Errorf("failed to serialize event data: %w", err)
+		}
+		event.DataType = storage.DataTypeJSON
+		event.EventData = dataBytes
+		if event.ContentType == "" {
+			event.ContentType = "application/json"
+		}
 	}
 
 	// Add to outbox (within current transaction if any)

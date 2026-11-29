@@ -322,6 +322,9 @@ func (a *workflowContextAdapter) Storage() storage.Storage {
 // This ensures that the event is only sent if the activity/transaction commits,
 // providing exactly-once delivery guarantees when combined with idempotent consumers.
 //
+// []byte data is sent as bytes (application/octet-stream); any other data is
+// sent as its JSON (application/json).
+//
 // Call it from an activity (or a compensation). Nothing records an event sent
 // from workflow code, so each replay of the workflow sends it again; such a
 // call logs a warning.
@@ -348,8 +351,9 @@ func SendEvent[T any](ctx *WorkflowContext, eventType, source string, data T) er
 }
 
 // SendEventTransactional is an alias for outbox.SendEventTransactional.
-// Use this when you need more control over event options. Like SendEvent, call
-// it from an activity.
+// Use this when you need more control over event options, such as the
+// content type of the data (outbox.WithContentType). Like SendEvent, call it
+// from an activity.
 //
 // Example:
 //
