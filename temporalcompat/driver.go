@@ -908,7 +908,11 @@ type wtBuild struct {
 	// (lateStamp), not of the poll that took it. Set when a worker takes the
 	// task (takeTask).
 	stampLate bool
-	events    []*historypb.HistoryEvent // the round in flight, numbered
+	// suggestSize and suggestCount are the size and length of history that
+	// the started event's continue-as-new suggestion is worked out from
+	// when a worker starts the task (startSuggestion).
+	suggestSize, suggestCount int64
+	events                    []*historypb.HistoryEvent // the round in flight, numbered
 }
 
 // lateStamp gives task b's started event, when the server writes it only
@@ -933,10 +937,11 @@ func (r *run) lateStamp(b *wtBuild, identity string, stamp *commonpb.WorkerVersi
 func (b *wtBuild) written() bool { return !b.afterLate && (!b.speculative || len(b.late) > 0) }
 
 // layout numbers the task's events from the run's next event ID on. The
-// started event carries the size of the history written before it and
-// suggests continue-as-new from a size or a length on, as on a Temporal
-// server (getHistorySizeInfo): a scheduled event that the start writes, or
-// that is not written, counts in neither.
+// started event carries the size of the history written before it and, as
+// on a Temporal server (getHistorySizeInfo), suggests continue-as-new from
+// a size or a length on: a scheduled event that the start writes, or that
+// is not written, counts in neither. The suggestion is worked out again
+// with the limits when a worker starts the task (startSuggestion).
 func (r *run) layout(b *wtBuild) {
 	id := r.nextID + int64(len(b.carry))
 	sched := proto.Clone(b.sched).(*historypb.HistoryEvent)
@@ -978,7 +983,8 @@ func (r *run) layout(b *wtBuild) {
 	started.EventId = id
 	a := started.GetWorkflowTaskStartedEventAttributes()
 	a.ScheduledEventId, a.HistorySizeBytes = sched.EventId, size
-	a.SuggestContinueAsNew = r.f.suggestContinueAsNew(size, count) || r.manyUpdates()
+	b.suggestSize, b.suggestCount = size, count
+	a.SuggestContinueAsNew = r.startSuggestion(b)
 	events = append(events, started)
 	b.sched, b.started, b.events = sched, started, events
 }
@@ -1778,7 +1784,8 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		kind = "eager"
 		a := b.started.GetWorkflowTaskStartedEventAttributes()
 		a.RequestId, a.HistorySizeBytes = eager.requestID, 0
-		a.SuggestContinueAsNew = r.f.suggestContinueAsNew(0, b.started.GetEventId()) || r.manyUpdates()
+		b.suggestSize, b.suggestCount = 0, b.started.GetEventId()
+		a.SuggestContinueAsNew = r.startSuggestion(b)
 	}
 	events := r.taskEvents(it.full, partial)
 	it.setHistory(events)
@@ -2163,6 +2170,14 @@ func (r *run) addLate(it *wtItem, b *wtBuild, partial bool, inputs []*historypb.
 	return nil
 }
 
+// startSuggestion is whether task b's started event suggests
+// continue-as-new, from the frontend's limits now: as on a Temporal server
+// (AddWorkflowTaskStartedEvent), a limit that changed while the task
+// waited for a worker applies to it.
+func (r *run) startSuggestion(b *wtBuild) bool {
+	return r.f.suggestContinueAsNew(b.suggestSize, b.suggestCount) || r.manyUpdates()
+}
+
 // takeTask hands the task to the worker that polled it. As a Temporal
 // server does when the task starts (AddWorkflowTaskStartedEvent), a
 // transient attempt that late inputs reached becomes a normal attempt 1
@@ -2177,6 +2192,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 			now = timestamppb.New(s.Add(time.Microsecond))
 		}
 		b.stampLate = r.wtAttempt > 1 || (b.speculative && len(b.late) == 0)
+		tr.suggest = r.startSuggestion(b)
 		r.f.takeAt(it, tr, now)
 		return nil
 	}
@@ -2195,6 +2211,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 		return err
 	}
 	full := r.full(b)
+	tr.suggest = r.startSuggestion(b)
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
 	it.full, it.started = full, b.started

@@ -685,7 +685,10 @@ type takeRequest struct {
 	identity string
 	tq       *taskqueuepb.TaskQueue       // the queue polled, of kind NORMAL when the poll named none
 	stamp    *commonpb.WorkerVersionStamp // the started event's worker version
-	done     chan struct{}
+	// suggest is the started event's continue-as-new suggestion, which the
+	// driver works out as it hands the task over (takeTask).
+	suggest bool
+	done    chan struct{}
 }
 
 // handOver gives a workflow task that a poll took off its queue to the
@@ -730,15 +733,18 @@ func (f *Frontend) takeAt(it *wtItem, tr takeRequest, now *timestamppb.Timestamp
 }
 
 // takeLocked is takeAt for a caller that holds f.mu. As on a Temporal
-// server (CreateRecordWorkflowTaskStartedResponseWithRawHistory), a
-// workflow task carries the queries its run's registry holds when it
-// starts.
+// server (AddWorkflowTaskStartedEvent), the started event takes the
+// worker's identity and stamp, the time and the continue-as-new
+// suggestion when the task starts. As on a Temporal server
+// (CreateRecordWorkflowTaskStartedResponseWithRawHistory), a workflow task
+// carries the queries its run's registry holds when it starts.
 func (f *Frontend) takeLocked(it *wtItem, tr takeRequest, now *timestamppb.Timestamp) {
 	it.once.Do(func() {
 		it.polledFrom = tr.tq.GetName()
 		if it.started != nil { // a query task has no events
 			a := it.started.GetWorkflowTaskStartedEventAttributes()
 			a.Identity, a.WorkerVersion = tr.identity, tr.stamp //nolint:staticcheck // as the server
+			a.SuggestContinueAsNew = tr.suggest
 			it.started.EventTime = now
 			if it.resp.GetAttempt() <= 1 && !it.speculative && it.started.TaskId == 0 {
 				it.started.TaskId = nextTaskID() // written now, unlike a transient or speculative task's

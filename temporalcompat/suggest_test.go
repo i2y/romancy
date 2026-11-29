@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -110,5 +111,61 @@ func TestContinueAsNewSuggested(t *testing.T) {
 				t.Errorf("replay: %v", err)
 			}
 		})
+	}
+}
+
+// TestContinueAsNewSuggestedWhenTaskStarts: as on a Temporal server
+// (AddWorkflowTaskStartedEvent, getHistorySizeInfo), a workflow task's
+// started event suggests continue-as-new from the limits when a worker
+// starts the task, not when the task is scheduled. A limit that changes
+// while a task waits for a worker applies to it, for a retry (a transient
+// attempt 2) and for a first attempt.
+func TestContinueAsNewSuggestedWhenTaskStarts(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, func(worker.Registry) {})
+	defer temporalcompat.SetHistorySizeSuggestContinueAsNew(e.frontend, 1)()
+	h := newHandWorker(t, e)
+	const wfID = "suggest-when-started"
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: wfID, TaskQueue: idleTaskQueue}, "suggest-workflow")
+	terminateAtEnd(t, e, wfID, run.GetRunID())
+	suggested := func(events []*historypb.HistoryEvent) bool {
+		t.Helper()
+		last := events[len(events)-1]
+		if last.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+			t.Fatalf("the task's history ends with %v", last.GetEventType())
+		}
+		return last.GetWorkflowTaskStartedEventAttributes().GetSuggestContinueAsNew()
+	}
+	// waitScheduled waits until attempt of the run's next task waits for a
+	// worker: its events are laid out then.
+	waitScheduled := func(what string, attempt int32) {
+		t.Helper()
+		waitForCondition(t, what, 5*time.Second, func() (bool, error) {
+			wt := describeWorkflow(t, e.client, wfID, run.GetRunID()).RawResponse.GetPendingWorkflowTask()
+			return wt.GetState() == enumspb.PENDING_WORKFLOW_TASK_STATE_SCHEDULED && wt.GetAttempt() == attempt, nil
+		})
+	}
+
+	first := h.poll(1)
+	if !suggested(first.GetHistory().GetEvents()) {
+		t.Fatal("the first task does not suggest continue-as-new at a limit of 1 byte")
+	}
+	h.fail(first)
+	waitScheduled("the retry scheduled", 2)
+	restore := temporalcompat.SetHistorySizeSuggestContinueAsNew(e.frontend, 1<<40)
+	second := h.poll(2)
+	if suggested(second.GetHistory().GetEvents()) {
+		t.Fatal("the retry suggests continue-as-new: the limit rose before it started")
+	}
+	if err := h.complete(second); err != nil {
+		t.Fatalf("complete the retry: %v", err)
+	}
+	if err := h.signal(wfID, "s"); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	waitScheduled("the signal's task scheduled", 1)
+	restore() // back to 1 byte
+	if !suggested(h.poll(1).GetHistory().GetEvents()) {
+		t.Fatal("the signal's task does not suggest continue-as-new: the limit fell before it started")
 	}
 }
