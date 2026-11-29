@@ -66,6 +66,22 @@ jobs:
       - name: Build
         run: go build ./...
 
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Run the PostgreSQL and MySQL integration tests (testcontainers)
+        run: go test -tags integration -count=1 -timeout 30m ./internal/storage/ ./internal/migrations/ .
+
   lint:
     runs-on: ubuntu-latest
     steps:
