@@ -683,12 +683,15 @@ func (r *run) apply(events []*historypb.HistoryEvent, unstuck bool) {
 	r.shareTaskState()
 }
 
-// shareTaskState lets the signal and update checks of this process read
-// the run's workflow task state (localRun).
+// shareTaskState lets the signal, update and history limit checks of this
+// process read the run's workflow task state and the size and length of
+// its recorded history (localRun).
 func (r *run) shareTaskState() {
 	if r.local != nil {
 		r.local.wtAttempt.Store(r.wtAttempt)
 		r.local.closeAttempted.Store(r.closeAttempted)
+		r.local.histBytes.Store(r.histBytes)
+		r.local.histCount.Store(r.nextID - 1)
 	}
 }
 
@@ -911,6 +914,20 @@ func (r *run) workflowTask() (err error) {
 		r.shareTaskState()
 	}
 	failTask := func(cause enumspb.WorkflowTaskFailedCause, failure *failurepb.Failure, identity string) error {
+		// As the server's UpdateWorkflowExecutionAsActive: past a history
+		// limit, with the failed event (not written for a transient
+		// attempt) and the inputs that came meanwhile, which the scheduled
+		// event of the next task flushes, the run is terminated instead.
+		last := id
+		if r.wtAttempt > 1 && cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
+			last = sched.EventId - 1
+		}
+		if reason, err := r.completionOverLimit(b, speculative, last, false); err != nil || reason != "" {
+			if err == nil {
+				refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+			}
+			return err
+		}
 		ev := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 			ScheduledEventId: sched.EventId, StartedEventId: started.EventId,
 			Cause: cause, Failure: failure, Identity: identity,
@@ -964,9 +981,10 @@ func (r *run) workflowTask() (err error) {
 				if errors.Is(err, romancy.ErrRunAborted) {
 					return err
 				}
-				var dropped bool
-				var rerr error
-				refused, dropped, rerr = r.refuseTask(err, c, round, sched, started, id, failTask)
+				refusal, dropped, rerr := r.refuseTask(err, c, round, sched, started, id, failTask)
+				if refused == nil { // else failTask terminated the run past a history limit
+					refused = refusal
+				}
 				if !dropped {
 					return rerr
 				}
@@ -1027,9 +1045,26 @@ func (r *run) workflowTask() (err error) {
 					// The server's rule: a task that closes the workflow while
 					// new events wait fails, and a new task delivers them.
 					r.log.Info("workflow task closed the workflow while new events waited: UNHANDLED_COMMAND", "new_inputs", n)
+					if reason, err := r.completionOverLimit(b, speculative, id, true); err != nil || reason != "" {
+						if err == nil {
+							refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+						}
+						return err
+					}
 					r.f.forgetSticky(r.runID)
 					refused = unhandledRefusal()
 					_, err := r.record(alt, "", nil, nil, nil)
+					return err
+				}
+			}
+			if closing == nil {
+				newTask := c.GetForceCreateNewWorkflowTask() || slices.ContainsFunc(cmdEvents, func(e *historypb.HistoryEvent) bool {
+					return e.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED
+				})
+				if reason, err := r.completionOverLimit(b, speculative, id+int64(len(cmdEvents)), newTask); err != nil || reason != "" {
+					if err == nil {
+						refused, err = serviceerror.NewInvalidArgument(reason), r.forceTerminate(b, speculative, reason)
+					}
 					return err
 				}
 			}
@@ -1349,7 +1384,7 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 	token := fmt.Sprintf(`{"k":"wt","wf":%q,"run":%q,"e":%d,"a":%d,"n":%q}`,
 		r.wfID, r.runID, b.started.EventId, r.wtAttempt, uuid.NewString()[:8])
 	it := &wtItem{
-		token: token, runID: r.runID, started: b.started, full: r.full(b),
+		token: token, runID: r.runID, started: b.started, full: r.full(b), baseLen: len(r.history), baseBytes: r.histBytes,
 		taken: make(chan struct{}), result: make(chan wtResult), gone: make(chan struct{}),
 		takeReq: make(chan takeRequest), origScheduled: r.origScheduled, speculative: b.speculative,
 		resp: &workflowservice.PollWorkflowTaskQueueResponse{

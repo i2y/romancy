@@ -113,6 +113,9 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 		if it == nil {
 			return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 		}
+		if err := s.f.activityHistoryLimit(ctx, it, closingAttempt); err != nil {
+			return nil, err
+		}
 		failed := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken: req.GetTaskToken(),
 			Failure:   serverFailure(failureReasonHeartbeatExceedsLimit, true),
@@ -129,6 +132,9 @@ func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflow
 		// the activity's context, as with a Temporal server.
 		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
+	if err := s.f.activityHistoryLimit(ctx, it, whenIdle(0)); err != nil {
+		return nil, err
+	}
 	return &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: it.beat(req.GetDetails(), req.GetIdentity())}, nil
 }
 
@@ -136,6 +142,9 @@ func (s *service) RespondActivityTaskCompleted(ctx context.Context, req *workflo
 	it := s.f.claimAT(req.GetTaskToken())
 	if it == nil {
 		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
+	}
+	if err := s.f.activityHistoryLimit(ctx, it, closingAttempt); err != nil {
+		return nil, err
 	}
 	// As the server's RespondActivityTaskCompleted: an oversized result is
 	// recorded as a non-retryable server failure of the attempt.
@@ -182,6 +191,9 @@ func (s *service) RespondActivityTaskFailed(ctx context.Context, req *workflowse
 		req.Failure = replacement
 		resp.Failures = append(resp.Failures, replacement)
 	}
+	if err := s.f.activityHistoryLimit(ctx, it, failedAttempt(it, req.GetFailure())); err != nil {
+		return nil, err
+	}
 	if err := respond(ctx, it.result, it.gone, atResult{failed: req, ack: make(chan error, 1)}, "activity task"); err != nil {
 		return nil, s.gone(ctx, err, req.GetTaskToken(), msgActivityTaskNotFound, true)
 	}
@@ -192,6 +204,9 @@ func (s *service) RespondActivityTaskCanceled(ctx context.Context, req *workflow
 	it := s.f.claimAT(req.GetTaskToken())
 	if it == nil {
 		return nil, s.taskGone(ctx, req.GetTaskToken(), msgActivityTaskNotFound, true)
+	}
+	if err := s.f.activityHistoryLimit(ctx, it, closingAttempt); err != nil {
+		return nil, err
 	}
 	// As the server's RespondActivityTaskCanceled: oversized cancel details
 	// are recorded as a non-retryable server failure of the attempt.
@@ -434,45 +449,56 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 	if terminating {
 		frozen = s.f.terminatedByStart(ctx, start)
 	}
-	err = s.f.withFrozen(ctx, frozen, func(ctx context.Context) error {
-		return s.f.inTx(ctx, func(tx context.Context) error {
-			res, sent = startResult{}, nil
-			st := s.store()
-			rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
-			if err != nil {
-				return err
-			}
-			if rec != nil && rec.Open && !terminating {
-				// As the server's signalWorkflow: the signal count first, then
-				// a request whose ID the run took is a no-op.
-				if s.f.signalsLimitReached(rec) {
-					return errSignalsLimitExceeded()
-				}
-				if s.f.workflowClosing(rec.RunID) {
-					s.f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", rec.RunID)
-					return errWorkflowClosing()
-				}
-				res = startResult{runID: rec.RunID}
-				if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
-					return err
-				}
-				toRun := *sig
-				toRun.SkipDelay = true
-				sent, err = s.f.takeSignal(tx, rec, version, toRun, req.GetRequestId())
-				return err
-			}
-			res, err = s.f.startIn(tx, start, sig, nil, "")
-			return err
+	err = s.f.settledFor(ctx, func(settled bool) error {
+		return s.f.withFrozen(ctx, frozen, func(ctx context.Context) error {
+			return s.signalWithStartIn(ctx, req, start, sig, terminating, settled, &res, &sent)
 		})
 	})
 	if err != nil {
-		return nil, err
+		return nil, s.f.overLimit(ctx, err)
 	}
 	if sent != nil {
 		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
 	}
 	s.f.started(res)
 	return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: res.runID, Started: res.started}, nil
+}
+
+// signalWithStartIn is SignalWithStartWorkflowExecution's transaction.
+func (s *service) signalWithStartIn(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest,
+	start *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, terminating, settled bool, res *startResult, sent **sentMessage) error {
+	return s.f.inTx(ctx, func(tx context.Context) error {
+		*res, *sent = startResult{}, nil
+		st := s.store()
+		rec, version, err := lockRecord[wfRecord](tx, st, wfPath(s.f.opts.Namespace, req.GetWorkflowId()))
+		if err != nil {
+			return err
+		}
+		if rec != nil && rec.Open && !terminating {
+			// As the server's signalWorkflow: the signal count first, then
+			// a request whose ID the run took is a no-op.
+			if s.f.signalsLimitReached(rec) {
+				return errSignalsLimitExceeded()
+			}
+			if s.f.workflowClosing(rec.RunID) {
+				s.f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", rec.RunID)
+				return errWorkflowClosing()
+			}
+			*res = startResult{runID: rec.RunID}
+			if dup, err := signalRequested(tx, st, s.f.opts.Namespace, rec.RunID, req.GetRequestId()); err != nil || dup {
+				return err
+			}
+			if err := s.f.checkHistoryLimit(tx, rec.WorkflowID, rec.RunID, whenIdle(2), settled); err != nil {
+				return err
+			}
+			toRun := *sig
+			toRun.SkipDelay = true
+			*sent, err = s.f.takeSignal(tx, rec, version, toRun, req.GetRequestId())
+			return err
+		}
+		*res, err = s.f.startIn(tx, start, sig, nil, "")
+		return err
+	})
 }
 
 type sentMessage struct {
@@ -704,8 +730,22 @@ func errNotInChain() error {
 // more, and one that is closing takes none for now (workflowClosing).
 func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage, requestID string) error {
 	var sent *sentMessage
-	err := f.inTx(ctx, func(tx context.Context) error {
-		sent = nil
+	err := f.settledFor(ctx, func(settled bool) error {
+		return f.signalIn(ctx, exec, m, requestID, settled, &sent)
+	})
+	if err != nil {
+		return f.overLimit(ctx, err)
+	}
+	if sent != nil {
+		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
+	}
+	return nil
+}
+
+// signalIn is signal's transaction.
+func (f *Frontend) signalIn(ctx context.Context, exec *commonpb.WorkflowExecution, m InboxMessage, requestID string, settled bool, out **sentMessage) error {
+	return f.inTx(ctx, func(tx context.Context) error {
+		*out = nil
 		rec, version, open, err := f.findRun(tx, exec)
 		if err != nil {
 			return err
@@ -727,16 +767,12 @@ func (f *Frontend) signal(ctx context.Context, exec *commonpb.WorkflowExecution,
 			f.log.Info("Signal rejected because workflow is closing", "wf", rec.WorkflowID, "run", runID)
 			return errWorkflowClosing()
 		}
-		sent, err = f.takeSignal(tx, rec, version, m, requestID)
+		if err := f.checkHistoryLimit(tx, rec.WorkflowID, runID, whenIdle(2), settled); err != nil {
+			return err
+		}
+		*out, err = f.takeSignal(tx, rec, version, m, requestID)
 		return err
 	})
-	if err != nil {
-		return err
-	}
-	if sent != nil {
-		f.wakeRun(ctx, sent.runID, sent.id, sent.data)
-	}
-	return nil
 }
 
 func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowservice.SignalWorkflowExecutionRequest) (*workflowservice.SignalWorkflowExecutionResponse, error) {
@@ -780,21 +816,26 @@ func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workf
 	exec := chainRun(req.GetWorkflowExecution(), first)
 	m := InboxMessage{Kind: "cancel", Identity: req.GetIdentity(), Reason: req.GetReason()}
 	var sent *sentMessage
-	err := s.f.inTx(ctx, func(tx context.Context) error {
-		sent = nil
-		rec, _, open, err := s.f.findRun(tx, exec)
-		if err != nil || !open {
+	err := s.f.settledFor(ctx, func(settled bool) error {
+		return s.f.inTx(ctx, func(tx context.Context) error {
+			sent = nil
+			rec, _, open, err := s.f.findRun(tx, exec)
+			if err != nil || !open {
+				return err
+			}
+			if first != "" && rec.FirstRunID != first {
+				return errNotInChain()
+			}
+			if err := s.f.checkHistoryLimit(tx, rec.WorkflowID, rec.RunID, whenIdle(2), settled); err != nil {
+				return err
+			}
+			id, data, err := publishInbox(tx, s.store(), rec.RunID, m)
+			sent = &sentMessage{runID: rec.RunID, id: id, data: data}
 			return err
-		}
-		if first != "" && rec.FirstRunID != first {
-			return errNotInChain()
-		}
-		id, data, err := publishInbox(tx, s.store(), rec.RunID, m)
-		sent = &sentMessage{runID: rec.RunID, id: id, data: data}
-		return err
+		})
 	})
 	if err != nil {
-		return nil, err
+		return nil, s.f.overLimit(ctx, err)
 	}
 	if sent != nil {
 		s.f.wakeRun(ctx, sent.runID, sent.id, sent.data)
@@ -814,26 +855,7 @@ func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflows
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	first := req.GetFirstExecutionRunId()
-	exec := chainRun(req.GetWorkflowExecution(), first)
-	var runID string
-	err := s.f.withFrozen(ctx, s.f.openRunID(ctx, exec), func(ctx context.Context) error {
-		return s.f.inTx(ctx, func(tx context.Context) error {
-			rec, version, err := s.f.openRun(tx, exec)
-			if err != nil {
-				return err
-			}
-			if first != "" && rec.FirstRunID != first {
-				return errNotInChain()
-			}
-			if err := s.f.terminateIn(tx, rec, req.GetReason(), req.GetIdentity(), req.GetDetails()); err != nil {
-				return err
-			}
-			rec.Open, rec.Status = false, statusTerminated
-			runID = rec.RunID
-			return writeRecord(tx, s.store(), wfPath(s.f.opts.Namespace, rec.WorkflowID), rec, version)
-		})
-	})
+	runID, err := s.f.terminateRun(ctx, req.GetWorkflowExecution(), req.GetFirstExecutionRunId(), req.GetReason(), req.GetIdentity(), req.GetDetails())
 	if err != nil {
 		return nil, err
 	}

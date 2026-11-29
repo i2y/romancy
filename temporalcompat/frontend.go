@@ -161,6 +161,19 @@ type Options struct {
 	// bound.
 	MaximumBufferedEventsBatch       int
 	MaximumBufferedEventsSizeInBytes int
+	// HistorySizeLimitError and HistoryCountLimitError are the history
+	// size in bytes (50 MiB) and length in events (51200) past which the
+	// next change to a run terminates it instead (identity
+	// "history-service", after a workflow task a worker has fails with
+	// FORCE_CLOSE_COMMAND), and the request that brought the change fails
+	// with InvalidArgument: a Temporal server's limit.historySize.error and
+	// limit.historyCount.error. HistorySizeLimitWarn and
+	// HistoryCountLimitWarn (10 MiB, 10240) are where it starts to warn in
+	// the log (limit.historySize.warn, limit.historyCount.warn).
+	HistorySizeLimitError  int64
+	HistorySizeLimitWarn   int64
+	HistoryCountLimitError int64
+	HistoryCountLimitWarn  int64
 	// ShowInternalErrorDetails returns Unknown and Internal errors as they
 	// are. A Temporal server's frontend.maskInternalErrorDetails is on by
 	// default: such an error of a request that names a namespace reaches
@@ -322,6 +335,18 @@ func New(app *romancy.App, opts Options) *Frontend {
 	if opts.MaximumBufferedEventsSizeInBytes == 0 {
 		opts.MaximumBufferedEventsSizeInBytes = 2 * 1024 * 1024
 	}
+	if opts.HistorySizeLimitError == 0 {
+		opts.HistorySizeLimitError = 50 * 1024 * 1024
+	}
+	if opts.HistorySizeLimitWarn == 0 {
+		opts.HistorySizeLimitWarn = 10 * 1024 * 1024
+	}
+	if opts.HistoryCountLimitError == 0 {
+		opts.HistoryCountLimitError = 50 * 1024
+	}
+	if opts.HistoryCountLimitWarn == 0 {
+		opts.HistoryCountLimitWarn = 10 * 1024
+	}
 	for _, limit := range []*int{&opts.NumPendingActivitiesLimit, &opts.NumPendingChildExecutionsLimit,
 		&opts.NumPendingSignalsLimit, &opts.NumPendingCancelRequestsLimit} {
 		if *limit == 0 {
@@ -356,13 +381,18 @@ func New(app *romancy.App, opts Options) *Frontend {
 	return f
 }
 
+// maxRequestBytes is the largest request the frontend takes, gRPC's
+// default as on a Temporal server: it bounds what an input not yet in a
+// run's history can add to it (needsSettling).
+const maxRequestBytes = 4 << 20
+
 // Start serves the WorkflowService and the OperatorService on the in-memory
 // listener.
 func (f *Frontend) Start() {
 	f.lis = bufconn.Listen(8 << 20)
 	// Handlers return serviceerror values; the SDK reads their gRPC status
 	// (NotFound, AlreadyStarted, ...), as a Temporal server sends it.
-	f.srv = grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	f.srv = grpc.NewServer(grpc.MaxRecvMsgSize(maxRequestBytes), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		resp, err := h(ctx, req)
 		if err != nil {
 			return nil, f.maskError(req, info.FullMethod, err)
@@ -535,6 +565,10 @@ type wtItem struct {
 	resp    *workflowservice.PollWorkflowTaskQueueResponse
 	started *historypb.HistoryEvent   // WorkflowTaskStarted: identity and time are set when polled
 	full    []*historypb.HistoryEvent // the whole history of the task
+	// baseLen and baseBytes are the length and size of the recorded
+	// history that full begins with; the task's own events follow.
+	baseLen   int
+	baseBytes int64
 	// origScheduled is the server's OriginalScheduledTime: that of the
 	// task a heartbeat task continues, else the task's own.
 	origScheduled *timestamppb.Timestamp
@@ -863,21 +897,29 @@ func (f *Frontend) inflightHistory(runID string) []*historypb.HistoryEvent {
 	if it == nil {
 		return nil
 	}
+	end := it.persistedEnd()
+	events := slices.Clone(it.full[:end])
+	if last := len(it.full) - 1; end > last {
+		events[last] = proto.Clone(it.started).(*historypb.HistoryEvent) // takeWT writes it under f.mu
+	}
+	return events
+}
+
+// persistedEnd is how many of the task's full history a Temporal server
+// has persisted: a later attempt's scheduled and started events are
+// transient, a speculative task's are not written yet, and the started
+// event is written when a worker takes the task. f.mu is held.
+func (it *wtItem) persistedEnd() int {
 	last := len(it.full) - 1 // the started event
 	if it.resp.GetAttempt() > 1 || it.speculative {
-		// A later attempt's scheduled and started events are transient, and
-		// a speculative task's are not written yet: a history read shows
-		// none of them, as on a Temporal server.
-		return slices.Clone(it.full[:last-1])
+		return last - 1
 	}
 	select {
 	case <-it.taken:
+		return len(it.full)
 	default:
-		return slices.Clone(it.full[:last])
+		return last
 	}
-	events := slices.Clone(it.full)
-	events[last] = proto.Clone(it.started).(*historypb.HistoryEvent)
-	return events
 }
 
 // pendingTask is the workflow task in flight for runID as a Temporal
@@ -993,6 +1035,10 @@ type localRun struct {
 	// its signal and update checks read (workflowClosing, updateBlocked).
 	wtAttempt      atomic.Int32
 	closeAttempted atomic.Bool
+	// histBytes and histCount are the size and length of the history the
+	// run recorded (run.histBytes, run.nextID-1), which the history limit
+	// checks of requests read (historyStats).
+	histBytes, histCount atomic.Int64
 	// What a history read waits for the driver to take in (awaitSettled):
 	// pokes counts f.poke's calls, answers the RPCs the driver answered,
 	// outcomes the activity outcomes a worker was told are recorded. rest is

@@ -96,6 +96,9 @@ func (s *service) RespondActivityTaskCompletedById(ctx context.Context, req *wor
 	if err != nil {
 		return nil, err
 	}
+	if err := s.f.activityHistoryLimit(ctx, it, closingAttempt); err != nil {
+		return nil, err
+	}
 	if oversized != nil {
 		failed := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken: []byte(it.token),
@@ -143,6 +146,9 @@ func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workfl
 		req.Failure = replacement
 		resp.Failures = append(resp.Failures, replacement)
 	}
+	if err := s.f.activityHistoryLimit(ctx, it, failedAttempt(it, req.GetFailure())); err != nil {
+		return nil, err
+	}
 	failed := &workflowservice.RespondActivityTaskFailedRequest{
 		TaskToken:            []byte(it.token),
 		Namespace:            req.GetNamespace(),
@@ -161,6 +167,9 @@ func (s *service) RespondActivityTaskFailedById(ctx context.Context, req *workfl
 func (s *service) RespondActivityTaskCanceledById(ctx context.Context, req *workflowservice.RespondActivityTaskCanceledByIdRequest) (*workflowservice.RespondActivityTaskCanceledByIdResponse, error) {
 	it, err := s.claimActivityByID(ctx, req.GetNamespace(), req.GetWorkflowId(), req.GetRunId(), req.GetActivityId(), req.GetIdentity(), false)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.f.activityHistoryLimit(ctx, it, closingAttempt); err != nil {
 		return nil, err
 	}
 	// As the server's RespondActivityTaskCanceledById: oversized cancel
@@ -204,6 +213,9 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 		if err != nil {
 			return nil, err
 		}
+		if err := s.f.activityHistoryLimit(ctx, claimed, closingAttempt); err != nil {
+			return nil, err
+		}
 		failed := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken: []byte(claimed.token),
 			Failure:   serverFailure(failureReasonHeartbeatExceedsLimit, true),
@@ -213,6 +225,9 @@ func (s *service) RecordActivityTaskHeartbeatById(ctx context.Context, req *work
 			return nil, s.gone(ctx, err, []byte(claimed.token), msgActivityTaskNotFound, true)
 		}
 		return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: true}, nil
+	}
+	if err := s.f.activityHistoryLimit(ctx, it, whenIdle(0)); err != nil {
+		return nil, err
 	}
 	return &workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: it.beat(req.GetDetails(), req.GetIdentity())}, nil
 }
