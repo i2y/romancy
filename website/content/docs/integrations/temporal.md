@@ -86,32 +86,15 @@ func main() {
 - `fe.ClientOptions` points client options at the frontend in the same process. `worker.New` takes that client as it is.
 - The frontend logs every workflow task at the info level. Pass `Options.Logger` to change that.
 
-## Serving Other Processes
-
-`fe.Serve` serves the same gRPC services on a listener, for clients and workers in other processes or other SDK languages:
-
-```go
-lis, err := net.Listen("tcp", "127.0.0.1:7233")
-if err != nil {
-	log.Fatal(err)
-}
-go fe.Serve(lis) // after fe.Start
-```
-
-They connect as they would to a Temporal server, with `HostPort` set to that address and the namespace `default` (or `Options.Namespace`).
-
 ## How It Runs
 
 - Each task queue is a Romancy workflow (`temporal/<queue>`), and each Temporal run is an instance of it. The run ID is the instance ID.
 - A process drives the runs of the task queues in its `Options.TaskQueues`. A run is driven by one process at a time: the one that holds its lock, which it claims from the database. Workflow and activity tasks wait in the memory of that process.
 - Signals, cancel and terminate requests, updates, starts and history reads work from any process, because they go through the database. A worker's poll, though, gets only the tasks of the runs that the process it is connected to drives.
 
-Two layouts work:
+The layout that the tests and the scenarios use is **embedded**: every process lists the same task queues and runs its own SDK workers in process, and runs spread over the processes through claiming. Several frontends behind a load balancer for the same task queue do not work, because completions reach the wrong process.
 
-1. **Embedded.** Every process lists the same task queues and runs its own SDK workers in process. Runs spread over the processes through claiming.
-2. **One frontend.** A single process serves the task queues, and workers in any SDK language connect to it. That process is a single point of failure.
-
-Several frontends behind a load balancer for the same task queue do not work, because completions reach the wrong process.
+`fe.Serve(lis)` serves the same gRPC services on a `net.Listener`, such as a TCP socket. It has been tried only with the Go SDK, connecting from the same process. Clients and workers in other processes or other SDK languages, and Temporal's CLI and Web UI, have not been tried. A worker in another process would get only the tasks of the runs that the serving process drives.
 
 ## Options
 

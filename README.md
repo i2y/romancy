@@ -784,7 +784,7 @@ if err := app.Start(ctx); err != nil {
     log.Fatal(err)
 }
 
-// In the same process, the SDK dials the frontend directly.
+// The Temporal SDK, unchanged: only its client options point at the frontend.
 c, err := client.Dial(fe.ClientOptions(client.Options{}))
 if err != nil {
     log.Fatal(err)
@@ -795,13 +795,6 @@ w.RegisterActivity(ChargeCard)
 if err := w.Start(); err != nil {
     log.Fatal(err)
 }
-
-// Other processes reach it over gRPC.
-lis, err := net.Listen("tcp", "127.0.0.1:7233")
-if err != nil {
-    log.Fatal(err)
-}
-go fe.Serve(lis)
 ```
 
 - It is experimental. It has been checked mainly with the Go SDK. Its tests run on SQLite. On PostgreSQL 16 and MySQL 8.0, only the 12 scenarios of `temporalcompat/internal/scenarios` and the docs' Quick Start have been run.

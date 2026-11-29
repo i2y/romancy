@@ -68,14 +68,17 @@ does not span processes:
 - The history limit checks of a request on another process do not count the
   inputs that the driving process has not recorded yet.
 
-Two layouts work:
+Two layouts are meant to work:
 
 1. **Embedded.** Every process lists the same task queues and runs its own
    SDK workers in-process. Runs spread over the processes through claiming.
-   A run's activities run only on the process that drives the run.
-2. **One frontend.** A single process serves the task queues, and workers
-   (in any SDK language) connect to it. That process is a single point of
-   failure.
+   A run's activities run only on the process that drives the run. This is
+   the layout the tests and the scenarios use.
+2. **One frontend.** A single process serves the task queues over
+   `Frontend.Serve`, and workers in other processes connect to it. That
+   process is a single point of failure. This layout is untested: the tests
+   dial `Serve` only from the Go SDK in the same process, and no other SDK
+   language, nor Temporal's CLI or Web UI, has been tried.
 
 Several frontends behind a load balancer for the same task queue **do not
 work**: completions reach the wrong process. A run whose process has no
