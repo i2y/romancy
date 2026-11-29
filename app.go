@@ -115,7 +115,7 @@ func NewApp(opts ...Option) *App {
 		}
 	}
 
-	return &App{
+	app := &App{
 		config:             config,
 		hooks:              config.hooks,
 		workflows:          make(map[string]any),
@@ -131,6 +131,10 @@ func NewApp(opts ...Option) *App {
 		timerDeadlineWake:  make(chan struct{}, 1),
 		channelTimeoutWake: make(chan struct{}, 1),
 	}
+	// Every worker can continue a schedule, so the built-in workflow carries
+	// no source hash.
+	RegisterWorkflow(app, scheduleWorkflow)
+	return app
 }
 
 // Start initializes the application and starts background tasks.
@@ -1370,6 +1374,12 @@ func (a *App) FindInstancesWithOptions(ctx context.Context, opts storage.ListIns
 	return result.Instances, nil
 }
 
+// errWorkflowLockedByAnotherWorker reports that an instance's lock is held
+// by another run. It is a sentinel (with the message this condition has
+// always had) so callers that may retry, such as DeleteSchedule, recognize
+// this transient failure with errors.Is.
+var errWorkflowLockedByAnotherWorker = errors.New("workflow is locked by another worker")
+
 // cancelWorkflow cancels a running workflow and executes compensations.
 func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) error {
 	if a.storage == nil {
@@ -1411,7 +1421,7 @@ func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) err
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
 	if !acquired {
-		return fmt.Errorf("workflow is locked by another worker")
+		return errWorkflowLockedByAnotherWorker
 	}
 	defer func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }()
 

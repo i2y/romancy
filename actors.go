@@ -16,7 +16,8 @@ import (
 )
 
 // Actor-style API: name registry (Erlang register/whereis) and monitors
-// (Erlang monitor/'DOWN' messages) layered on the shared kernel.
+// (Erlang monitor/'DOWN' messages) layered on the shared kernel. Names
+// starting with "romancy." are reserved for the framework.
 //
 // A DOWN notification is delivered as a channel message
 // {"type":"DOWN","actor":"<instance_id>","status":"<terminal_status>"}

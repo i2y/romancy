@@ -164,34 +164,47 @@ func startChildInstance[I, O any](ctx *WorkflowContext, wf Workflow[I, O], input
 	// The parent is the calling workflow even though its context is not in
 	// the run's context chain, and a sandboxed parent's child is sandboxed.
 	instance.ParentInstanceID = ctx.InstanceID()
-	if err := s.CreateInstance(ctx.Context(), instance); err != nil {
-		// A duplicate ID is an outcome of the step (recorded, restored on
-		// replay); any other error aborts the run unrecorded.
-		return "", err
-	}
 
 	prefix := storage.LinkedMonitorChannelPrefix
 	if options.detached {
 		prefix = childWatchChannelPrefix
 	}
 	downChannel := fmt.Sprintf("%s%s:%s", prefix, childID, ctx.InstanceID())
-	if err := s.MonitorActor(ctx.Context(), ctx.InstanceID(), childID, downChannel); err != nil {
+	if err := createWatchedInstance(ctx, app, instance, downChannel); err != nil {
+		// A duplicate ID is an outcome of the step (recorded, restored on
+		// replay); any other error aborts the run unrecorded.
 		return "", err
 	}
+	return childID, nil
+}
 
-	// The child is committed without a lock: wake the resumption poll after
-	// the commit so a worker claims it at once instead of after a backoff.
+// createWatchedInstance creates an instance row unlocked, registers the
+// calling workflow's monitor on it, and wakes the resumption poll after the
+// surrounding transaction commits. It is the shared effect of StartChild and
+// of a schedule starting a run: the row commits or rolls back with the
+// recorded effect, after which any worker that runs its workflow claims it.
+func createWatchedInstance(ctx *WorkflowContext, app *App, instance *storage.WorkflowInstance, downChannel string) error {
+	s := ctx.Storage()
+	if s == nil {
+		return fmt.Errorf("storage not available")
+	}
+	if err := s.CreateInstance(ctx.Context(), instance); err != nil {
+		return err
+	}
+	if err := s.MonitorActor(ctx.Context(), ctx.InstanceID(), instance.InstanceID, downChannel); err != nil {
+		return err
+	}
 	if s.InTransaction(ctx.Context()) {
 		if err := s.RegisterPostCommitCallback(ctx.Context(), func() error {
 			app.WakeResumption()
 			return nil
 		}); err != nil {
-			return "", err
+			return err
 		}
 	} else {
 		app.WakeResumption()
 	}
-	return childID, nil
+	return nil
 }
 
 // childOutcome is the recorded outcome of the romancy.child_result step.
