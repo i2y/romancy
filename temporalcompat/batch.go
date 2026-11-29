@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/i2y/romancy"
@@ -54,8 +55,9 @@ const (
 	batchPageSize = 1000
 	// batchMaxRPS is the server's worker.batcherRPS default.
 	batchMaxRPS = 50.0
-	// batchOperationAttempts is how often an operation that fails with a
-	// retryable error is attempted in all (the server's default).
+	// batchOperationAttempts is the server's AttemptsOnRetryableError
+	// default: an operation that fails is attempted again until its attempt
+	// count exceeds it, 51 attempts in all.
 	batchOperationAttempts = 50
 )
 
@@ -64,13 +66,14 @@ type batchRecord struct {
 	Namespace     string          `json:"namespace"`
 	JobID         string          `json:"job_id"`
 	InstanceID    string          `json:"instance_id"`
-	Operation     string          `json:"operation"` // terminate | cancel | signal | delete
+	Operation     string          `json:"operation"` // terminate | cancel | signal | delete | reset
 	Reason        string          `json:"reason"`
 	Identity      string          `json:"identity"`
 	Query         string          `json:"query"`
 	Executions    json.RawMessage `json:"executions,omitempty"` // JSON list of batchExecution
 	SignalName    string          `json:"signal_name,omitempty"`
 	SignalInput   json.RawMessage `json:"signal_input,omitempty"` // protojson Payloads
+	Reset         json.RawMessage `json:"reset,omitempty"`        // protojson BatchOperationReset
 	RPS           float64         `json:"rps"`
 	State         string          `json:"state"` // running | completed | failed
 	StartTime     time.Time       `json:"start_time"`
@@ -340,7 +343,7 @@ func (f *Frontend) batchPage(ctx context.Context, rec *batchRecord) ([]batchExec
 
 // applyBatchOperationWithRetries applies one operation. A NotFound is a
 // success, as on a server (the execution is already gone or closed); any
-// other error is retried at once, up to batchOperationAttempts in all. It
+// other error is retried at once, batchOperationAttempts more times. It
 // returns whether the execution counts as a success. An error it returns is
 // the activity's context ending, not the operation's outcome.
 func (f *Frontend) applyBatchOperationWithRetries(ctx context.Context, limiter *rate.Limiter, rec *batchRecord, execution batchExecution) (bool, error) {
@@ -356,7 +359,7 @@ func (f *Frontend) applyBatchOperationWithRetries(ctx context.Context, limiter *
 		if errors.As(err, &notFound) {
 			return true, nil
 		}
-		if attempt >= batchOperationAttempts {
+		if attempt > batchOperationAttempts {
 			f.log.Warn("batch operation failed", "job", rec.JobID, "workflow", execution.WorkflowID, "run", execution.RunID, "error", err)
 			return false, nil
 		}
@@ -386,10 +389,162 @@ func (f *Frontend) applyBatchOperation(ctx context.Context, rec *batchRecord, ex
 		_, err = s.DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{
 			Namespace: rec.Namespace, WorkflowExecution: we,
 		})
+	case "reset":
+		err = s.batchReset(ctx, rec, we)
 	default:
 		err = fmt.Errorf("unsupported batch operation %q", rec.Operation)
 	}
 	return err
+}
+
+// batchReset is a Temporal server batcher's reset of one execution: the
+// point the options' target (or the old reset type) names, then a
+// ResetWorkflowExecution with a new request ID.
+func (s *service) batchReset(ctx context.Context, rec *batchRecord, we *commonpb.WorkflowExecution) error {
+	op := &batchpb.BatchOperationReset{}
+	if err := protojson.Unmarshal(rec.Reset, op); err != nil {
+		return err
+	}
+	var eventID int64
+	var err error
+	var reapply enumspb.ResetReapplyType //nolint:staticcheck // the batcher passes it on
+	var exclude []enumspb.ResetReapplyExcludeType
+	if o := op.GetOptions(); o != nil {
+		eventID, err = s.resetPointByOptions(ctx, rec.Namespace, o, we)
+		reapply, exclude = o.GetResetReapplyType(), o.GetResetReapplyExcludeTypes() //nolint:staticcheck // the batcher passes it on
+	} else {
+		eventID, err = s.resetPointByType(ctx, rec.Namespace, op.GetResetType(), we) //nolint:staticcheck // the old fields
+		reapply = op.GetResetReapplyType()                                           //nolint:staticcheck // as above
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: rec.Namespace, WorkflowExecution: we, Reason: rec.Reason, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: eventID,
+		ResetReapplyType:          reapply, //nolint:staticcheck // the batcher passes it on
+		ResetReapplyExcludeTypes:  exclude,
+		PostResetOperations:       op.GetPostResetOperations(),
+	})
+	return err
+}
+
+// resetPointByType is the batcher's getResetEventIDByType.
+func (s *service) resetPointByType(ctx context.Context, ns string, t enumspb.ResetType, we *commonpb.WorkflowExecution) (int64, error) {
+	switch t {
+	case enumspb.RESET_TYPE_FIRST_WORKFLOW_TASK:
+		return s.firstTaskResetPoint(ctx, ns, we)
+	case enumspb.RESET_TYPE_LAST_WORKFLOW_TASK:
+		return s.lastTaskResetPoint(ctx, ns, we)
+	default:
+		return 0, serviceerror.NewInvalidArgumentf("provided reset type (%v) is not supported.", t)
+	}
+}
+
+// resetPointByOptions is the batcher's getResetEventIDByOptions. A build
+// ID's point may be in an earlier run, which then becomes we's run.
+func (s *service) resetPointByOptions(ctx context.Context, ns string, o *commonpb.ResetOptions, we *commonpb.WorkflowExecution) (int64, error) {
+	switch target := o.GetTarget().(type) {
+	case *commonpb.ResetOptions_FirstWorkflowTask:
+		return s.firstTaskResetPoint(ctx, ns, we)
+	case *commonpb.ResetOptions_LastWorkflowTask:
+		return s.lastTaskResetPoint(ctx, ns, we)
+	case *commonpb.ResetOptions_WorkflowTaskId:
+		return target.WorkflowTaskId, nil
+	case *commonpb.ResetOptions_BuildId:
+		return s.buildIDResetPoint(ctx, ns, we, target.BuildId, o.GetCurrentRunOnly())
+	default:
+		return 0, serviceerror.NewInvalidArgumentf("provided reset target (%+v) is not supported.", o.GetTarget())
+	}
+}
+
+// firstTaskResetPoint is the batcher's getFirstWorkflowTaskEventID: the
+// first completed workflow task, else one past the first scheduled one.
+func (s *service) firstTaskResetPoint(ctx context.Context, ns string, we *commonpb.WorkflowExecution) (int64, error) {
+	req := &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: we, MaximumPageSize: 1000}
+	var id int64
+	for {
+		res, err := s.GetWorkflowExecutionHistory(ctx, req)
+		if err != nil {
+			s.f.log.Error("failed to run GetWorkflowExecutionHistory", "error", err)
+			return 0, errors.New("GetWorkflowExecutionHistory failed")
+		}
+		for _, e := range res.GetHistory().GetEvents() {
+			switch e.GetEventType() {
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				return e.GetEventId(), nil
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
+				if id == 0 {
+					id = e.GetEventId() + 1
+				}
+			}
+		}
+		if len(res.GetNextPageToken()) == 0 {
+			break
+		}
+		req.NextPageToken = res.GetNextPageToken()
+	}
+	if id == 0 {
+		return 0, errors.New("unable to find any scheduled or completed task")
+	}
+	return id, nil
+}
+
+// lastTaskResetPoint is the batcher's getLastWorkflowTaskEventID: the last
+// completed workflow task, else one past the earliest scheduled one after
+// it (read backwards).
+func (s *service) lastTaskResetPoint(ctx context.Context, ns string, we *commonpb.WorkflowExecution) (int64, error) {
+	req := &workflowservice.GetWorkflowExecutionHistoryReverseRequest{Namespace: ns, Execution: we, MaximumPageSize: 1000}
+	var id int64
+	for {
+		res, err := s.GetWorkflowExecutionHistoryReverse(ctx, req)
+		if err != nil {
+			s.f.log.Error("failed to run GetWorkflowExecutionHistoryReverse", "error", err)
+			return 0, errors.New("failed to get workflow execution history")
+		}
+		for _, e := range res.GetHistory().GetEvents() {
+			switch e.GetEventType() {
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				return e.GetEventId(), nil
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
+				id = e.GetEventId() + 1
+			}
+		}
+		if len(res.GetNextPageToken()) == 0 {
+			break
+		}
+		req.NextPageToken = res.GetNextPageToken()
+	}
+	if id == 0 {
+		return 0, errors.New("unable to find any scheduled or completed task")
+	}
+	return id, nil
+}
+
+// buildIDResetPoint is the batcher's getResetPoint: the run's auto-reset
+// point for the build ID. This frontend keeps no auto-reset points, so it
+// finds none.
+func (s *service) buildIDResetPoint(ctx context.Context, ns string, we *commonpb.WorkflowExecution, buildID string, currentRunOnly bool) (int64, error) {
+	res, err := s.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: we})
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range res.GetWorkflowExecutionInfo().GetAutoResetPoints().GetPoints() {
+		if p.GetBuildId() != buildID {
+			continue
+		}
+		switch {
+		case !p.GetResettable():
+			return 0, fmt.Errorf("Reset point for %v is not resettable", buildID) //nolint:staticcheck // the server's text
+		case p.GetExpireTime() != nil && p.GetExpireTime().AsTime().Before(time.Now()):
+			return 0, fmt.Errorf("Reset point for %v is expired", buildID) //nolint:staticcheck // the server's text
+		case we.GetRunId() != p.GetRunId() && currentRunOnly:
+			return 0, fmt.Errorf("Reset point for %v points to previous run and CurrentRunOnly is set", buildID) //nolint:staticcheck // the server's text
+		}
+		we.RunId = p.GetRunId()
+		return p.GetFirstWorkflowTaskCompletedId(), nil
+	}
+	return 0, fmt.Errorf("Can't find reset point for %v", buildID) //nolint:staticcheck // the server's text
 }
 
 // writeBatchPage records a page. It returns finished when the page was the
@@ -496,7 +651,7 @@ func (s *service) StartBatchOperation(ctx context.Context, req *workflowservice.
 	}
 
 	var operation, identity, signalName string
-	var signalInput json.RawMessage
+	var signalInput, reset json.RawMessage
 	switch op := req.GetOperation().(type) {
 	case *workflowservice.StartBatchOperationRequest_TerminationOperation:
 		operation, identity = "terminate", op.TerminationOperation.GetIdentity()
@@ -508,6 +663,19 @@ func (s *service) StartBatchOperation(ctx context.Context, req *workflowservice.
 		operation, identity = "cancel", op.CancellationOperation.GetIdentity()
 	case *workflowservice.StartBatchOperationRequest_DeletionOperation:
 		operation, identity = "delete", op.DeletionOperation.GetIdentity()
+	case *workflowservice.StartBatchOperationRequest_ResetOperation:
+		operation, identity = "reset", op.ResetOperation.GetIdentity()
+		if o := op.ResetOperation.GetOptions(); o != nil {
+			if o.GetTarget() == nil {
+				return nil, serviceerror.NewInvalidArgument("batch reset missing target")
+			}
+		} else {
+			t := op.ResetOperation.GetResetType() //nolint:staticcheck // a server still takes the old fields
+			if _, ok := enumspb.ResetType_name[int32(t)]; !ok || t == enumspb.RESET_TYPE_UNSPECIFIED {
+				return nil, serviceerror.NewInvalidArgumentf("unknown batch reset type %v", t)
+			}
+		}
+		reset = pj(op.ResetOperation)
 	default:
 		return nil, unimplementedBatchOperation(op)
 	}
@@ -531,7 +699,7 @@ func (s *service) StartBatchOperation(ctx context.Context, req *workflowservice.
 	rec := &batchRecord{
 		Namespace: ns, JobID: jobID, InstanceID: uuid.NewString(), Operation: operation,
 		Reason: req.GetReason(), Identity: identity, Query: req.GetVisibilityQuery(), Executions: explicit,
-		SignalName: signalName, SignalInput: signalInput, RPS: rps,
+		SignalName: signalName, SignalInput: signalInput, Reset: reset, RPS: rps,
 		State: "running", StartTime: time.Now().UTC(),
 	}
 	err = f.inTx(ctx, func(tx context.Context) error {
@@ -576,8 +744,6 @@ func (s *service) StartBatchOperation(ctx context.Context, req *workflowservice.
 func unimplementedBatchOperation(op any) error {
 	name := fmt.Sprintf("%T", op)
 	switch op.(type) {
-	case *workflowservice.StartBatchOperationRequest_ResetOperation:
-		name = "reset"
 	case *workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation:
 		name = "update workflow options"
 	case *workflowservice.StartBatchOperationRequest_UnpauseActivitiesOperation:
@@ -645,6 +811,8 @@ func batchOperationType(operation string) enumspb.BatchOperationType {
 		return enumspb.BATCH_OPERATION_TYPE_SIGNAL //nolint:staticcheck // v1.28.1 reports this enum value
 	case "delete":
 		return enumspb.BATCH_OPERATION_TYPE_DELETE //nolint:staticcheck // v1.28.1 reports this enum value
+	case "reset":
+		return enumspb.BATCH_OPERATION_TYPE_RESET //nolint:staticcheck // v1.28.1 reports this enum value
 	default:
 		return enumspb.BATCH_OPERATION_TYPE_UNSPECIFIED
 	}

@@ -893,7 +893,6 @@ func TestSrvClientMiscBatchSignal(t *testing.T) {
 }
 
 func TestSrvClientMiscBatchReset(t *testing.T) {
-	t.Skip("temporalcompat: batch reset")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 

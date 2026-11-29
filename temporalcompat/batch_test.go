@@ -11,11 +11,13 @@ import (
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/i2y/romancy/temporalcompat"
 )
@@ -382,16 +384,37 @@ func TestBatchStartValidation(t *testing.T) {
 		requireInvalidArgumentMessage(t, c.name, err, c.want)
 	}
 
-	// The operations outside terminate/cancel/signal/delete are named in an
+	// A reset names its point: the options' target, or the old reset type.
+	resets := []struct {
+		name string
+		op   *batchpb.BatchOperationReset
+		want string
+	}{
+		{"reset without a type", &batchpb.BatchOperationReset{}, "unknown batch reset type Unspecified"},
+		{"reset with an unknown type", &batchpb.BatchOperationReset{ResetType: enumspb.ResetType(99)}, "unknown batch reset type 99"}, //nolint:staticcheck // the old field
+		{"reset options without a target", &batchpb.BatchOperationReset{Options: &commonpb.ResetOptions{}}, "batch reset missing target"},
+	}
+	for _, c := range resets {
+		req := validBatchStartRequest("batch-reset-validation")
+		req.Operation = &workflowservice.StartBatchOperationRequest_ResetOperation{ResetOperation: c.op}
+		ctx, cancel := rpcCtx(5 * time.Second)
+		_, err := ws.StartBatchOperation(ctx, req)
+		cancel()
+		requireInvalidArgumentMessage(t, c.name, err, c.want)
+	}
+
+	// The operations this frontend does not serve are named in an
 	// Unimplemented refusal.
 	req := validBatchStartRequest("batch-unimplemented")
-	req.Operation = &workflowservice.StartBatchOperationRequest_ResetOperation{ResetOperation: &batchpb.BatchOperationReset{}}
+	req.Operation = &workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation{
+		UpdateWorkflowOptionsOperation: &batchpb.BatchOperationUpdateWorkflowExecutionOptions{},
+	}
 	ctx, cancel := rpcCtx(5 * time.Second)
 	_, err := ws.StartBatchOperation(ctx, req)
 	cancel()
 	var unimplemented *serviceerror.Unimplemented
-	if !errors.As(asServiceError(err), &unimplemented) {
-		t.Fatalf("reset operation: %v, want Unimplemented", err)
+	if !errors.As(asServiceError(err), &unimplemented) || unimplemented.Message != "batch operation update workflow options is not implemented" {
+		t.Fatalf("update workflow options operation: %v, want Unimplemented", err)
 	}
 }
 
@@ -620,4 +643,89 @@ func TestBatchListOperationsPagesNewestFirst(t *testing.T) {
 	})
 	cancel()
 	requireInvalidArgument(t, err, "invalid list token")
+}
+
+// TestBatchResetTargets resets through the reset options' targets, as a
+// Temporal server's batcher does: the last workflow task, a workflow task
+// event ID, and a build ID whose reset point the run does not have (a
+// failure, after the batcher's attempts).
+func TestBatchResetTargets(t *testing.T) {
+	t.Parallel()
+	const wfType = "batch-reset-target"
+	e := newEnv(t, func(reg worker.Registry) { registerBatchReleasable(reg, wfType) })
+	ws := e.client.WorkflowService()
+	run := startWorkflow(t, e, client.StartWorkflowOptions{ID: "batch-reset-0"}, wfType)
+	// The workflow task that starts the wait has completed.
+	waitForCondition(t, "first workflow task completed", 10*time.Second, func() (bool, error) {
+		for _, ev := range collectHistory(t, e.client, run.GetID(), run.GetRunID()) {
+			if ev.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+
+	reset := func(job string, o *commonpb.ResetOptions) *workflowservice.DescribeBatchOperationResponse {
+		t.Helper()
+		req := validBatchStartRequest(job)
+		req.VisibilityQuery = ""
+		req.Executions = []*commonpb.WorkflowExecution{{WorkflowId: run.GetID()}} //nolint:staticcheck // v1.28.1 batch requests use this field
+		req.Operation = &workflowservice.StartBatchOperationRequest_ResetOperation{
+			ResetOperation: &batchpb.BatchOperationReset{Identity: "reset-user", Options: o},
+		}
+		startBatch(t, ws, req)
+		return waitBatchState(t, ws, job, enumspb.BATCH_OPERATION_STATE_COMPLETED)
+	}
+	current := func() string {
+		t.Helper()
+		return describeRaw(t, e, run.GetID(), "").GetWorkflowExecutionInfo().GetExecution().GetRunId()
+	}
+	resetEvent := func(runID string) *historypb.HistoryEvent {
+		t.Helper()
+		for _, ev := range collectHistory(t, e.client, run.GetID(), runID) {
+			if ev.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED &&
+				ev.GetWorkflowTaskFailedEventAttributes().GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW {
+				return ev
+			}
+		}
+		t.Fatalf("run %s has no reset workflow task failure", runID)
+		return nil
+	}
+
+	desc := reset("batch-reset-last", &commonpb.ResetOptions{Target: &commonpb.ResetOptions_LastWorkflowTask{LastWorkflowTask: &emptypb.Empty{}}})
+	if desc.GetCompleteOperationCount() != 1 || desc.GetFailureOperationCount() != 0 || desc.GetOperationType() != enumspb.BATCH_OPERATION_TYPE_RESET { //nolint:staticcheck // v1.28.1 reports this enum value
+		t.Fatalf("last workflow task: complete %d failure %d type %s", desc.GetCompleteOperationCount(), desc.GetFailureOperationCount(), desc.GetOperationType())
+	}
+	afterLast := current()
+	if afterLast == run.GetRunID() {
+		t.Fatal("the reset to the last workflow task made no new run")
+	}
+	if got := describeRaw(t, e, run.GetID(), run.GetRunID()).GetWorkflowExecutionInfo().GetStatus(); got != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+		t.Fatalf("reset base status %s, want terminated", got)
+	}
+	// The last workflow task the base completed was event 4: the new run
+	// keeps events 1-3 and fails the task it started.
+	if ev := resetEvent(afterLast); ev.GetEventId() != 4 || ev.GetWorkflowTaskFailedEventAttributes().GetBaseRunId() != run.GetRunID() {
+		t.Fatalf("reset event %d base %s, want 4 and %s", ev.GetEventId(), ev.GetWorkflowTaskFailedEventAttributes().GetBaseRunId(), run.GetRunID())
+	}
+
+	desc = reset("batch-reset-event", &commonpb.ResetOptions{Target: &commonpb.ResetOptions_WorkflowTaskId{WorkflowTaskId: 4}})
+	if desc.GetCompleteOperationCount() != 1 || desc.GetFailureOperationCount() != 0 {
+		t.Fatalf("workflow task ID: complete %d failure %d", desc.GetCompleteOperationCount(), desc.GetFailureOperationCount())
+	}
+	afterEvent := current()
+	if afterEvent == afterLast {
+		t.Fatal("the reset to a workflow task ID made no new run")
+	}
+	if ev := resetEvent(afterEvent); ev.GetWorkflowTaskFailedEventAttributes().GetBaseRunId() != afterLast {
+		t.Fatalf("reset base %s, want %s", ev.GetWorkflowTaskFailedEventAttributes().GetBaseRunId(), afterLast)
+	}
+
+	desc = reset("batch-reset-build", &commonpb.ResetOptions{Target: &commonpb.ResetOptions_BuildId{BuildId: "no-such-build"}})
+	if desc.GetCompleteOperationCount() != 0 || desc.GetFailureOperationCount() != 1 {
+		t.Fatalf("build ID without a reset point: complete %d failure %d, want a failure", desc.GetCompleteOperationCount(), desc.GetFailureOperationCount())
+	}
+	if got := current(); got != afterEvent {
+		t.Fatalf("a failed reset changed the current run to %s", got)
+	}
 }
