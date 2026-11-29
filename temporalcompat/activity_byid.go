@@ -34,7 +34,7 @@ func (s *service) activityByID(ctx context.Context, namespace, wfID, runID, acti
 	if runID == "" {
 		runID = rec.RunID
 	}
-	it := s.f.lookupATByID(wfID, runID, activityID)
+	it := s.f.awaitATByID(ctx, wfID, runID, activityID)
 	if it == nil {
 		return nil, serviceerror.NewNotFound(fmt.Sprintf("cannot find pending activity with ActivityID %s, check workflow execution history for more details", activityID))
 	}

@@ -90,10 +90,14 @@ var notStartedDetails = func() *commonpb.Payloads {
 func (r *run) startActivity(a *actState) {
 	a.running = true
 	r.live[a] = struct{}{}
+	// Before the worker that scheduled it hears back: a request by ID finds
+	// the activity from now on.
+	r.f.activityPending(r.wfID, r.runID, a)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		fin, err := r.attempts(a)
+		r.f.activityDone(r.wfID, r.runID, a)
 		a.mu.Lock()
 		a.finished = true
 		a.mu.Unlock()

@@ -190,16 +190,20 @@ type Frontend struct {
 	lis  *bufconn.Listener
 	srv  *grpc.Server
 
-	mu       sync.Mutex
-	wtq      map[string]*queue[*wtItem]
-	atq      map[string]*queue[*atItem]
-	wts      map[string]*wtItem    // workflow tasks waiting for a response, by token
-	ats      map[string]*atItem    // activity tasks waiting for a response, by token
-	sticky   map[string]stickyInfo // by run ID
-	inflight map[string]*wtItem    // the workflow task in flight, by run ID
-	runs     map[string]*localRun  // runs this process is running, by run ID
-	upd      updNotifier           // update RPCs waiting for a stage
-	pollers  pollerTracker         // pollers this process has seen
+	mu  sync.Mutex
+	wtq map[string]*queue[*wtItem]
+	atq map[string]*queue[*atItem]
+	wts map[string]*wtItem // workflow tasks waiting for a response, by token
+	ats map[string]*atItem // activity tasks waiting for a response, by token
+	// pendingActs: the activities of the runs this process drives that
+	// have not closed, from when they start to when their attempts end
+	// (awaitATByID).
+	pendingActs map[actKey]*actState
+	sticky      map[string]stickyInfo // by run ID
+	inflight    map[string]*wtItem    // the workflow task in flight, by run ID
+	runs        map[string]*localRun  // runs this process is running, by run ID
+	upd         updNotifier           // update RPCs waiting for a stage
+	pollers     pollerTracker         // pollers this process has seen
 	// schedTimers wake the schedule instances whose last step ran here, by
 	// instance ID (schedules.go).
 	schedTimers map[string]*time.Timer
@@ -356,7 +360,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 	f := &Frontend{
 		app: app, opts: opts, log: opts.Logger,
 		wtq: map[string]*queue[*wtItem]{}, atq: map[string]*queue[*atItem]{},
-		wts: map[string]*wtItem{}, ats: map[string]*atItem{},
+		wts: map[string]*wtItem{}, ats: map[string]*atItem{}, pendingActs: map[actKey]*actState{},
 		sticky: map[string]stickyInfo{}, inflight: map[string]*wtItem{}, runs: map[string]*localRun{},
 		schedTimers: map[string]*time.Timer{},
 	}
@@ -884,6 +888,53 @@ func (f *Frontend) lookupATByID(wfID, runID, activityID string) *atItem {
 		}
 	}
 	return nil
+}
+
+// actKey names an activity of a run by its activity ID, which a Temporal
+// server keeps unique among the run's pending activities.
+type actKey struct{ wfID, runID, activityID string }
+
+// activityPending notes that a's attempts run (pendingActs); activityDone
+// that they ended.
+func (f *Frontend) activityPending(wfID, runID string, a *actState) {
+	f.mu.Lock()
+	f.pendingActs[actKey{wfID, runID, a.attrs.GetActivityId()}] = a
+	f.mu.Unlock()
+}
+
+func (f *Frontend) activityDone(wfID, runID string, a *actState) {
+	k := actKey{wfID, runID, a.attrs.GetActivityId()}
+	f.mu.Lock()
+	if f.pendingActs[k] == a {
+		delete(f.pendingActs, k)
+	}
+	f.mu.Unlock()
+}
+
+// awaitATByID is lookupATByID for a by-ID request. A Temporal server has
+// the activity in the run's mutable state until it closes, while here an
+// attempt leaves the lookups when it ends, before the next attempt (or the
+// wait for its retry) enters them: the request waits for that, at most
+// settleWait. nil when the activity is not pending (or the run is not
+// driven in this process).
+func (f *Frontend) awaitATByID(ctx context.Context, wfID, runID, activityID string) *atItem {
+	deadline := time.Now().Add(settleWait)
+	for {
+		if it := f.lookupATByID(wfID, runID, activityID); it != nil {
+			return it
+		}
+		f.mu.Lock()
+		_, pending := f.pendingActs[actKey{wfID, runID, activityID}]
+		f.mu.Unlock()
+		if !pending || !time.Now().Before(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }
 
 // inflightHistory is the history of a run with a workflow task in flight:
