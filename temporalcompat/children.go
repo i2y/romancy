@@ -115,10 +115,6 @@ type transferIn struct {
 	RunID      string          `json:"run_id"`
 	Root       *execRef        `json:"root,omitempty"` // the run's root execution (nil: the run is its own)
 	Initiated  json.RawMessage `json:"initiated"`      // protojson HistoryEvent
-	// AfterClose starts a child whose parent close policy is ABANDON after
-	// the run closed: the task that closed the run initiated it, and a
-	// Temporal server starts such a child still (it drops the others).
-	AfterClose bool `json:"after_close,omitempty"`
 }
 
 // transferOut is a transfer's outcome: the event the run records next. It
@@ -162,18 +158,17 @@ func (f *Frontend) transfer(tx context.Context, in transferIn) (transferOut, err
 		return transferOut{}, abortOn("transfer", err)
 	}
 	what := fmt.Sprintf("transfer %d %s", ev.GetEventId(), ev.GetEventType())
-	if !in.AfterClose {
-		// A Temporal server drops the transfers of a closed execution.
-		rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(in.Namespace, in.RunID))
-		if err != nil {
-			return transferOut{}, abortOn(what, err)
-		}
-		if rr == nil || rr.Status != statusRunning {
-			return transferOut{}, nil
-		}
+	// A Temporal server drops the transfers of a closed execution: it
+	// starts no child once the parent closed, whatever the child's parent
+	// close policy (processStartChildExecution).
+	rr, err := readRecord[runRecord](tx, f.app.Storage(), runPath(in.Namespace, in.RunID))
+	if err != nil {
+		return transferOut{}, abortOn(what, err)
+	}
+	if rr == nil || rr.Status != statusRunning {
+		return transferOut{}, nil
 	}
 	var out *historypb.HistoryEvent
-	var err error
 	switch a := ev.Attributes.(type) {
 	case *historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes:
 		out, err = f.startChild(tx, in, ev, a.StartChildWorkflowExecutionInitiatedEventAttributes)
@@ -553,7 +548,7 @@ func (r *run) transfers() ([]*historypb.HistoryEvent, error) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	var out []*historypb.HistoryEvent
 	for _, id := range ids {
-		ev, err := r.transfer(id, false)
+		ev, err := r.transfer(id)
 		if err != nil {
 			return nil, err
 		}
@@ -566,7 +561,7 @@ func (r *run) transfers() ([]*historypb.HistoryEvent, error) {
 
 // transfer runs the transfer activity of an initiated event and takes its
 // outcome (nil when it was dropped).
-func (r *run) transfer(id int64, afterClose bool) (*historypb.HistoryEvent, error) {
+func (r *run) transfer(id int64) (*historypb.HistoryEvent, error) {
 	c, x := r.children[id], r.externals[id]
 	var initiated *historypb.HistoryEvent
 	switch {
@@ -577,7 +572,7 @@ func (r *run) transfer(id int64, afterClose bool) (*historypb.HistoryEvent, erro
 	default:
 		return nil, nil
 	}
-	in := transferIn{Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID, Initiated: pj(initiated), AfterClose: afterClose}
+	in := transferIn{Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID, Initiated: pj(initiated)}
 	if root := r.attrs.GetRootWorkflowExecution(); root.GetWorkflowId() != "" {
 		in.Root = &execRef{WorkflowID: root.GetWorkflowId(), RunID: root.GetRunId()}
 	}
@@ -612,10 +607,10 @@ func (r *run) transfer(id int64, afterClose bool) (*historypb.HistoryEvent, erro
 }
 
 // closeSteps applies the parent close policy of a run that closed to its
-// children: an ABANDON child the closing task initiated is started still, a
-// TERMINATE child is terminated, a REQUEST_CANCEL child is asked to cancel.
-// Signals and cancel requests the closing task sent are dropped, as on a
-// Temporal server.
+// children: a TERMINATE child is terminated, a REQUEST_CANCEL child is
+// asked to cancel. As on a Temporal server, a child the closing task
+// initiated is not started, whatever its policy, and signals and cancel
+// requests the closing task sent are dropped.
 func (r *run) closeSteps() error {
 	ids := make([]int64, 0, len(r.children))
 	for id := range r.children {
@@ -631,10 +626,10 @@ func (r *run) closeSteps() error {
 		if !c.transferred {
 			// A start the run carried out before it closed is recorded as an
 			// activity even when no round recorded its outcome.
-			if _, ran := r.ctx.GetCachedResultRaw(transferID(id)); !ran && policy != enumspb.PARENT_CLOSE_POLICY_ABANDON {
+			if _, ran := r.ctx.GetCachedResultRaw(transferID(id)); !ran {
 				continue
 			}
-			if _, err := r.transfer(id, true); err != nil {
+			if _, err := r.transfer(id); err != nil {
 				return err
 			}
 		}
