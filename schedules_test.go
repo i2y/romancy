@@ -532,6 +532,9 @@ func TestDeleteScheduleAndCreateAgain(t *testing.T) {
 		return len(desc.Recent) >= 1
 	}, 8*time.Second)
 	blockedRun := desc.Recent[0].InstanceID
+	// Recent lists a run as soon as the schedule creates it, before the run
+	// reaches its Receive.
+	requireStatus(t, app, blockedRun, storage.StatusWaitingForMessage)
 
 	require.ErrorIs(t, CreateSchedule(ctx, app, s), ErrScheduleExists)
 	require.NoError(t, DeleteSchedule(ctx, app, s.ID))
