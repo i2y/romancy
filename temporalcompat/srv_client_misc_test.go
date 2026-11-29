@@ -39,8 +39,8 @@ func srvClientLimits(o *temporalcompat.Options) {
 }
 
 func TestSrvClientMiscTooManyChildWorkflows(t *testing.T) {
-	t.Skip("temporalcompat: flaky: under full-suite parallel load the limit-failure workflow task does not arrive within 10s")
-	t.Parallel()
+	// Not parallel: under the load of the parallel tests, the ten children
+	// can take longer to start than the test waits.
 	s := newSrvSuite(t, srvClientLimits)
 	// To ensure that there is one pending child workflow before we try to create the next one,
 	// we create a child workflow here that signals the parent when it has started and then blocks forever.

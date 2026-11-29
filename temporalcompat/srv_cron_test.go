@@ -105,8 +105,8 @@ func TestSrvCronCronWorkflow_Failed_Infinite(t *testing.T) {
 }
 
 func TestSrvCronCronWorkflow(t *testing.T) {
-	t.Skip("temporalcompat: flaky: under load a cron workflow task can time out before the final failure, adding a retry to history")
-	t.Parallel()
+	// Not parallel: its workflow tasks time out after a second, which the
+	// load of the parallel tests can exceed.
 	tl := "functional-wf-cron-taskqueue"
 	s := newSrvSuite(t, nil, tl)
 	id := "functional-wf-cron-test"
