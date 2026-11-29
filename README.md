@@ -29,7 +29,10 @@ Romancy is a Go port of [Edda](https://github.com/i2y/edda) (Python), providing 
 - 🌍 **net/http Integration**: Use with any Go HTTP router (chi, gorilla/mux, standard library)
 - 🔒 **Automatic Transactions**: Activities run in transactions by default with ctx.Session() access
 - 🤖 **MCP Integration**: Expose workflows as MCP tools for AI assistants
-- 📬 **Channel Messaging**: Broadcast and competing message delivery between workflows
+- 📬 **Channel Messaging**: Broadcast and competing message delivery between workflows, and sends from outside a workflow
+- 👶 **Child Workflows**: Start workflows from a workflow and wait for their results; a child is cancelled when its parent ends first
+- 📅 **Schedules**: Start workflow runs on cron or interval times, with overlap policies, catch-up, pause and trigger
+- 📮 **Requests and Values**: Send a running workflow a request and wait for its answer; read the values it publishes
 - 🔄 **Recur Pattern**: Erlang-style tail recursion for long-running workflows
 - 🧩 **Actor OS Primitives**: Names, monitors, capabilities and sealed channels, tasks, an actor filesystem and supervision trees, shared with Edda and Shikibu
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery without polling
@@ -430,6 +433,16 @@ var dispatcherWorkflow = romancy.DefineWorkflow("dispatcher",
 )
 ```
 
+Code outside a workflow (an HTTP handler, a CLI) sends with `SendToWorkflow` and `PublishToChannel`. They return once the message is stored:
+
+```go
+// Deliver to the instance's direct channel ("approval:{instanceID}")
+err := romancy.SendToWorkflow(ctx, app, instanceID, "approval", Approval{By: "alice"})
+
+// Publish to every subscriber of the channel
+err = romancy.PublishToChannel(ctx, app, "news", Headline{Text: "..."})
+```
+
 ```go
 // Send a direct message to a specific workflow instance
 romancy.SendTo(ctx, targetInstanceID, "channel", data)
@@ -442,6 +455,102 @@ romancy.Publish(ctx, "channel", data, romancy.WithMetadata(map[string]any{
     "priority": "high",
 }))
 ```
+
+### Child Workflows
+
+A workflow can start other workflows as its children and wait for their results. The parent suspends while it waits, and resumes on any worker when the child ends:
+
+```go
+var orderWorkflow = romancy.DefineWorkflow("order",
+    func(ctx *romancy.WorkflowContext, order Order) (Receipt, error) {
+        // Start a child and wait for its result
+        shipment, err := romancy.ExecuteChild(ctx, shipWorkflow, order.Shipping)
+        if err != nil {
+            return Receipt{}, err // matches ErrChildWorkflowFailed or ErrChildWorkflowCancelled
+        }
+
+        // Or start one now and wait for it later
+        invoice, err := romancy.StartChild(ctx, invoiceWorkflow, order)
+        if err != nil {
+            return Receipt{}, err
+        }
+        inv, err := invoice.Result(ctx)
+        if err != nil {
+            return Receipt{}, err
+        }
+        return Receipt{Shipment: shipment, Invoice: inv}, nil
+    },
+)
+```
+
+- Starting a child is a recorded step, so a replay never starts it twice
+- A child is cancelled when its parent ends first, unless it was started with `romancy.WithChildDetached()`
+- `romancy.WithChildInstanceID(id)` sets the child's ID; a failed or cancelled child returns a `*romancy.ChildWorkflowError`
+
+### Schedules
+
+A schedule starts runs of a workflow at the times of a cron expression or a fixed interval. It is itself a durable workflow instance, so any worker that shares the database continues it:
+
+```go
+err := romancy.CreateSchedule(ctx, app, romancy.Schedule{
+    ID:       "nightly-report",
+    Workflow: "report",
+    Input:    ReportInput{Tenant: "example"},
+    Cron:     "0 2 * * *",           // or Every: 10 * time.Minute
+    TimeZone: "Asia/Tokyo",
+    Overlap:  romancy.OverlapSkip,   // or OverlapBufferOne, OverlapAllowAll
+})
+
+romancy.PauseSchedule(ctx, app, "nightly-report", "maintenance window")
+romancy.ResumeSchedule(ctx, app, "nightly-report", "")
+romancy.TriggerSchedule(ctx, app, "nightly-report")  // run now
+desc, err := romancy.DescribeSchedule(ctx, app, "nightly-report")
+romancy.DeleteSchedule(ctx, app, "nightly-report")
+```
+
+- Each run's instance ID is `{schedule ID}-{fire time}`, so a fire never starts twice
+- After downtime, only the latest missed fire starts (`CatchupWindow` limits how late); the others are counted in `Missed`
+- `Framework: romancy.FrameworkPython` (or `FrameworkRuby`) starts runs that Edda or Shikibu workers execute
+
+### Requests and Values
+
+Code outside a workflow can send it a request and wait for the answer; the workflow can publish values that outside code reads:
+
+```go
+var counter = romancy.DefineWorkflow("counter",
+    func(ctx *romancy.WorkflowContext, _ struct{}) (int, error) {
+        total := 0
+        for {
+            req, err := romancy.ReceiveRequest[int](ctx, "add")
+            if err != nil {
+                return 0, err
+            }
+            if req.Data < 0 {
+                if err := req.Reject(ctx, "negative increments are not accepted"); err != nil {
+                    return 0, err
+                }
+                continue
+            }
+            total += req.Data
+            if err := romancy.SetValue(ctx, "total", total); err != nil {
+                return 0, err
+            }
+            if err := req.Respond(ctx, total); err != nil {
+                return 0, err
+            }
+        }
+    },
+)
+
+// From an HTTP handler, a CLI, another service:
+total, err := romancy.Request[int, int](ctx, app, instanceID, "add", 5)
+value, found, err := romancy.GetValue[int](ctx, app, instanceID, "total")
+```
+
+- `ReceiveRequest`, `Respond`, `Reject` and `SetValue` are recorded steps: a replay never answers twice
+- A request ID (`romancy.WithRequestID`) makes retries safe: a request the instance already received is not delivered again, and the ID of an answered request returns its answer
+- `Request` returns a `*romancy.RequestRejectedError` for a rejected request, and an error matching `romancy.ErrRequestUnanswered` when the instance ends without answering
+- A workflow that serves requests in a loop should `Recur` from time to time (`GetHistoryStats` tells it when); requests sent meanwhile wait for the next iteration
 
 ### Actor Primitives
 
@@ -542,8 +651,21 @@ var counterWorkflow = romancy.DefineWorkflow("counter",
 )
 ```
 
+`GetHistoryStats` tells a workflow how large its history has grown since it started or last recurred, so it can recur before the history gets large:
+
+```go
+stats, err := romancy.GetHistoryStats(ctx)
+if err != nil {
+    return State{}, err
+}
+if stats.Events > 1000 || stats.Bytes > 1<<20 {
+    return romancy.Recur(ctx, state)
+}
+```
+
 **Key benefits**:
 - History is archived before each recur (`workflow_history_archive`)
+- The next iteration starts at once on the worker that ran the recur
 - The instance ID stays the same, so names, monitors and supervisors keep tracking the same actor (Edda and Shikibu recur in place too)
 - Compensations registered in an iteration are dropped at the recur; broadcast channels subscribed again continue after the last delivered message
 - Archiving, cleanup and the restart record commit in one transaction fenced by the instance lock
