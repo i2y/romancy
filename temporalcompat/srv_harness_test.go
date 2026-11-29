@@ -51,7 +51,11 @@ import (
 )
 
 const (
-	srvPollTimeout = 3 * time.Second
+	// srvPollTimeout is the deadline of a poll, kept short so that a test
+	// that expects no task does not wait long. The frontend answers a poll a
+	// second before its deadline, as a Temporal server does, so each poll
+	// waits 3s.
+	srvPollTimeout = 4 * time.Second
 	srvRPCTimeout  = 90 * time.Second
 )
 
