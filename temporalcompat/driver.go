@@ -426,8 +426,14 @@ type run struct {
 	// over the children (closeSteps applies no parent close policy). Set
 	// by terminated.
 	resetClose bool
-	updates    map[string]*updState // updates taken and not completed, by update ID
-	admitted   []string             // of which neither accepted nor rejected, in the order taken
+	// lateTransfers: the last round's commands that reach other executions
+	// wait for the task that the round's change scheduled (collect), and
+	// heldTransfers for that task to start, when it started in the change
+	// (inline): a Temporal server's transfer queue carries them out after
+	// the change (workflowTask, dispatch).
+	lateTransfers, heldTransfers bool
+	updates                      map[string]*updState // updates taken and not completed, by update ID
+	admitted                     []string             // of which neither accepted nor rejected, in the order taken
 	// completedUpdates are the updates the run completed (an
 	// UpdateCompleted event), which a Temporal server still finds.
 	completedUpdates map[string]bool
@@ -1044,6 +1050,25 @@ func (r *run) workflowTask() (err error) {
 		b.s2sAt = sched.EventTime.AsTime().Add(speculativeScheduleToStart)
 	}
 	r.layout(b)
+	if r.lateTransfers {
+		// The change that scheduled the task came before the last round's
+		// transfers (collect): their outcomes come before a worker takes
+		// the task, which they make a normal one, or, when the task started
+		// in that change (inline), while its worker has it (dispatch).
+		r.lateTransfers = false
+		if r.inline != nil {
+			r.heldTransfers = true
+		} else {
+			out, err := r.transfers()
+			if err != nil {
+				return err
+			}
+			if len(out) > 0 {
+				b.late, b.speculative = append(b.late, out...), false
+				r.layout(b)
+			}
+		}
+	}
 	msgs, err := r.updateMessages(b.started.EventId, b.newOnly)
 	if err != nil {
 		return err
@@ -1907,6 +1932,17 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 			r.f.mu.Unlock()
 		}
 		r.answerInline()
+		if r.heldTransfers {
+			// The last round's transfers come after the change that
+			// started this task (workflowTask): their outcomes wait for the
+			// next one, as what came while its worker has this one.
+			r.heldTransfers = false
+			out, err := r.transfers()
+			if err != nil {
+				return wtResult{}, it, err
+			}
+			r.held = append(r.held, out...)
+		}
 	}
 	if eager != nil {
 		// No input that came since the start goes into the task: on a
@@ -2834,16 +2870,29 @@ func (r *run) receive(opts ...romancy.ReceiveOption) (*InboxMessage, bool, error
 // until a message or the timeout.
 func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEvent, error) {
 	r.effects()
-	// The commands of the last round that reach other executions come
-	// first: they were carried out right after it.
-	inputs, err := r.transfers()
-	if err != nil {
-		return nil, err
-	}
 	// What is there at the first look after a round came while its task
-	// ran: the round's change flushed it (checkIdle checks it not).
+	// ran: the round's change flushed it (checkIdle checks it not), and
+	// scheduled the next task when one is due. The round's commands that
+	// reach other executions come after that change, as a Temporal
+	// server's transfer queue carries them out after it: once the task is
+	// scheduled when the change scheduled one (lateTransfers), else before
+	// the run waits.
 	flushed := r.afterRound
 	r.afterRound = false
+	var inputs []*historypb.HistoryEvent
+	transfers := flushed
+	if !flushed {
+		out, err := r.transfers()
+		if err != nil {
+			return nil, err
+		}
+		inputs = out
+	}
+	due := func() {
+		if transfers {
+			r.lateTransfers, transfers = true, false
+		}
+	}
 	for {
 		// What is there now.
 		from := len(inputs)
@@ -2869,9 +2918,11 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			inputs = nil
 		}
 		if (needInput && (len(inputs) > 0 || len(r.admitted) > 0)) || (r.inBackoff && r.skipDelay) {
+			due()
 			return inputs, nil
 		}
 		if !until.IsZero() && !time.Now().Before(until) {
+			due()
 			return inputs, nil
 		}
 		// Wait: in the process while activities run or a deadline is near,
@@ -2884,6 +2935,19 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		// The completion that asked for the next task returns without one
 		// (inline): none is due now.
 		r.answerInline()
+		if transfers {
+			// The change scheduled no task: the outcomes come now, and the
+			// task they need after them.
+			transfers = false
+			out, err := r.transfers()
+			if err != nil {
+				return inputs, err
+			}
+			if len(out) > 0 {
+				inputs = append(inputs, out...)
+				continue
+			}
+		}
 		if len(r.live) > 0 || (has && time.Until(deadline) <= r.f.opts.WaitInProcess) {
 			r.restIdle(idle)
 			d, err := r.waitInProcess(until, inputs)
