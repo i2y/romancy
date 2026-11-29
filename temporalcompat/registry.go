@@ -56,6 +56,16 @@ type wfRecord struct {
 	// Signals is the number of signals the current run took: a Temporal
 	// server's SignalCount, which MaximumSignalsPerExecution limits.
 	Signals int64 `json:"signals,omitempty"`
+	// Attached are the request IDs of the starts that the current run took
+	// with OnConflictOptions.AttachRequestId (its
+	// WorkflowExecutionOptionsUpdated events): a start with one of them is
+	// deduplicated, as one with RequestID, as on a Temporal server (the
+	// execution state's RequestIds).
+	Attached []string `json:"attached,omitempty"`
+	// Options is the inbox message ID of the last options update sent to
+	// the current run (a WorkflowExecutionOptionsUpdated): a round tells
+	// it (Round.Buffered).
+	Options int64 `json:"options,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read

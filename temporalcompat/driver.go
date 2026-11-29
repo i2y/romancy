@@ -107,11 +107,21 @@ type Round struct {
 	// do not make it: the inputs a transient task's force close wrote
 	// (forceCloseBuffered).
 	Attempt int32 `json:"attempt,omitempty"`
+	// Quiet marks a round of options updates alone, which the run took
+	// while it had no workflow task (run.recordQuiet).
+	Quiet bool `json:"quiet,omitempty"`
+	// Buffered is, for a round that is not quiet, the inbox message ID of
+	// the last options update sent to the run when the round was recorded
+	// (wfRecord.Options): an options update up to it came while a worker
+	// had the round's task, which a Temporal server buffers, and the next
+	// task delivers it; a later one came while the run had none
+	// (run.quiet).
+	Buffered int64 `json:"buffered,omitempty"`
 }
 
 // InboxMessage is what the per-execution inbox (a direct channel) carries.
 type InboxMessage struct {
-	Kind     string          `json:"kind"` // signal | cancel | child | terminated | update
+	Kind     string          `json:"kind"` // signal | cancel | child | terminated | update | options
 	Name     string          `json:"name,omitempty"`
 	Input    json.RawMessage `json:"input,omitempty"`
 	Header   json.RawMessage `json:"header,omitempty"`
@@ -123,7 +133,8 @@ type InboxMessage struct {
 	External          *execRef `json:"external,omitempty"`
 	ExternalInitiated int64    `json:"external_initiated,omitempty"`
 	// A child's close (Kind child): the parent's initiated event, the
-	// child's run that closed, and its close event.
+	// child's run that closed, and its close event. An options update
+	// (Kind options): its WorkflowExecutionOptionsUpdated event.
 	Initiated int64           `json:"initiated,omitempty"`
 	Child     *execRef        `json:"child,omitempty"`
 	Event     json.RawMessage `json:"event,omitempty"`
@@ -187,8 +198,13 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 			return Round{}, abort(err)
 		}
 		if len(pending) > 0 {
-			return *in.Unhandled, writeInbox(ctx, st, path, rec, version, in.Unhandled.Inbox)
+			unhandled := *in.Unhandled
+			unhandled.Buffered = rec.Options
+			return unhandled, writeInbox(ctx, st, path, rec, version, in.Unhandled.Inbox)
 		}
+	}
+	if !in.Round.Quiet {
+		in.Round.Buffered = rec.Options
 	}
 	events, err := decodeEvents(in.Round.History)
 	if err != nil {
@@ -228,6 +244,7 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 				return Round{}, abort(err)
 			}
 			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox, rec.Children, rec.Signals = c.Next.RunID, true, statusRunning, c.Next.RequestID, 0, false, 0
+			rec.Attached, rec.Options = nil, 0
 		} else {
 			rec.Open, rec.Status = false, c.Status
 			if err := f.notifySchedule(ctx, rec); err != nil {
@@ -344,8 +361,10 @@ type run struct {
 	// while it held the driver (hold), and the activity outcomes and timers
 	// that came while a worker has the workflow task (bufferFull).
 	held []*historypb.HistoryEvent
-	// roundAttempt is the next round's Round.Attempt (record).
+	// roundAttempt is the next round's Round.Attempt (record), and
+	// quietRound its Round.Quiet.
 	roundAttempt int32
+	quietRound   bool
 	sinceRound   int  // of which after the last recorded round
 	skipDelay    bool // SignalWithStart's signal came (InboxMessage.SkipDelay)
 	inBackoff    bool // waiting for the first task's backoff, which skipDelay ends
@@ -354,7 +373,12 @@ type run struct {
 	// lastSticky.
 	stickyTimeout, lastStickyTimeout time.Duration
 
-	carry           []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
+	carry []*historypb.HistoryEvent // inputs taken but not recorded yet (no IDs)
+	// bufferedUpTo is the last recorded round's Buffered, and quiet are
+	// the events of the options updates after it that the run took: they
+	// came while the run had no workflow task, and need none (needsTask).
+	bufferedUpTo    int64
+	quiet           map[*historypb.HistoryEvent]bool
 	wtAttempt       int32
 	schedAtt        int32  // attempt of the last WorkflowTaskScheduled
 	schedSticky     bool   // whether that task ran on the sticky queue it named: the server's IsStickyTaskQueueSet
@@ -404,6 +428,7 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 		children:  map[int64]*childState{},
 		externals: map[int64]*externalState{},
 		updates:   map[string]*updState{},
+		quiet:     map[*historypb.HistoryEvent]bool{},
 		done:      make(chan actDone, 64),
 		closedCh:  make(chan struct{}),
 	}
@@ -539,7 +564,7 @@ func (r *run) execute() (Output, error) {
 			r.wtAttempt = rec.Attempt
 		}
 		r.rejectUpdates(rec.Rejected)
-		r.k, r.lastSticky, r.lastStickyTimeout = k, rec.Sticky, rec.StickyTimeout
+		r.k, r.lastSticky, r.lastStickyTimeout, r.bufferedUpTo = k, rec.Sticky, rec.StickyTimeout, rec.Buffered
 	}
 	for r.wtAttempt > 1 {
 		raw, ok := r.ctx.GetCachedResultRaw(wtRetryID(r.k+1, r.wtAttempt))
@@ -1695,6 +1720,14 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		}
 		r.answerInline()
 	}
+	if r.k == 0 && takeC != nil {
+		// What came between the run's start and its driver, whose pokes
+		// this process did not see: a Temporal server wrote it after the
+		// first task's scheduled event.
+		if err := r.lateInputs(it, b, partial); err != nil {
+			return wtResult{}, it, err
+		}
+	}
 	for {
 		// Once a worker has the task (and it is not speculative), what
 		// comes waits for the next one, out of the history.
@@ -2366,14 +2399,14 @@ func (r *run) commandEvents(c *workflowservice.RespondWorkflowTaskCompletedReque
 func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeSpec, unhandled []*historypb.HistoryEvent, u *roundUpdates) (closed bool, err error) {
 	k := r.k + 1
 	events, unhandled = withTaskIDs(events), withTaskIDs(unhandled)
-	unstuck, stickyTimeout, attempt := r.taskUnstuck, r.stickyTimeout, r.roundAttempt
-	r.taskUnstuck, r.stickyTimeout, r.roundAttempt = false, 0, 0
+	unstuck, stickyTimeout, attempt, quiet := r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound
+	r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound = false, 0, 0, false
 	if sticky == "" {
 		stickyTimeout = 0
 	}
 	in := roundInput{
 		Round: Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}),
-			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq, Attempt: attempt},
+			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq, Attempt: attempt, Quiet: quiet},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
 	if u != nil {
@@ -2400,7 +2433,8 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		r.log.Info("a message reached the inbox while the task closed the workflow: UNHANDLED_COMMAND")
 		events, sticky, stickyTimeout, closed, u = unhandled, "", 0, false, nil
 	}
-	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout = k, 0, nil, sticky, stickyTimeout
+	r.k, r.sinceRound, r.carry, r.lastSticky, r.lastStickyTimeout, r.bufferedUpTo = k, 0, nil, sticky, stickyTimeout, got.Buffered
+	clear(r.quiet) // what the run took is in the round now
 	r.apply(events, unstuck)
 	if attempt > 0 {
 		r.wtAttempt = attempt
@@ -2577,6 +2611,13 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
 			return inputs, errRunTimedOut
 		}
+		if needInput && len(inputs) > 0 && len(r.admitted) == 0 && !r.needsTask(r.carry) && !r.needsTask(inputs) {
+			// Options updates alone: the run waits on with them written.
+			if err := r.recordQuiet(inputs); err != nil {
+				return nil, err
+			}
+			inputs = nil
+		}
 		if (needInput && (len(inputs) > 0 || len(r.admitted) > 0)) || (r.inBackoff && r.skipDelay) {
 			return inputs, nil
 		}
@@ -2740,8 +2781,45 @@ func (r *run) inboxEvent(m InboxMessage) []*historypb.HistoryEvent {
 		return []*historypb.HistoryEvent{cancelRequestedEvent(m)}
 	case "child":
 		return r.childEvent(m)
+	case "options":
+		ev := optionsUpdatedEvent(m)
+		if r.inboxSeq > r.bufferedUpTo {
+			r.quiet[ev] = true // it came while the run had no workflow task
+		}
+		return []*historypb.HistoryEvent{ev}
 	}
 	return []*historypb.HistoryEvent{signalEvent(m)}
+}
+
+// optionsUpdatedEvent is the event of an options update (inboxEvent): the
+// WorkflowExecutionOptionsUpdated that a start which used the open run
+// with OnConflictOptions sent (startIn), at the time the run takes it, as
+// its signals.
+func optionsUpdatedEvent(m InboxMessage) *historypb.HistoryEvent {
+	ev := &historypb.HistoryEvent{}
+	if err := decodeInto(m.Event, ev); err != nil || ev.GetWorkflowExecutionOptionsUpdatedEventAttributes() == nil {
+		ev = newEvent(time.Now(), &historypb.WorkflowExecutionOptionsUpdatedEventAttributes{})
+		ev.WorkerMayIgnore = true
+	}
+	ev.EventTime = timestamppb.New(time.Now().UTC())
+	return ev
+}
+
+// needsTask reports whether inputs need a workflow task: all but the
+// options updates that came while the run had none (run.quiet), which a
+// Temporal server writes as they come, with no task
+// (UpdateWorkflowWithoutWorkflowTask).
+func (r *run) needsTask(inputs []*historypb.HistoryEvent) bool {
+	return slices.ContainsFunc(inputs, func(e *historypb.HistoryEvent) bool { return !r.quiet[e] })
+}
+
+// recordQuiet records options updates that came while the run had no
+// workflow task, which need none (needsTask), as a round of their events
+// alone: the run stays as sticky as it was.
+func (r *run) recordQuiet(inputs []*historypb.HistoryEvent) error {
+	r.stickyTimeout, r.quietRound = r.lastStickyTimeout, true
+	_, err := r.record(r.numbered(inputs, r.nextID), r.lastSticky, nil, nil, nil)
+	return err
 }
 
 // signalEvent is the event of a signal (inboxEvent).

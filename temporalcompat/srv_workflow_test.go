@@ -431,7 +431,6 @@ func TestSrvWorkflowStartWorkflowExecution_UseExisting_OnConflictOptions(t *test
 }
 
 func TestSrvWorkflowStartWorkflowExecution_UseExisting_OnConflictOptions_Dedup(t *testing.T) {
-	t.Skip("not supported: attach request ID (WorkflowExecutionOptionsUpdated)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 
@@ -566,7 +565,6 @@ func TestSrvWorkflowStartWorkflowExecution_UseExisting_OnConflictOptions_Dedup(t
 }
 
 func TestSrvWorkflowStartWorkflowExecution_UseExisting_OnConflictOptions_NoDedup(t *testing.T) {
-	t.Skip("not supported: attach request ID (WorkflowExecutionOptionsUpdated)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tv-tq")
 

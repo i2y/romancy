@@ -105,6 +105,8 @@ func (r *run) bufferedEvents(m InboxMessage, t *bufferTally) []*historypb.Histor
 		}
 		t.closing[m.Initiated] = true
 		return []*historypb.HistoryEvent{ev}
+	case "options":
+		return []*historypb.HistoryEvent{optionsUpdatedEvent(m)}
 	}
 	return []*historypb.HistoryEvent{signalEvent(m)}
 }

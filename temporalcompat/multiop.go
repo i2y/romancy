@@ -194,6 +194,11 @@ func (f *Frontend) updateWithStart(ctx context.Context, start *workflowservice.S
 		if res, err = f.startIn(tx, start, nil, nil, ""); err != nil {
 			return &startOpError{err}
 		}
+		if res.outcome != "" {
+			// As a Temporal server's startAndUpdateWorkflow: the update
+			// went to no run; the client tries both again.
+			return &startOpError{serviceerror.NewUnavailablef("Workflow was not started: %v", res.outcome)}
+		}
 		if sent, err = admitIn(tx, st, ns, res.runID, upd.GetRequest(), 0); err != nil {
 			return &updateOpError{err}
 		}

@@ -118,7 +118,6 @@ func TestSrvWorkflowBufferedEventsRateLimitBufferedEvents(t *testing.T) {
 }
 
 func TestSrvWorkflowBufferedEventsBufferedEvents(t *testing.T) {
-	t.Skip("not supported: attach request ID (WorkflowExecutionOptionsUpdated)")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "srv-tq", "srv-tq-2")
 

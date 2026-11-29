@@ -35,6 +35,13 @@ func SetWorkflowIDReuseMinimalInterval(f *Frontend, d time.Duration) func() {
 	return func() { f.reuseInterval.Store(old) }
 }
 
+// SetEnableRequestIdRefLinks changes Options.EnableRequestIdRefLinks, as a
+// Temporal server's dynamic config.
+func SetEnableRequestIdRefLinks(f *Frontend, on bool) func() {
+	old := f.requestIDRefLinks.Swap(on)
+	return func() { f.requestIDRefLinks.Store(old) }
+}
+
 // SetScheduleRecur makes the frontend's schedule instances recur after
 // after steps when their next wakeup is far, and after most steps in any
 // case.

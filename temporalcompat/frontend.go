@@ -151,6 +151,12 @@ type Options struct {
 	// as its cron schedule's next waits before its first task until the
 	// interval has passed since the run's execution time.
 	WorkflowIDReuseMinimalInterval time.Duration
+	// EnableRequestIdRefLinks makes the link of a start that a run took
+	// with OnConflictOptions.AttachRequestId a reference to its request ID
+	// (RequestIdRef, to the run's WorkflowExecutionOptionsUpdated event):
+	// a Temporal server's history.enableRequestIdRefLinks. Off, the link is
+	// to the run's started event.
+	EnableRequestIdRefLinks bool
 	// MaximumBufferedEventsBatch and MaximumBufferedEventsSizeInBytes bound
 	// what may wait for the next workflow task while a worker has the
 	// current one: 100 events, and 2 MiB of them (a Temporal server's
@@ -219,6 +225,9 @@ type Frontend struct {
 	// reuseInterval is Options.WorkflowIDReuseMinimalInterval, none when
 	// not positive; tests change it, as a Temporal server's dynamic config.
 	reuseInterval atomic.Int64
+	// requestIDRefLinks is Options.EnableRequestIdRefLinks; tests change
+	// it.
+	requestIDRefLinks atomic.Bool
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]
@@ -369,6 +378,7 @@ func New(app *romancy.App, opts Options) *Frontend {
 		queries: map[string]map[string]*bufferedQuery{}, schedTimers: map[string]*time.Timer{},
 	}
 	f.reuseInterval.Store(int64(opts.WorkflowIDReuseMinimalInterval))
+	f.requestIDRefLinks.Store(opts.EnableRequestIdRefLinks)
 	f.schedRecurAfter.Store(scheduleRecurAfter)
 	f.schedRecurMax.Store(scheduleRecurMax)
 	f.roundAct = romancy.DefineActivity("temporal_round", f.recordRound, romancy.WithRetryPolicy[roundInput, Round](kernelRetry))

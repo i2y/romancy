@@ -420,10 +420,7 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		return nil, err
 	}
 	s.f.started(res)
-	return &workflowservice.StartWorkflowExecutionResponse{
-		RunId: res.runID, Started: res.started, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-		Link: startedEventLink(s.f.opts.Namespace, req.GetWorkflowId(), res.runID),
-	}, nil
+	return s.f.startResponse(req, res), nil
 }
 
 func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *workflowservice.SignalWithStartWorkflowExecutionRequest) (*workflowservice.SignalWithStartWorkflowExecutionResponse, error) {
@@ -532,9 +529,53 @@ type sentMessage struct {
 }
 
 type startResult struct {
-	runID      string
-	started    bool   // a new run was created
+	runID string
+	// started: a new run was created, or the request is the one that
+	// created the run (a Temporal server's respondToRetriedRequest).
+	started    bool
 	terminated string // the run TERMINATE_EXISTING ended
+	// outcome is a Temporal server's StartOutcome when no run was created
+	// (startDeduped, startReused), status the run's status then, and
+	// attached tells that the run took the request ID with
+	// OnConflictOptions: the response links to it (requestIDRefLink).
+	outcome  string
+	status   string
+	attached bool
+}
+
+// A Temporal server's StartOutcome of a start that created no run.
+const (
+	startDeduped = "StartDeduped" // the current run took the request ID
+	startReused  = "StartReused"  // the conflict policy USE_EXISTING used the open run
+)
+
+// startResponse is the response of a start whose transaction gave res, as
+// a Temporal server's history StartWorkflowExecution makes it.
+func (f *Frontend) startResponse(req *workflowservice.StartWorkflowExecutionRequest, res startResult) *workflowservice.StartWorkflowExecutionResponse {
+	status := enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	if res.status != "" {
+		status = statusEnums[res.status]
+	}
+	link := startedEventLink(f.opts.Namespace, req.GetWorkflowId(), res.runID)
+	if res.attached {
+		link = f.requestIDRefLink(req.GetWorkflowId(), res.runID, req.GetRequestId())
+	}
+	return &workflowservice.StartWorkflowExecutionResponse{RunId: res.runID, Started: res.started, Status: status, Link: link}
+}
+
+// requestIDRefLink is a Temporal server's generateRequestIdRefLink: a
+// reference to the request ID a run took with OnConflictOptions, when
+// Options.EnableRequestIdRefLinks is on, else the run's started event.
+func (f *Frontend) requestIDRefLink(wfID, runID, requestID string) *commonpb.Link {
+	if !f.requestIDRefLinks.Load() {
+		return startedEventLink(f.opts.Namespace, wfID, runID)
+	}
+	return &commonpb.Link{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{
+		Namespace: f.opts.Namespace, WorkflowId: wfID, RunId: runID,
+		Reference: &commonpb.Link_WorkflowEvent_RequestIdRef{RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
+			RequestId: requestID, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+		}},
+	}}}
 }
 
 // terminatedByStart is the open run a start would terminate under its
@@ -566,10 +607,11 @@ func (f *Frontend) started(res startResult) {
 
 // startIn starts a run in tx under the workflow ID's policies: the
 // conflict policy when a run is open, the reuse policy when the last one
-// closed. A repeated request (the same request ID) gets the run it started,
-// unless it is a SignalWithStart (sig) that restarts the run. A child's
-// start (link) records its parent and root in event 1. sched is the
-// instance of the schedule that starts the chain, if one does.
+// closed. A repeated request (a request ID the current run took, open or
+// closed) gets that run, unless it is a SignalWithStart (sig) that
+// restarts the run. A child's start (link) records its parent and root in
+// event 1. sched is the instance of the schedule that starts the chain, if
+// one does.
 func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, sig *InboxMessage, link *childLink, sched string) (startResult, error) {
 	ns, wfID := f.opts.Namespace, req.GetWorkflowId()
 	if wfID == "" || req.GetTaskQueue().GetName() == "" || req.GetWorkflowType().GetName() == "" {
@@ -584,16 +626,22 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	runID := uuid.NewString()
 	var res startResult
 	if rec != nil {
-		if rec.Open {
-			// A repeated SignalWithStart that restarts the run starts it
-			// again, as on a Temporal server (startAndSignalWorkflow).
-			if sig == nil && req.GetRequestId() != "" && rec.RequestID == req.GetRequestId() {
-				return startResult{runID: rec.RunID, started: true}, nil
+		// As a Temporal server's handleConflict, before the policies. A
+		// repeated SignalWithStart that restarts the run starts it again
+		// (startAndSignalWorkflow).
+		if sig == nil && req.GetRequestId() != "" {
+			if rec.RequestID == req.GetRequestId() {
+				return startResult{runID: rec.RunID, started: true, outcome: startDeduped, status: rec.Status}, nil
 			}
+			if slices.Contains(rec.Attached, req.GetRequestId()) {
+				return startResult{runID: rec.RunID, outcome: startDeduped, status: rec.Status, attached: true}, nil
+			}
+		}
+		if rec.Open {
 			terminate := false
 			switch req.GetWorkflowIdConflictPolicy() {
 			case enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING:
-				return startResult{runID: rec.RunID}, nil
+				return f.useExisting(tx, req, rec, version)
 			case enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING:
 				terminate = true
 			default:
@@ -653,6 +701,48 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	}
 	f.log.Info("execution started", "wf", wfID, "type", req.GetWorkflowType().GetName(), "run", runID)
 	res.runID, res.started = runID, true
+	return res, nil
+}
+
+// useExisting is a start that the conflict policy USE_EXISTING gives the
+// open run of rec, as a Temporal server's
+// handleUseExistingWorkflowOnConflictOptions: with OnConflictOptions, the
+// run gets a WorkflowExecutionOptionsUpdated event, with the request ID,
+// the completion callbacks and the links the options attach; with
+// AttachRequestId, a repeated request is deduplicated (startIn) and the
+// response links to the request ID.
+func (f *Frontend) useExisting(tx context.Context, req *workflowservice.StartWorkflowExecutionRequest, rec *wfRecord, version int64) (startResult, error) {
+	res := startResult{runID: rec.RunID, outcome: startReused, status: statusRunning}
+	o := req.GetOnConflictOptions()
+	if o == nil {
+		return res, nil
+	}
+	attrs := &historypb.WorkflowExecutionOptionsUpdatedEventAttributes{}
+	if o.GetAttachRequestId() {
+		attrs.AttachedRequestId = req.GetRequestId()
+		res.attached = true
+	}
+	if o.GetAttachCompletionCallbacks() {
+		attrs.AttachedCompletionCallbacks = req.GetCompletionCallbacks()
+	}
+	ev := newEvent(time.Now(), attrs)
+	if o.GetAttachLinks() {
+		ev.Links = req.GetLinks()
+	}
+	ev.WorkerMayIgnore = true
+	st := f.app.Storage()
+	id, data, err := publishInbox(tx, st, rec.RunID, InboxMessage{Kind: "options", Event: pj(ev)})
+	if err != nil {
+		return startResult{}, err
+	}
+	if res.attached && !slices.Contains(rec.Attached, attrs.AttachedRequestId) {
+		rec.Attached = append(rec.Attached, attrs.AttachedRequestId)
+	}
+	rec.Options = id
+	if err := writeRecord(tx, st, wfPath(rec.Namespace, rec.WorkflowID), rec, version); err != nil {
+		return startResult{}, err
+	}
+	afterCommit(tx, st, func(ctx context.Context) { f.wakeRun(ctx, rec.RunID, id, data) })
 	return res, nil
 }
 
@@ -1097,6 +1187,9 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 	if v.in.RequestID != "" {
 		ext.RequestIdInfos[v.in.RequestID] = &workflowpb.RequestIdInfo{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EventId: 1}
 	}
+	if err := s.f.attachedRequestIDs(ctx, v, events, ext.RequestIdInfos); err != nil {
+		return nil, err
+	}
 	if v.closed != nil {
 		info.Status = closeStatus(v.closed.EventType)
 		info.CloseTime = v.closed.EventTime
@@ -1166,6 +1259,31 @@ type execView struct {
 	attempts map[int64]*activityAttempts
 	// resetRunID is the run that the last reset of this run created.
 	resetRunID string
+}
+
+// attachedRequestIDs adds to infos the request IDs that the run of v took
+// with OnConflictOptions, as a Temporal server's execution state has them:
+// at their WorkflowExecutionOptionsUpdated event in events, or buffered
+// while the event waits for the run's next workflow task.
+func (f *Frontend) attachedRequestIDs(ctx context.Context, v *execView, events []*historypb.HistoryEvent, infos map[string]*workflowpb.RequestIdInfo) error {
+	for _, e := range events {
+		if id := e.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetAttachedRequestId(); id != "" {
+			infos[id] = &workflowpb.RequestIdInfo{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, EventId: e.GetEventId()}
+		}
+	}
+	if v.closed != nil {
+		return nil
+	}
+	rec, err := readRecord[wfRecord](ctx, f.app.Storage(), wfPath(f.opts.Namespace, v.in.WorkflowID))
+	if err != nil || rec == nil || rec.RunID != v.in.RunID {
+		return err
+	}
+	for _, id := range rec.Attached {
+		if infos[id] == nil {
+			infos[id] = &workflowpb.RequestIdInfo{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, Buffered: true}
+		}
+	}
+	return nil
 }
 
 // currentRun is the run ID of a workflow ID's current run.

@@ -155,6 +155,9 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	case *historypb.WorkflowExecutionUpdateCompletedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED
 		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{WorkflowExecutionUpdateCompletedEventAttributes: a}
+	case *historypb.WorkflowExecutionOptionsUpdatedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionOptionsUpdatedEventAttributes{WorkflowExecutionOptionsUpdatedEventAttributes: a}
 	default:
 		panic(fmt.Sprintf("newEvent: unsupported attributes %T", attrs))
 	}

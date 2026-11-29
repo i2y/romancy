@@ -259,11 +259,11 @@ func (r *run) withInputs(task, inputs []*historypb.HistoryEvent) []*historypb.Hi
 
 // idleRound is a terminate's round while the run waits with no workflow
 // task in flight: the inputs it carries, which a Temporal server wrote as
-// they came, and the task the first of them scheduled, unless the run
-// waits for its first task's backoff.
+// they came, and the task the first of them that needs one scheduled,
+// unless the run waits for its first task's backoff.
 func (r *run) idleRound(inputs []*historypb.HistoryEvent) []*historypb.HistoryEvent {
 	evs := r.numbered(append(slices.Clone(r.carry), inputs...), r.nextID)
-	if len(evs) == 0 || r.inBackoff {
+	if len(evs) == 0 || r.inBackoff || (!r.needsTask(r.carry) && !r.needsTask(inputs)) {
 		return evs
 	}
 	tq, _ := r.nextTaskQueue()

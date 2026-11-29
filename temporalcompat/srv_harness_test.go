@@ -666,8 +666,13 @@ func (s *srvSuite) TaskQueue() string        { return s.taskQueue }
 // server's dynamic config. A setting with no such counterpart is left as it
 // is: tests that rely on one are skipped before they get here.
 func (s *srvSuite) OverrideDynamicConfig(setting srvDynamicConfigSetting, value any) func() {
-	if setting.name == dynamicconfig.WorkflowIdReuseMinimalInterval.name {
+	switch setting.name {
+	case dynamicconfig.WorkflowIdReuseMinimalInterval.name:
 		return temporalcompat.SetWorkflowIDReuseMinimalInterval(s.env.frontend, srvDuration(s.t, value))
+	case dynamicconfig.EnableRequestIdRefLinks.name:
+		on, ok := value.(bool)
+		require.True(s.t, ok, "EnableRequestIdRefLinks takes a bool")
+		return temporalcompat.SetEnableRequestIdRefLinks(s.env.frontend, on)
 	}
 	return func() {}
 }
