@@ -122,14 +122,16 @@ func TestSupervisor_PermanentRestartsOnCompletion(t *testing.T) {
 	for time.Now().Before(deadline) {
 		inst, err := app.Storage().GetInstance(ctx, supID)
 		require.NoError(t, err)
-		if inst != nil && inst.Status == storage.StatusFailed {
-			assert.True(t, sawG2, "should have restarted at least once before failing")
-			return
-		}
+		// g2 is read after the supervisor's status, before acting on it:
+		// all the restarts can happen between two polls, and g2's row stays.
 		g2, err := app.Storage().GetInstance(ctx, supID+":a:g2")
 		require.NoError(t, err)
 		if g2 != nil {
 			sawG2 = true
+		}
+		if inst != nil && inst.Status == storage.StatusFailed {
+			assert.True(t, sawG2, "should have restarted at least once before failing")
+			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
