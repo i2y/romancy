@@ -205,8 +205,10 @@ var srvCommon = srvCommonShim{}
 
 type srvCommonShim struct{}
 
+// IsContextDeadlineExceededErr is the server's common.IsContextDeadlineExceededErr.
 func (srvCommonShim) IsContextDeadlineExceededErr(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+	var deadlineExceeded *serviceerror.DeadlineExceeded
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &deadlineExceeded)
 }
 
 var protoutils = srvProtoutilsShim{}

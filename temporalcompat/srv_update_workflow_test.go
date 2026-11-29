@@ -3268,7 +3268,6 @@ func TestSrvUpdateWorkflowSpeculativeWorkflowTask_WorkerSkippedProcessing_Reject
 }
 
 func TestSrvUpdateWorkflowSpeculativeWorkflowTask_QueryFailureClearsWFContext(t *testing.T) {
-	t.Skip("temporalcompat: concurrent queries do not fill a query buffer or clear the workflow context")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
