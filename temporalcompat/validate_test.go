@@ -3,6 +3,7 @@ package temporalcompat_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -407,4 +408,45 @@ func TestCancelTwice(t *testing.T) {
 	if len(kinds) != len(want) || kinds[0] != want[0] || kinds[1] != want[1] {
 		t.Fatalf("cancel and signal events %v, want %v", kinds, want)
 	}
+}
+
+// TestResetStickyTaskQueueRefusals checks what ResetStickyTaskQueue answers
+// for an execution that does not exist or has closed, as a Temporal
+// server's history service does.
+func TestResetStickyTaskQueueRefusals(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	ws := e.client.WorkflowService()
+	ctx, cancel := rpcCtx(30 * time.Second)
+	defer cancel()
+	reset := func(wfID, runID string) error {
+		_, err := ws.ResetStickyTaskQueue(ctx, &workflowservice.ResetStickyTaskQueueRequest{
+			Namespace: temporalcompat.Namespace,
+			Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID},
+		})
+		return err
+	}
+	check := func(what string, err error, want string) {
+		t.Helper()
+		var nf *serviceerror.NotFound
+		if !errors.As(err, &nf) || nf.Error() != want {
+			t.Fatalf("%s: %v (%T), want NotFound %q", what, err, err, want)
+		}
+	}
+	check("no such workflow", reset("sticky-none", ""), `workflow not found for ID: sticky-none`)
+	missing := uuid.NewString()
+	check("no such run", reset("sticky-none", missing), fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", "sticky-none", missing))
+
+	started, err := ws.StartWorkflowExecution(ctx, startRequest("sticky-closed"))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := reset("sticky-closed", ""); err != nil {
+		t.Fatalf("reset an open run: %v", err)
+	}
+	if err := e.client.TerminateWorkflow(ctx, "sticky-closed", "", "done"); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	check("closed, current run", reset("sticky-closed", ""), "workflow execution already completed")
+	check("closed, by run ID", reset("sticky-closed", started.GetRunId()), "workflow execution already completed")
 }

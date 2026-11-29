@@ -343,14 +343,32 @@ func (s *service) ShutdownWorker(_ context.Context, req *workflowservice.Shutdow
 	return &workflowservice.ShutdownWorkerResponse{}, nil
 }
 
-func (s *service) ResetStickyTaskQueue(_ context.Context, req *workflowservice.ResetStickyTaskQueueRequest) (*workflowservice.ResetStickyTaskQueueResponse, error) {
+func (s *service) ResetStickyTaskQueue(ctx context.Context, req *workflowservice.ResetStickyTaskQueueRequest) (*workflowservice.ResetStickyTaskQueueResponse, error) {
 	if err := validateExecution(req.GetExecution()); err != nil {
 		return nil, err
 	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	s.f.forgetSticky(req.GetExecution().GetRunId())
+	// As a Temporal server's history service (resetstickytaskqueue.Invoke):
+	// the run, the current one when the request names none, must be open.
+	wfID, runID := req.GetExecution().GetWorkflowId(), req.GetExecution().GetRunId()
+	if runID == "" {
+		var err error
+		if runID, err = s.f.currentRun(ctx, wfID); err != nil {
+			return nil, err
+		}
+	}
+	rr, err := readRecord[runRecord](ctx, s.f.app.Storage(), runPath(s.f.opts.Namespace, runID))
+	switch {
+	case err != nil:
+		return nil, err
+	case rr == nil || rr.WorkflowID != wfID:
+		return nil, errWorkflowNotFound(wfID, runID)
+	case rr.Status != statusRunning:
+		return nil, serviceerror.NewNotFound(msgWorkflowCompleted)
+	}
+	s.f.forgetSticky(runID)
 	return &workflowservice.ResetStickyTaskQueueResponse{}, nil
 }
 
