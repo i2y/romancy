@@ -218,6 +218,10 @@ func TestStartChildReplayStartsExactlyOneChild(t *testing.T) {
 	parentID, err := StartWorkflow(ctx, app, parent, "x")
 	require.NoError(t, err)
 	require.True(t, waitForStatus(t, ctx, app, parentID, storage.StatusWaitingForMessage, 5*time.Second))
+	// The parent waits as soon as it has started the child, which may not have
+	// subscribed yet: a broadcast subscription misses what was published before.
+	childID := waitForOnlyInstanceOf(t, app, child.Name())
+	require.True(t, waitForStatus(t, ctx, app, childID, storage.StatusWaitingForMessage, 5*time.Second))
 	_, err = StartWorkflow(ctx, app, sender, "x")
 	require.NoError(t, err)
 	require.Equal(t, "child:released", childTestOutput(t, requireCompleted(t, app, parentID)))
@@ -323,6 +327,8 @@ func TestParentCancelledCancelsLinkedChildButNotDetached(t *testing.T) {
 		parentID, err := StartWorkflow(ctx, app, parent, "x")
 		require.NoError(t, err)
 		require.True(t, waitForStatus(t, ctx, app, parentID, storage.StatusWaitingForMessage, 5*time.Second))
+		// The child must have subscribed before the sender publishes.
+		require.True(t, waitForStatus(t, ctx, app, childID, storage.StatusWaitingForMessage, 5*time.Second))
 		require.NoError(t, CancelWorkflow(ctx, app, parentID, "test cancel"))
 		time.Sleep(150 * time.Millisecond)
 		inst, err := app.Storage().GetInstance(ctx, childID)
@@ -333,6 +339,23 @@ func TestParentCancelledCancelsLinkedChildButNotDetached(t *testing.T) {
 		require.NoError(t, err)
 		requireCompleted(t, app, childID)
 	})
+}
+
+// waitForOnlyInstanceOf returns the ID of the one instance of a workflow,
+// once it exists.
+func waitForOnlyInstanceOf(t *testing.T, app *App, workflowName string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		list, err := app.Storage().ListInstances(context.Background(), storage.ListInstancesOptions{WorkflowNameFilter: workflowName, Limit: 20})
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(list.Instances), 1, "more than one instance of %s", workflowName)
+		if len(list.Instances) == 1 {
+			return list.Instances[0].InstanceID
+		}
+		require.True(t, time.Now().Before(deadline), "no instance of %s", workflowName)
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func blockingChildWorkflow(channel string) *WorkflowFunc[string, string] {
