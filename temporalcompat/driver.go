@@ -1060,6 +1060,9 @@ func (r *run) workflowTask() (err error) {
 			r.heldTransfers = true
 		} else {
 			out, err := r.transfers()
+			if err == nil {
+				err = r.checkLate(b, out)
+			}
 			if err != nil {
 				return err
 			}
@@ -2939,12 +2942,16 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 			// The change scheduled no task: the outcomes come now, and the
 			// task they need after them.
 			transfers = false
+			from := len(inputs)
 			out, err := r.transfers()
 			if err != nil {
 				return inputs, err
 			}
 			if len(out) > 0 {
 				inputs = append(inputs, out...)
+				if err := r.checkIdle(inputs, from); err != nil {
+					return inputs, err
+				}
 				continue
 			}
 		}

@@ -529,7 +529,8 @@ func (f *Frontend) resetReaches(tx context.Context, ns, from, to string) (bool, 
 // --- the run's side ---------------------------------------------------------
 
 // transfers carries out the initiated events whose outcome the run has not
-// taken, in event order, and returns the outcomes.
+// taken, in event order, and returns the outcomes: each a change of its own
+// (madeHere), as each is a transfer task's on a Temporal server.
 func (r *run) transfers() ([]*historypb.HistoryEvent, error) {
 	var ids []int64
 	for id, c := range r.children {
@@ -553,7 +554,7 @@ func (r *run) transfers() ([]*historypb.HistoryEvent, error) {
 			return nil, err
 		}
 		if ev != nil {
-			out = append(out, ev)
+			out = append(out, r.madeHere([]*historypb.HistoryEvent{ev})...)
 		}
 	}
 	return out, nil

@@ -117,16 +117,19 @@ changes a run checks them, and so does every change the run's driver makes:
 - a workflow task's start, completion, failure and timeouts;
 - an activity task's start;
 - a timer that fires, an activity that times out, a child's close, and a
-  signal or cancel request from another workflow.
+  signal or cancel request from another workflow;
+- the outcome of a command that reaches another execution: a child's start,
+  or the record of a signal or cancel request the run sent. As on the
+  server, a child started before its record broke a limit is still reached
+  by the parent close policy.
 
 Some checks are missing:
 
 - Inputs that arrive while a worker has the workflow task are not checked.
   The server buffers them and their check counts nothing new; only the
-  started event's bytes could make the check fail.
-- The outcomes of commands that reach other executions are not checked.
-  These are a child's start, and a signal or cancel request the run sent;
-  the server writes each in its own change.
+  started event's bytes could make the check fail. This includes the
+  outcomes of a task's commands when the next task started in the
+  completion's response.
 - Inputs that the driver takes at its first look after a restart are not
   checked.
 
