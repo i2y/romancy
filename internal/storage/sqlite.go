@@ -127,25 +127,6 @@ func (s *SQLiteStorage) getConn(ctx context.Context) Executor {
 
 // --- Transaction Manager ---
 
-// sqliteBusy is SQLITE_BUSY (5), the primary code of SQLITE_BUSY_SNAPSHOT
-// (517) and the other extended busy codes.
-const sqliteBusy = 5
-
-// IsWriteConflict reports whether err is SQLite's SQLITE_BUSY or one of its
-// extended codes: the transaction lost the race for the write lock.
-//
-// A deferred transaction that reads before it writes, such as an activity
-// whose body reads first (FSRead, a query through ctx.Session()), holds a
-// read snapshot when it first writes. In WAL mode that write fails at once,
-// without the busy timeout: with SQLITE_BUSY while another connection holds
-// the write lock, and with SQLITE_BUSY_SNAPSHOT once another connection has
-// committed since the snapshot. Waiting inside the transaction cannot help;
-// it can only be rolled back and run again from the start.
-func IsWriteConflict(err error) bool {
-	var sqErr *sqlite3.Error
-	return errors.As(err, &sqErr) && sqErr.Code()&0xff == sqliteBusy
-}
-
 // BeginTransaction starts a new transaction.
 func (s *SQLiteStorage) BeginTransaction(ctx context.Context) (context.Context, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1938,13 +1919,15 @@ func (s *SQLiteStorage) DeliverChannelMessage(ctx context.Context, instanceID st
 	return s.ClearChannelWaitingState(ctx, instanceID, message.Channel)
 }
 
-// DeliverChannelMessageWithLock delivers a message using Lock-First pattern.
-// Returns nil result if lock could not be acquired (another worker will handle it).
+// DeliverChannelMessageWithLock delivers to a waiting subscriber the oldest
+// message it may receive now (nextDelivery), using the Lock-First pattern.
+// Returns nil result if lock could not be acquired (another worker will
+// handle it) or there is nothing to deliver.
 func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 	ctx context.Context,
 	instanceID string,
 	channelName string,
-	message *ChannelMessage,
+	trigger *ChannelMessage,
 	workerID string,
 	lockTimeoutSec int,
 ) (*ChannelDeliveryResult, error) {
@@ -1957,7 +1940,7 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, message, workerID, lockTimeoutSec)
+		res, err := s.DeliverChannelMessageWithLock(txCtx, instanceID, channelName, trigger, workerID, lockTimeoutSec)
 		if err != nil || res == nil {
 			_ = s.RollbackTransaction(txCtx)
 			return res, err
@@ -1990,17 +1973,17 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 		return nil, fmt.Errorf("failed to get workflow info: %w", err)
 	}
 
-	// Get the activity ID and mode from the subscription (stored when Receive was called)
-	var historyActivityID, subscriptionMode string
+	// Get the activity ID from the subscription (stored when Receive was called)
+	var historyActivityID string
 	err = conn.QueryRowContext(ctx, `
-		SELECT COALESCE(activity_id, ''), mode FROM channel_subscriptions
+		SELECT COALESCE(activity_id, '') FROM channel_subscriptions
 		WHERE instance_id = ? AND channel = ?
-	`, instanceID, channelName).Scan(&historyActivityID, &subscriptionMode)
+	`, instanceID, channelName).Scan(&historyActivityID)
 	if err != nil && err != sql.ErrNoRows {
 		_ = s.ReleaseLock(ctx, instanceID, workerID)
 		return nil, fmt.Errorf("failed to get subscription info: %w", err)
 	}
-	// Only a subscriber that is waiting on this channel takes the message:
+	// Only a subscriber that is waiting on this channel takes a message:
 	// the history slot it fills is that wait's activity id. Anyone else —
 	// resumed in the meantime, terminated, never waiting — leaves the message
 	// pending for its next Receive instead of having it recorded where no
@@ -2010,22 +1993,26 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 		return nil, nil
 	}
 
-	// For competing mode, claim the message for this instance first so other
-	// competing subscribers cannot also consume it (exactly-once).
-	if subscriptionMode == string(ChannelModeCompeting) {
-		claimed, err := s.ClaimChannelMessage(ctx, message.ID, instanceID)
-		if err != nil {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, fmt.Errorf("failed to claim message: %w", err)
-		}
-		if !claimed {
-			_ = s.ReleaseLock(ctx, instanceID, workerID)
-			return nil, nil
-		}
+	// The message to deliver is the oldest the wait may take now, not the
+	// trigger (nextDelivery). A competing one is claimed for this instance
+	// first so other competing subscribers cannot also consume it.
+	subs, err := waitSubscriptions(ctx, conn, s.driver, instanceID, historyActivityID)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, fmt.Errorf("failed to get the wait's subscriptions: %w", err)
+	}
+	message, mode, err := nextDelivery(ctx, s, instanceID, subs)
+	if err != nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, err
+	}
+	if message == nil {
+		_ = s.ReleaseLock(ctx, instanceID, workerID)
+		return nil, nil
 	}
 
 	// Step 3: Record message in history using the correct activity ID
-	wrappedJSON := ReceivedMessageRecord(channelName, message)
+	wrappedJSON := ReceivedMessageRecord(message.Channel, message)
 
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO workflow_history (instance_id, activity_id, event_type, event_data, data_type)
@@ -2038,7 +2025,7 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 
 	// Competing mode consumes the message: delete it (cascading the claim)
 	// once history is durable so it cannot be delivered again.
-	if subscriptionMode == string(ChannelModeCompeting) {
+	if mode == ChannelModeCompeting {
 		if _, err := conn.ExecContext(ctx, `DELETE FROM channel_message_claims WHERE message_id = (SELECT message_id FROM channel_messages WHERE id = ?)`, message.ID); err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to delete consumed claim: %w", err)
@@ -2051,13 +2038,13 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 
 	// Step 3.5: Update delivery cursor for broadcast mode
 	// This prevents duplicate message delivery when workflow resumes
-	if subscriptionMode == string(ChannelModeBroadcast) {
+	if mode == ChannelModeBroadcast {
 		_, err = conn.ExecContext(ctx, `
 			INSERT INTO channel_delivery_cursors (instance_id, channel, last_delivered_id)
 			VALUES (?, ?, ?)
 			ON CONFLICT (instance_id, channel)
 			DO UPDATE SET last_delivered_id = excluded.last_delivered_id, updated_at = datetime('now')
-		`, instanceID, channelName, message.ID)
+		`, instanceID, message.Channel, message.ID)
 		if err != nil {
 			_ = s.ReleaseLock(ctx, instanceID, workerID)
 			return nil, fmt.Errorf("failed to update delivery cursor: %w", err)
@@ -2089,6 +2076,8 @@ func (s *SQLiteStorage) DeliverChannelMessageWithLock(
 		InstanceID:   instanceID,
 		WorkflowName: workflowName,
 		ActivityID:   historyActivityID,
+		Channel:      message.Channel,
+		MessageID:    message.ID,
 	}, nil
 }
 
@@ -2410,66 +2399,12 @@ func (s *SQLiteStorage) UnmonitorActor(ctx context.Context, watcherInstanceID, t
 	return err
 }
 
+// EmitActorDownForTerminated sends the DOWNs of terminated targets. SQLite
+// takes no channel insert lock (channel_lock.go), and each batch reads
+// before it writes, so it begins IMMEDIATE (see beginImmediate).
 func (s *SQLiteStorage) EmitActorDownForTerminated(ctx context.Context) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
-		SELECT m.id, m.target_instance_id, m.channel, w.status
-		FROM actor_monitors m
-		JOIN workflow_instances w ON w.instance_id = m.target_instance_id
-		WHERE w.status IN `+terminalStatusList)
-	if err != nil {
-		return 0, err
-	}
-	type monitorRow struct {
-		id       int64
-		targetID string
-		channel  string
-		status   string
-	}
-	var monitors []monitorRow
-	for rows.Next() {
-		var m monitorRow
-		if err := rows.Scan(&m.id, &m.targetID, &m.channel, &m.status); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		monitors = append(monitors, m)
-	}
-	_ = rows.Close()
-
-	emitted := 0
-	for _, m := range monitors {
-		// Consume the monitor first: of two overlapping sweeps only the one
-		// whose delete takes the row emits the DOWN.
-		res, err := tx.ExecContext(ctx, `DELETE FROM actor_monitors WHERE id = ?`, m.id)
-		if err != nil {
-			return 0, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return 0, err
-		} else if n == 0 {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel, data, message_id, data_type)
-			VALUES (?, ?, ?, 'json')
-		`, m.channel, downPayload(m.targetID, m.status), "down-"+uuid.New().String()); err != nil {
-			return 0, err
-		}
-		emitted++
-	}
-	// A terminated actor's names are freed whether or not anyone monitored it.
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM actor_names WHERE instance_id IN (
-			SELECT instance_id FROM workflow_instances WHERE status IN `+terminalStatusList+`)`); err != nil {
-		return 0, err
-	}
-	return emitted, tx.Commit()
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.immediate.BeginTx(ctx, nil) }
+	return emitActorDown(ctx, s.driver, s.db, begin, noChannelLock)
 }
 
 // ========================================

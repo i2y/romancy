@@ -342,11 +342,18 @@ type CompensationManager interface {
 type ChannelManager interface {
 	// PublishToChannel publishes a message to a channel.
 	// For direct messages, use dynamic channel names (e.g., "channel:instance_id").
+	//
+	// The insert takes the channel's insert lock and holds it until its
+	// transaction ends, so the ids of one channel commit in id order
+	// (SEMANTICS §3, channel_lock.go). Inside a transaction, other publishers
+	// to the channel wait for its commit; outside one, the publish runs in a
+	// short transaction of its own.
 	PublishToChannel(ctx context.Context, channelName string, dataJSON []byte, metadata []byte) (int64, error)
 
 	// PublishBinaryToChannel publishes a message whose data is bytes: a
 	// binary message (data_type 'binary', the bytes in data_binary), which
-	// every runtime receives as its byte type (SEMANTICS §3).
+	// every runtime receives as its byte type (SEMANTICS §3). It takes the
+	// channel's insert lock as PublishToChannel does.
 	PublishBinaryToChannel(ctx context.Context, channelName string, data []byte, metadata []byte) (int64, error)
 
 	// SubscribeToChannel subscribes an instance to a channel. A broadcast
@@ -431,19 +438,29 @@ type ChannelManager interface {
 	// DeliverChannelMessage delivers a message to a waiting subscriber (records in history).
 	DeliverChannelMessage(ctx context.Context, instanceID string, message *ChannelMessage) error
 
-	// DeliverChannelMessageWithLock delivers a message using Lock-First pattern.
-	// This is used for load balancing in multi-worker environments:
+	// DeliverChannelMessageWithLock delivers a message to instanceID while it
+	// waits on channelName, using the Lock-First pattern. This is used for
+	// load balancing in multi-worker environments:
 	// 1. Try to acquire lock on the target instance
 	// 2. If lock fails, return (nil, nil) - another worker will handle it
-	// 3. Record message in history
-	// 4. Update status to 'running'
-	// 5. Release lock
-	// Returns the delivery info if successful, nil if lock was not acquired.
+	// 3. Pick the oldest message the instance may receive now on the
+	//    channels its wait is on (a WaitEvent waits on two): the first
+	//    after its cursor (broadcast, direct), or the first it can claim
+	//    (competing)
+	// 4. Record that message in history
+	// 5. Update status to 'running'
+	// 6. Release lock
+	// trigger is the message whose publish prompted the delivery. It is not
+	// necessarily the one delivered: the wakes of two publishes run in
+	// either order, and delivering the later message first would move the
+	// cursor past the earlier one. Returns the delivery info if successful,
+	// nil if the lock was not acquired, the instance does not wait on
+	// channelName, or there is nothing to deliver.
 	DeliverChannelMessageWithLock(
 		ctx context.Context,
 		instanceID string,
 		channelName string,
-		message *ChannelMessage,
+		trigger *ChannelMessage,
 		workerID string,
 		lockTimeoutSec int,
 	) (*ChannelDeliveryResult, error)
@@ -507,10 +524,12 @@ type ActorRegistryManager interface {
 	UnmonitorActor(ctx context.Context, watcherInstanceID, targetInstanceID string) error
 
 	// EmitActorDownForTerminated publishes a DOWN message to each monitor's
-	// channel for every target already in a terminal status, then removes the
-	// monitor rows and the target's actor_names bindings — all in one
-	// transaction so it is safe to run repeatedly (leader sweep).
-	// Returns the number of DOWN notifications emitted.
+	// channel for every target already in a terminal status. The transaction
+	// that publishes a DOWN also removes its monitor row and the target's
+	// actor_names bindings (up to 100 monitors per transaction, oldest
+	// first); the bindings of terminated instances nobody monitored are
+	// removed after. It is safe to run repeatedly, and overlapping (leader
+	// sweep). Returns the number of DOWN notifications emitted.
 	EmitActorDownForTerminated(ctx context.Context) (int, error)
 }
 

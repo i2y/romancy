@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	mysql "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/i2y/romancy/hooks"
 	"github.com/i2y/romancy/internal/replay"
 	"github.com/i2y/romancy/internal/storage"
@@ -428,6 +431,57 @@ func TestActivityRunsAgainAfterSQLiteWriteConflict(t *testing.T) {
 				if obj, err := app.Storage().FSGet(ctx, "/actor/"+id+"/state"); err != nil || obj == nil {
 					t.Fatalf("body write not committed: %v", err)
 				}
+			}
+		})
+	}
+}
+
+// On PostgreSQL and MySQL, the database aborts one of two transactions that
+// deadlock, as two attempts that publish to two channels in opposite orders
+// do (each publish holds its channel's insert lock until commit). An attempt
+// that is the victim runs again in a new transaction, and the restart is not
+// a retry: the policy here allows none.
+func TestActivityRunsAgainAfterDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"postgres", &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}},
+		{"mysql", &mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock; try restarting transaction"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, cleanup := replayTestApp(t)
+			defer cleanup()
+			ctx := context.Background()
+
+			var runs atomic.Int32
+			act := DefineActivity("deadlock_victim_"+tc.name,
+				func(context.Context, struct{}) (int32, error) {
+					if n := runs.Add(1); n > 1 {
+						return n, nil
+					}
+					return 0, fmt.Errorf("publish: %w", tc.err)
+				},
+				WithRetryPolicy[struct{}, int32](retry.NoRetry()))
+			wf := DefineWorkflow("deadlock_victim_wf_"+tc.name,
+				func(wctx *WorkflowContext, _ struct{}) (int32, error) {
+					return act.Execute(wctx, struct{}{})
+				})
+			RegisterWorkflow(app, wf)
+
+			id, err := StartWorkflow(ctx, app, wf, struct{}{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if inst := waitForTerminalInstance(t, app, id); inst.Status != storage.StatusCompleted {
+				t.Fatalf("instance = %s; want completed", inst.Status)
+			}
+			result, err := GetWorkflowResult[int32](ctx, app, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := runs.Load(); n != 2 || result.Output != 2 {
+				t.Fatalf("output %d after %d runs; want 2 after 2", result.Output, n)
 			}
 		})
 	}

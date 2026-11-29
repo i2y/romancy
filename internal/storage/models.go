@@ -231,6 +231,10 @@ type ChannelDeliveryResult struct {
 	InstanceID   string `json:"instance_id"`
 	WorkflowName string `json:"workflow_name"`
 	ActivityID   string `json:"activity_id"`
+	// Channel and MessageID name the message delivered: the oldest one the
+	// instance could receive, not necessarily the one whose publish woke it.
+	Channel   string `json:"channel"`
+	MessageID int64  `json:"message_id"`
 }
 
 // ========================================

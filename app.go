@@ -468,14 +468,15 @@ func (a *App) deliverToWaitingSubscriber(ctx context.Context, instanceID, channe
 	go func() {
 		defer a.messageSem.Release(1)
 
+		// A check without the lock, to skip the delivery when nothing is
+		// pending; under the lock the delivery picks the message itself.
 		messages, err := a.storage.GetPendingChannelMessagesForInstance(ctx, instanceID, channelName)
 		if err != nil || len(messages) == 0 {
 			return
 		}
 
-		msg := messages[0]
 		result, err := a.storage.DeliverChannelMessageWithLock(
-			ctx, instanceID, channelName, msg,
+			ctx, instanceID, channelName, messages[0],
 			storage.NewLockIdentity(a.config.workerID), int(a.config.staleLockTimeout.Seconds()))
 		if err != nil {
 			slog.Debug("failed to deliver message from notify", "instance_id", instanceID, "error", err)
@@ -483,7 +484,7 @@ func (a *App) deliverToWaitingSubscriber(ctx context.Context, instanceID, channe
 		}
 		if result != nil {
 			slog.Debug("delivered message from notify",
-				"instance_id", instanceID, "channel", channelName, "message_id", msg.ID)
+				"instance_id", instanceID, "channel", result.Channel, "message_id", result.MessageID)
 		}
 	}()
 }
@@ -1818,7 +1819,9 @@ func cloudEventChannelMessage(event *CloudEvent) (payload messagePayload, metada
 	return payload, metadata, nil
 }
 
-// wakeWaitingChannelSubscribers delivers a message to waiting channel subscribers.
+// wakeWaitingChannelSubscribers wakes the subscribers waiting on a stored
+// message's channel; each delivery records the oldest message its subscriber
+// may receive now, which need not be this one.
 // This is the App-level version of wakeWaitingSubscribers from channels.go.
 // Targeted delivery is handled via dynamic channel names (e.g., "channel:instance_id").
 func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storage.ChannelMessage) {

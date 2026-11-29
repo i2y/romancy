@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -339,6 +341,196 @@ func TestStorage_DeliverOnlyIntoWaits(t *testing.T) {
 				t.Fatalf("%s: delivered instance is %s; want running", mode, inst.Status)
 			}
 		}
+	})
+}
+
+// SEMANTICS §3: a delivery hands the waiting subscriber the oldest message it
+// may receive now, whichever publish woke it. Each publish wakes the waiters
+// after its commit, and the wakes of two publishes run in either order. Were
+// the wake of the later message to deliver that message, the cursor would
+// pass the earlier one: skipped if its own wake comes while the subscriber
+// runs, and delivered with the cursor moved back if it comes once the
+// subscriber waits again (the later message then comes twice).
+func TestStorage_DeliverOldestFirst(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, ctx context.Context, s *testDB) {
+		publish := func(ch string, n int) *ChannelMessage {
+			t.Helper()
+			data := []byte(fmt.Sprintf(`{"n":%d}`, n))
+			id, err := s.PublishToChannel(ctx, ch, data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &ChannelMessage{ID: id, Channel: ch, DataType: DataTypeJSON, Data: data}
+		}
+		// wake is the delivery to inst that the publish of trigger makes.
+		wake := func(inst, ch string, trigger *ChannelMessage) {
+			t.Helper()
+			if _, err := s.DeliverChannelMessageWithLock(ctx, inst, ch, trigger, NewLockIdentity("w"), 300); err != nil {
+				t.Fatalf("delivery to %s: %v", inst, err)
+			}
+			if holder := s.queryString(t, ctx, `SELECT COALESCE(locked_by, '') FROM workflow_instances WHERE instance_id = ?`, inst); holder != "" {
+				t.Fatalf("the delivery to %s left the lock held by %q", inst, holder)
+			}
+		}
+		// recorded is the message recorded as the receive of the wait
+		// activityID (0 for none) and the channel the record names.
+		recorded := func(inst, activityID string) (int64, string) {
+			t.Helper()
+			const where = ` FROM workflow_history WHERE instance_id = ? AND activity_id = ?`
+			if s.queryString(t, ctx, `SELECT COUNT(*)`+where, inst, activityID) == "0" {
+				return 0, ""
+			}
+			data := s.queryString(t, ctx, `SELECT event_data`+where, inst, activityID)
+			var record struct {
+				ID      int64  `json:"id"`
+				Channel string `json:"channel_name"`
+			}
+			if err := json.Unmarshal([]byte(data), &record); err != nil {
+				t.Fatalf("record %s: %v", data, err)
+			}
+			return record.ID, record.Channel
+		}
+		pendingIDs := func(inst, ch string) []int64 {
+			t.Helper()
+			pending, err := s.GetPendingChannelMessagesForInstance(ctx, inst, ch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]int64, 0, len(pending))
+			for _, m := range pending {
+				ids = append(ids, m.ID)
+			}
+			return ids
+		}
+		// resume runs inst as the engine does after a delivery: it takes the
+		// messages pending on ch, the oldest first, then waits on ch again as
+		// activityID. It returns the messages it took.
+		resume := func(inst, ch, activityID string) []int64 {
+			t.Helper()
+			holder := NewLockIdentity("run")
+			mustAcquire(t, ctx, s, inst, holder)
+			took := pendingIDs(inst, ch)
+			for _, id := range took {
+				if err := s.UpdateDeliveryCursor(ctx, inst, ch, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if registered, err := s.RegisterChannelReceiveAndReleaseLock(ctx, inst, ch, holder, activityID, nil); err != nil || !registered {
+				t.Fatalf("wait again = %v, %v", registered, err)
+			}
+			return took
+		}
+
+		// The wake of the later message runs first. The wake of the earlier
+		// one comes while the subscriber runs, or once it waits again. A
+		// broadcast subscription and a direct channel (a mailbox) keep a
+		// cursor alike.
+		for _, tc := range []struct {
+			name, inst, ch string
+			waitsAgain     bool
+		}{
+			{"broadcast/late wake while running", "lr-b", "lr", false},
+			{"direct/late wake while running", "lr-d", "lr:lr-d", false},
+			{"broadcast/late wake once waiting again", "lw-b", "lw", true},
+			{"direct/late wake once waiting again", "lw-d", "lw:lw-d", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				createTestInstance(t, ctx, s, tc.inst, "wf")
+				waitOn(t, ctx, s, tc.inst, tc.ch, ChannelModeBroadcast, nil)
+				firstWait, secondWait := "receive_"+tc.ch+":1", "receive_"+tc.ch+":2"
+				m1, m2 := publish(tc.ch, 1), publish(tc.ch, 2)
+
+				wake(tc.inst, tc.ch, m2)
+				var got []int64 // the messages the subscriber gets, in order
+				if id, _ := recorded(tc.inst, firstWait); id != 0 {
+					got = append(got, id)
+				}
+				if tc.waitsAgain {
+					got = append(got, resume(tc.inst, tc.ch, secondWait)...)
+				}
+				wake(tc.inst, tc.ch, m1)
+				if id, _ := recorded(tc.inst, secondWait); id != 0 {
+					got = append(got, id)
+				}
+				got = append(got, pendingIDs(tc.inst, tc.ch)...) // its next receive takes them
+				if want := []int64{m1.ID, m2.ID}; !slices.Equal(got, want) {
+					t.Fatalf("the subscriber gets messages %v; want %v, each once and in order", got, want)
+				}
+				if tc.waitsAgain {
+					// Nothing to deliver: the wait is left as it was.
+					sub, err := s.GetChannelSubscription(ctx, tc.inst, tc.ch)
+					if err != nil || sub == nil || sub.ActivityID != secondWait {
+						t.Fatalf("subscription after a delivery of nothing = %+v, %v; want the wait %s", sub, err, secondWait)
+					}
+					if inst, _ := s.GetInstance(ctx, tc.inst); inst.Status != StatusWaitingForMessage {
+						t.Fatalf("instance after a delivery of nothing is %s; want it waiting", inst.Status)
+					}
+				}
+			})
+		}
+
+		// A WaitEvent waits on the event type and on its direct channel, and
+		// takes the oldest message of the two first (SEMANTICS §3c).
+		t.Run("paired wait", func(t *testing.T) {
+			createTestInstance(t, ctx, s, "pw", "wf")
+			for _, ch := range []string{"pevt", "pevt:pw"} {
+				if err := s.SubscribeToChannel(ctx, "pw", ch, ChannelModeBroadcast); err != nil {
+					t.Fatal(err)
+				}
+			}
+			holder := NewLockIdentity("w")
+			mustAcquire(t, ctx, s, "pw", holder)
+			if registered, err := s.RegisterChannelReceiveAndReleaseLock(ctx, "pw", "pevt", holder, "receive_pevt:1", nil, "pevt:pw"); err != nil || !registered {
+				t.Fatalf("register = %v, %v", registered, err)
+			}
+			typed, targeted := publish("pevt", 1), publish("pevt:pw", 2)
+
+			wake("pw", "pevt:pw", targeted)
+			if id, ch := recorded("pw", "receive_pevt:1"); id != typed.ID || ch != "pevt" {
+				t.Fatalf("the wake of the targeted event %d delivered %d on %q; want the older event %d on pevt", targeted.ID, id, ch, typed.ID)
+			}
+			if got := pendingIDs("pw", "pevt"); len(got) != 0 {
+				t.Fatalf("pending on pevt = %v; want none", got)
+			}
+			if got := pendingIDs("pw", "pevt:pw"); !slices.Equal(got, []int64{targeted.ID}) {
+				t.Fatalf("pending on pevt:pw = %v; want [%d]", got, targeted.ID)
+			}
+			for _, ch := range []string{"pevt", "pevt:pw"} {
+				if sub, err := s.GetChannelSubscription(ctx, "pw", ch); err != nil || sub == nil || sub.ActivityID != "" {
+					t.Fatalf("the delivery left the wait on %s: %+v, %v", ch, sub, err)
+				}
+			}
+		})
+
+		// A competing subscriber gets the first message it can claim: here
+		// not the oldest, which another live instance holds a fresh claim on.
+		// The claim rules already keep a competing message from going to two
+		// consumers or none.
+		t.Run("competing", func(t *testing.T) {
+			createTestInstance(t, ctx, s, "cq", "wf")
+			createTestInstance(t, ctx, s, "cq-other", "wf")
+			waitOn(t, ctx, s, "cq", "cq-ch", ChannelModeCompeting, nil)
+			if err := s.SubscribeToChannel(ctx, "cq-other", "cq-ch", ChannelModeCompeting); err != nil {
+				t.Fatal(err)
+			}
+			q1, q2, q3 := publish("cq-ch", 1), publish("cq-ch", 2), publish("cq-ch", 3)
+			if claimed, err := s.ClaimChannelMessage(ctx, q1.ID, "cq-other"); err != nil || !claimed {
+				t.Fatalf("claim = %v, %v", claimed, err)
+			}
+
+			wake("cq", "cq-ch", q3)
+			if id, _ := recorded("cq", "receive_cq-ch:1"); id != q2.ID {
+				t.Fatalf("the wake of message %d delivered %d; want %d, the first one cq can claim", q3.ID, id, q2.ID)
+			}
+			for _, m := range []struct {
+				id   int64
+				left string
+			}{{q1.ID, "1"}, {q2.ID, "0"}, {q3.ID, "1"}} {
+				if n := s.queryString(t, ctx, `SELECT COUNT(*) FROM channel_messages WHERE id = ?`, m.id); n != m.left {
+					t.Fatalf("message %d: %s rows left; want %s (the delivered message is consumed, the others kept)", m.id, n, m.left)
+				}
+			}
+		})
 	})
 }
 

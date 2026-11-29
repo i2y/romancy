@@ -233,6 +233,15 @@ var orderActivity = romancy.DefineActivity("process_order",
 )
 ```
 
+### A Publish Holds the Channel Until Commit
+
+Every publish takes the channel's insert lock and keeps it until its transaction ends (see [Delivery Guarantees](#delivery-guarantees)). A publish inside an activity therefore holds the channel until the activity commits or rolls back, and other publishers to that channel (other activities, workflow code, CloudEvents) wait for it:
+
+- In a long activity, publish at the end rather than at the start.
+- A transaction that publishes to two channels can deadlock with one that publishes to them in the other order. The database aborts one of them, and an activity attempt it aborts runs again in a new transaction, without counting as a retry. Publishing to several channels in a fixed order avoids the deadlock.
+- On PostgreSQL, each channel a transaction publishes to takes an entry of the shared lock table until the transaction ends (`max_locks_per_transaction` × `max_connections`, 6,400 entries by default). A transaction that publishes to thousands of channels needs `max_locks_per_transaction` raised.
+- Publishes to one channel commit one at a time, so the publish rate of a single channel is bounded by the database's commit latency. Different channels do not wait for each other.
+
 ## Replay Safety
 
 Called from workflow code, `Publish` and `SendTo` are recorded steps. The message and a history record of the publish commit together, and when the workflow is replayed after a suspension or a crash, the call returns the recorded outcome instead of publishing again. A refusal on a sealed channel (`ErrChannelForbidden`) is recorded the same way, so a replay takes the same branch even if the grants changed in the meantime.
@@ -248,6 +257,7 @@ Inside an activity, `Publish` and `SendTo` run directly, in the activity's trans
 - **Competing**: each message is consumed at most once. Claiming the message, recording the receive in history and deleting the message commit in one transaction. A message is handed only to a subscriber that is waiting for it, so it cannot be lost on an instance that is busy elsewhere.
 - **Stranded claims**: if a consumer dies after claiming a message, the claim is taken over once it is 300 seconds old, or as soon as the consumer is completed, failed or cancelled.
 - **No missed wakeups**: registering a wait re-checks for pending messages in the same transaction, so a message published while the workflow suspends still wakes it.
+- **Nothing is skipped**: the messages of one channel commit in the order of their IDs. Every publish takes the channel's insert lock before the message gets its ID and keeps it until its transaction ends (PostgreSQL: a transaction-scoped advisory lock; MySQL: the channel's row in `channel_publish_locks`; SQLite: its single writer), so a subscriber's position, or the ID a `ReadChannelAfter` caller keeps, never passes a message that commits later.
 
 ## Sealed Channels
 

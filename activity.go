@@ -194,7 +194,7 @@ func (a *Activity[I, O]) Execute(
 }
 
 // maxConflictRestarts bounds how many times an attempt is run again in a new
-// transaction after an SQLite write conflict.
+// transaction after a write conflict (storage.IsWriteConflict).
 const maxConflictRestarts = 10
 
 // attemptAbortedError ends an activity at once, without a retry: the
@@ -254,9 +254,12 @@ func (a *Activity[I, O]) recordFailure(ctx *WorkflowContext, activityID string, 
 //
 // On SQLite (WAL), a body that reads before the transaction's first write
 // (the result record is such a write) fails to write at once when another
-// connection writes in between (storage.IsWriteConflict). The attempt is
-// rolled back and runs again from the start in a new transaction; the restart
-// does not count as a retry.
+// connection writes in between. On PostgreSQL and MySQL, the database aborts
+// one of two transactions that deadlock, as two attempts that publish to two
+// channels in opposite orders do (each publish holds its channel's insert
+// lock until commit). In both cases (storage.IsWriteConflict) the attempt is
+// rolled back and runs again from the start in a new transaction; the
+// restart does not count as a retry.
 func (a *Activity[I, O]) attemptInTransaction(
 	ctx *WorkflowContext,
 	input I,
