@@ -534,6 +534,8 @@ Errors include:
 
 No message is stored for these errors.
 
+When the outside caller needs an answer rather than only delivering a message, use `Request` and the workflow's `ReceiveRequest` loop; see **[Requests & Values](/docs/core-features/requests-and-values)**.
+
 ## See Also
 
 - **[Event Waiting](/docs/core-features/events/wait-event)**: Wait for external CloudEvents

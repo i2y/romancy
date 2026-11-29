@@ -65,6 +65,11 @@ type App struct {
 	// them. Shutdown waits for them before it stops the background tasks.
 	eventWG sync.WaitGroup
 
+	// Request calls of this process waiting for their answers, by request ID.
+	// A final answer committed in this process closes their shared channel.
+	requestWaiters   map[string]*requestWaiter
+	requestWaitersMu sync.Mutex
+
 	// Concurrency control semaphores
 	resumptionSem *semaphore.Weighted
 	timerSem      *semaphore.Weighted
@@ -117,6 +122,7 @@ func NewApp(opts ...Option) *App {
 		workflowRunners:    make(map[string]replay.WorkflowRunner),
 		workflowHashes:     make(map[string]string),
 		eventHandlers:      make(map[string]string),
+		requestWaiters:     make(map[string]*requestWaiter),
 		resumptionSem:      semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
 		timerSem:           semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
 		messageSem:         semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
