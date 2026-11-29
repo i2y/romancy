@@ -2432,6 +2432,17 @@ func (s *SQLiteStorage) EmitActorDownForTerminated(ctx context.Context) (int, er
 	return emitActorDown(ctx, s.driver, s.db, begin, noChannelLock)
 }
 
+// EmitActorDownForTarget emits the DOWNs of one target that has just ended.
+func (s *SQLiteStorage) EmitActorDownForTarget(ctx context.Context, targetInstanceID string) ([]*ChannelMessage, error) {
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.immediate.BeginTx(ctx, nil) }
+	return emitActorDownForTarget(ctx, s.driver, s.db, begin, noChannelLock, targetInstanceID)
+}
+
+// ListLinkedTargets lists linked children of terminal watchers that can still be cancelled.
+func (s *SQLiteStorage) ListLinkedTargets(ctx context.Context, watcherInstanceID string, limit int) ([]MonitorLink, error) {
+	return listLinkedTargets(ctx, s.getConn(ctx), s.driver.Placeholder, watcherInstanceID, limit)
+}
+
 // ========================================
 // Capability Manager
 // ========================================

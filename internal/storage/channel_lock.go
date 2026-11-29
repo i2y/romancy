@@ -94,8 +94,8 @@ func emitActorDown(ctx context.Context, d Driver, db *sql.DB,
 ) (int, error) {
 	emitted := 0
 	for range downSweepMaxBatches {
-		n, full, err := emitActorDownBatch(ctx, d, begin, lock)
-		emitted += n
+		msgs, full, err := emitActorDownBatch(ctx, d, begin, lock, "")
+		emitted += len(msgs)
 		if err != nil {
 			return emitted, err
 		}
@@ -112,29 +112,71 @@ func emitActorDown(ctx context.Context, d Driver, db *sql.DB,
 	return emitted, nil
 }
 
+// emitActorDownForTarget is emitActorDown restricted to one terminated
+// target. It answers the DOWN messages it published so the caller can wake
+// their waiters at once instead of leaving them to the requeue sweep.
+func emitActorDownForTarget(ctx context.Context, d Driver, db *sql.DB,
+	begin func(context.Context) (*sql.Tx, error), lock lockChannelFunc, targetInstanceID string,
+) ([]*ChannelMessage, error) {
+	var status string
+	err := db.QueryRowContext(ctx, `SELECT status FROM workflow_instances WHERE instance_id = `+d.Placeholder(1), targetInstanceID).Scan(&status)
+	if err == sql.ErrNoRows || (err == nil && !IsTerminalStatus(WorkflowStatus(status))) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var out []*ChannelMessage
+	for {
+		msgs, full, err := emitActorDownBatch(ctx, d, begin, lock, targetInstanceID)
+		out = append(out, msgs...)
+		if err != nil {
+			return out, err
+		}
+		if !full {
+			break
+		}
+	}
+	// The target's names are freed even when nobody monitored it. When it had
+	// monitors the first batch already did so; this delete is then a no-op.
+	if _, err := db.ExecContext(ctx, `DELETE FROM actor_names WHERE instance_id = `+d.Placeholder(1), targetInstanceID); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
 // emitActorDownBatch consumes up to downSweepBatch monitors of terminated
-// targets in one transaction, each with its DOWN. full reports that it found
-// a whole batch, so more may wait.
+// targets in one transaction, each with its DOWN. targetInstanceID restricts
+// it to one target; "" means every terminated target. full reports that it
+// found a whole batch, so more may wait.
 func emitActorDownBatch(ctx context.Context, d Driver,
-	begin func(context.Context) (*sql.Tx, error), lock lockChannelFunc,
-) (emitted int, full bool, err error) {
+	begin func(context.Context) (*sql.Tx, error), lock lockChannelFunc, targetInstanceID string,
+) (messages []*ChannelMessage, full bool, err error) {
 	tx, err := begin(ctx)
 	if err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	// The oldest monitors first: overlapping sweeps take the monitors, and
 	// the channel locks after them, in the same order.
-	rows, err := tx.QueryContext(ctx, `
+	query := `
 		SELECT m.id, m.target_instance_id, m.channel, w.status
 		FROM actor_monitors m
 		JOIN workflow_instances w ON w.instance_id = m.target_instance_id
-		WHERE w.status IN `+terminalStatusList+`
+		WHERE w.status IN ` + terminalStatusList
+	args := []any{}
+	if targetInstanceID != "" {
+		query += ` AND m.target_instance_id = ` + d.Placeholder(1)
+		args = append(args, targetInstanceID)
+	}
+	query += `
 		ORDER BY m.id
-		LIMIT `+strconv.Itoa(downSweepBatch))
+		LIMIT ` + strconv.Itoa(downSweepBatch)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
 	type monitorRow struct {
 		id       int64
@@ -147,36 +189,34 @@ func emitActorDownBatch(ctx context.Context, d Driver,
 		var m monitorRow
 		if err := rows.Scan(&m.id, &m.targetID, &m.channel, &m.status); err != nil {
 			_ = rows.Close()
-			return 0, false, err
+			return nil, false, err
 		}
 		monitors = append(monitors, m)
 	}
 	if err := rows.Close(); err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
 
 	for _, m := range monitors {
-		// Consume the monitor first: of two overlapping sweeps only the one
+		// Consume the monitor first: of two overlapping emitters only the one
 		// whose delete takes the row emits the DOWN.
 		res, err := tx.ExecContext(ctx, `DELETE FROM actor_monitors WHERE id = `+d.Placeholder(1), m.id)
 		if err != nil {
-			return 0, false, err
+			return nil, false, err
 		}
 		if n, err := res.RowsAffected(); err != nil {
-			return 0, false, err
+			return nil, false, err
 		} else if n == 0 {
 			continue
 		}
 		if err := lock(ctx, tx, m.channel); err != nil {
-			return 0, false, err
+			return nil, false, err
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel, data, message_id, data_type)
-			VALUES (`+d.Placeholder(1)+`, `+d.Placeholder(2)+`, `+d.Placeholder(3)+`, 'json')
-		`, m.channel, downPayload(m.targetID, m.status), "down-"+uuid.New().String()); err != nil {
-			return 0, false, err
+		msg, err := insertDownMessage(ctx, d, tx, m.channel, m.targetID, m.status)
+		if err != nil {
+			return nil, false, err
 		}
-		emitted++
+		messages = append(messages, msg)
 	}
 	// A watcher that sees a DOWN finds the target's names free (a restarted
 	// child registers the name again): they are freed with the first batch
@@ -188,11 +228,39 @@ func emitActorDownBatch(ctx context.Context, d Driver,
 	slices.Sort(targets)
 	for _, target := range slices.Compact(targets) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM actor_names WHERE instance_id = `+d.Placeholder(1), target); err != nil {
-			return 0, false, err
+			return nil, false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
-	return emitted, len(monitors) == downSweepBatch, nil
+	return messages, len(monitors) == downSweepBatch, nil
+}
+
+// insertDownMessage inserts one DOWN under the channel lock its caller
+// already took, and returns the stored message with its row id (PostgreSQL
+// answers the id with RETURNING; SQLite and MySQL as the last insert id).
+func insertDownMessage(ctx context.Context, d Driver, tx *sql.Tx, channel, target, status string) (*ChannelMessage, error) {
+	payload := downPayload(target, status)
+	msg := &ChannelMessage{
+		Channel:   channel,
+		MessageID: "down-" + uuid.New().String(),
+		DataType:  DataTypeJSON,
+		Data:      []byte(payload),
+	}
+	insert := `
+		INSERT INTO channel_messages (channel, data, message_id, data_type)
+		VALUES (` + d.Placeholder(1) + `, ` + d.Placeholder(2) + `, ` + d.Placeholder(3) + `, 'json')`
+	if d.DriverName() == "postgres" {
+		err := tx.QueryRowContext(ctx, insert+` RETURNING id`, channel, payload, msg.MessageID).Scan(&msg.ID)
+		return msg, err
+	}
+	res, err := tx.ExecContext(ctx, insert, channel, payload, msg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	if msg.ID, err = res.LastInsertId(); err != nil {
+		return nil, err
+	}
+	return msg, nil
 }

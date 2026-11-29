@@ -2571,6 +2571,17 @@ func (s *MySQLStorage) EmitActorDownForTerminated(ctx context.Context) (int, err
 	return emitActorDown(ctx, s.driver, s.db, begin, s.lockChannel)
 }
 
+// EmitActorDownForTarget emits the DOWNs of one target that has just ended.
+func (s *MySQLStorage) EmitActorDownForTarget(ctx context.Context, targetInstanceID string) ([]*ChannelMessage, error) {
+	begin := func(ctx context.Context) (*sql.Tx, error) { return s.db.BeginTx(ctx, nil) }
+	return emitActorDownForTarget(ctx, s.driver, s.db, begin, s.lockChannel, targetInstanceID)
+}
+
+// ListLinkedTargets lists linked children of terminal watchers that can still be cancelled.
+func (s *MySQLStorage) ListLinkedTargets(ctx context.Context, watcherInstanceID string, limit int) ([]MonitorLink, error) {
+	return listLinkedTargets(ctx, s.getConn(ctx), s.driver.Placeholder, watcherInstanceID, limit)
+}
+
 // ========================================
 // Capability Manager
 // ========================================

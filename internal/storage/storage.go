@@ -537,6 +537,17 @@ type ActorRegistryManager interface {
 	// removed after. It is safe to run repeatedly, and overlapping (leader
 	// sweep). Returns the number of DOWN notifications emitted.
 	EmitActorDownForTerminated(ctx context.Context) (int, error)
+
+	// EmitActorDownForTarget does the sweep's work for the monitors of one
+	// target, only when that target is terminal, and answers the DOWN
+	// messages it published. It shares the sweep's consume-before-publish
+	// rule, so overlapping emission never sends a monitor's DOWN twice.
+	EmitActorDownForTarget(ctx context.Context, targetInstanceID string) ([]*ChannelMessage, error)
+
+	// ListLinkedTargets lists the monitors of linked children whose watcher
+	// is terminal and whose target is still cancellable, oldest first. An
+	// empty watcherInstanceID means every watcher.
+	ListLinkedTargets(ctx context.Context, watcherInstanceID string, limit int) ([]MonitorLink, error)
 }
 
 // ========================================

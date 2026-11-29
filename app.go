@@ -710,6 +710,14 @@ func (a *App) cleanupStaleLocks() error {
 		slog.Debug("emitted actor down notifications", "count", n)
 	}
 
+	// Cancel the linked children of ended parents: the backstop for a
+	// process that stopped between the parent's end and the cancels.
+	if links, err := a.storage.ListLinkedTargets(a.ctx, "", 100); err != nil {
+		a.logLoopError("error listing linked children", err)
+	} else if len(links) > 0 {
+		a.cancelLinkedTargets(a.ctx, links)
+	}
+
 	// Reclaim tasks whose claim is older than the lock lease (orphaned
 	// by a crashed claimant) back to 'open'.
 	if n, err := a.storage.ReclaimStaleTasks(a.ctx, a.config.staleLockTimeout); err != nil {
@@ -992,8 +1000,12 @@ func (a *App) registerWorkflowWithRunner(name string, workflow any, runner repla
 	}
 }
 
-// startWorkflow starts a new workflow instance.
-func (a *App) startWorkflow(ctx context.Context, workflowName string, input any, opts *startOptions) (string, error) {
+// buildInstance builds the row of a new workflow instance: input serialized,
+// the source hash of the workflow's registered code, and the parent taken
+// from a calling workflow's context. It does not store the instance, so a
+// caller inside a transaction (StartChild) can create it as part of its own
+// work.
+func (a *App) buildInstance(ctx context.Context, workflowName string, input any, opts *startOptions) (*storage.WorkflowInstance, error) {
 	// Generate instance ID if not provided
 	instanceID := opts.instanceID
 	if instanceID == "" {
@@ -1003,10 +1015,9 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 	// Serialize input
 	inputData, err := json.Marshal(input)
 	if err != nil {
-		return "", fmt.Errorf("failed to serialize input: %w", err)
+		return nil, fmt.Errorf("failed to serialize input: %w", err)
 	}
 
-	// Create instance in storage
 	now := time.Now()
 	sourceHash := opts.sourceHash
 	if sourceHash == "" {
@@ -1019,14 +1030,14 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 	if opts.sandboxed && parentInstanceID != "" && a.storage != nil {
 		parent, err := a.storage.GetInstance(ctx, parentInstanceID)
 		if err != nil {
-			return "", fmt.Errorf("failed to check parent sandbox state: %w", err)
+			return nil, fmt.Errorf("failed to check parent sandbox state: %w", err)
 		}
 		if parent != nil && parent.Sandboxed {
-			return "", fmt.Errorf("cannot use sandboxed spawn option from sandboxed parent: %w", ErrSandboxed)
+			return nil, fmt.Errorf("cannot use sandboxed spawn option from sandboxed parent: %w", ErrSandboxed)
 		}
 	}
 
-	instance := &storage.WorkflowInstance{
+	return &storage.WorkflowInstance{
 		InstanceID:       instanceID,
 		WorkflowName:     workflowName,
 		Status:           storage.StatusRunning,
@@ -1036,7 +1047,16 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 		ParentInstanceID: parentInstanceID,
 		StartedAt:        now,
 		UpdatedAt:        now,
+	}, nil
+}
+
+// startWorkflow starts a new workflow instance.
+func (a *App) startWorkflow(ctx context.Context, workflowName string, input any, opts *startOptions) (string, error) {
+	instance, err := a.buildInstance(ctx, workflowName, input, opts)
+	if err != nil {
+		return "", err
 	}
+	instanceID := instance.InstanceID
 
 	lockID := ""
 	if a.storage != nil {
@@ -1128,7 +1148,9 @@ func (a *App) runWorkflow(ctx context.Context, instanceID, workflowName string, 
 		return fmt.Errorf("workflow %s not registered", workflowName)
 	}
 
-	return a.engine.StartWorkflowWithLockID(ctx, instanceID, workflowName, input, runner, lockID)
+	err := a.engine.StartWorkflowWithLockID(ctx, instanceID, workflowName, input, runner, lockID)
+	a.afterInstanceEnd(ctx, instanceID)
+	return err
 }
 
 // registeredWorkflowNames answers the names of the workflows this worker can run.
@@ -1197,7 +1219,9 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 		return fmt.Errorf("%w: instance %s has %q, this worker has %q", ErrSourceHashMismatch, instanceID, instance.SourceHash, wantHash)
 	}
 
-	return a.engine.ResumeWorkflowWithLockID(ctx, instanceID, lockID, runner)
+	err = a.engine.ResumeWorkflowWithLockID(ctx, instanceID, lockID, runner)
+	a.afterInstanceEnd(ctx, instanceID)
+	return err
 }
 
 // sourceHashMatches reports whether an instance written with code version
@@ -1335,6 +1359,7 @@ func (a *App) cancelWorkflow(ctx context.Context, instanceID, reason string) err
 		Duration:     time.Since(instance.StartedAt),
 	})
 
+	a.afterInstanceEnd(ctx, instanceID)
 	return nil
 }
 
@@ -1860,6 +1885,59 @@ func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storag
 		// For competing mode, stop after first successful delivery
 		if result != nil && sub.Mode == storage.ChannelModeCompeting {
 			break
+		}
+	}
+}
+
+// afterInstanceEnd runs the end-of-instance work of instanceID when a run
+// or a cancellation just made it terminal: the DOWNs of its watchers are
+// published now rather than by the next leader sweep, the watchers waiting
+// on them are woken, and its linked children are cancelled. It answers
+// nothing: a failure is logged and left to the leader sweep, the backstop
+// of a process that stops in the middle of this work. Once shutdown has
+// begun it does nothing — the sweep of another worker is the backstop.
+func (a *App) afterInstanceEnd(ctx context.Context, instanceID string) {
+	if a.storage == nil || (a.ctx != nil && a.ctx.Err() != nil) {
+		return
+	}
+	// The run's context may already be cancelled (the lock was lost, the
+	// worker is stopping): the end-of-instance work must not be cut short
+	// by it.
+	ctx = context.WithoutCancel(ctx)
+	instance, err := a.storage.GetInstance(ctx, instanceID)
+	if err != nil {
+		a.logLoopError("error reading ended instance", err, "instance_id", instanceID)
+		return
+	}
+	if instance == nil || !storage.IsTerminalStatus(instance.Status) {
+		return
+	}
+
+	downs, err := a.storage.EmitActorDownForTarget(ctx, instanceID)
+	if err != nil {
+		a.logLoopError("error emitting actor down notifications", err, "instance_id", instanceID)
+	} else {
+		for _, message := range downs {
+			a.wakeWaitingChannelSubscribers(ctx, message)
+		}
+	}
+
+	links, err := a.storage.ListLinkedTargets(ctx, instanceID, 100)
+	if err != nil {
+		a.logLoopError("error listing linked children", err, "instance_id", instanceID)
+		return
+	}
+	a.cancelLinkedTargets(ctx, links)
+}
+
+// cancelLinkedTargets cancels the targets of linked-child monitors whose
+// watcher ended, logging a failure (a target locked by a running run, say)
+// and going on: the leader sweep is the backstop for what is left.
+func (a *App) cancelLinkedTargets(ctx context.Context, links []storage.MonitorLink) {
+	for _, link := range links {
+		reason := fmt.Sprintf("parent workflow %s ended", link.WatcherInstanceID)
+		if err := a.cancelWorkflow(ctx, link.TargetInstanceID, reason); err != nil {
+			a.logLoopError("error cancelling linked child", err, "instance_id", link.TargetInstanceID)
 		}
 	}
 }

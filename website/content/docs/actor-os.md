@@ -42,7 +42,7 @@ All primitives take the `*romancy.WorkflowContext`.
 | Supervision | `DefineSupervisor` | `OneForOne` / `OneForAll` / `RestForOne`; restart modes `RestartPermanent` (always), `RestartTransient` (only after failure or cancellation) and `RestartTemporary` (never); restart intensity limits. A child written for edda or shikibu sets `ChildSpec.Framework` (`FrameworkPython`, `FrameworkRuby`): each runtime runs only the instances of its own framework. Without `Input`, such a child gets an empty object, because edda and shikibu pass the input as keyword arguments. |
 | Sandboxing | `WithSandboxed(true)` | A `StartWorkflow` option, accepted from an unsandboxed workflow or an outside caller. A sandboxed workflow cannot issue capabilities, so it holds only tokens that others delegate to it, for example in its input. Workflows it starts are sandboxed too (start them with its `ctx.Context()` so the parent is known). The library enforces this, not the database: code in the worker process can bypass it. |
 
-DOWN messages, name release, task reclaim and the removal of expired capabilities run on the leader's cleanup tick (`WithStaleLockInterval`, 60 s by default).
+A DOWN message is published right after its target ends — on the romancy worker whose run ended the instance, or by `CancelWorkflow` — and a waiting watcher is woken at once. The leader's cleanup tick (`WithStaleLockInterval`, 60 s by default) is the backstop for a process that stopped in between, and it also frees actor names, reclaims tasks and removes expired capabilities.
 
 ## Rules every primitive follows
 

@@ -330,6 +330,14 @@ func (m *mockStorage) EmitActorDownForTerminated(ctx context.Context) (int, erro
 	return 0, nil
 }
 
+func (m *mockStorage) EmitActorDownForTarget(ctx context.Context, targetInstanceID string) ([]*storage.ChannelMessage, error) {
+	return nil, nil
+}
+
+func (m *mockStorage) ListLinkedTargets(ctx context.Context, watcherInstanceID string, limit int) ([]storage.MonitorLink, error) {
+	return nil, nil
+}
+
 func (m *mockStorage) GrantCapability(ctx context.Context, cap *storage.ActorCapability) error {
 	return nil
 }

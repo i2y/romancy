@@ -157,13 +157,20 @@ func Unsubscribe(ctx *WorkflowContext, channelName string) error {
 		return nil
 	}
 
+	// A ModeDirect subscription physically is "channel:instanceID" (see
+	// Subscribe): remove that row, not one of the logical name.
+	actualChannel := channelName
+	if ctx.isDirectSubscription(channelName) {
+		actualChannel = fmt.Sprintf("%s:%s", channelName, ctx.InstanceID())
+	}
+
 	// Unsubscribe from channel
 	s := ctx.Storage()
 	if s == nil {
 		return fmt.Errorf("storage not available")
 	}
 
-	if err := s.UnsubscribeFromChannel(ctx.Context(), ctx.InstanceID(), channelName); err != nil {
+	if err := s.UnsubscribeFromChannel(ctx.Context(), ctx.InstanceID(), actualChannel); err != nil {
 		return fmt.Errorf("failed to unsubscribe from channel: %w", err)
 	}
 

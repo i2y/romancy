@@ -43,6 +43,7 @@ var stepErrorCodes = []struct {
 	{"not_owner", storage.ErrNotOwner},
 	{"cursor_not_found", storage.ErrCursorNotFound},
 	{"invalid_argument", ErrInvalidArgument},
+	{"instance_exists", storage.ErrInstanceAlreadyExists},
 }
 
 // stepErrorCode returns the code of a kernel-defined error, or "".
