@@ -1,5 +1,8 @@
 package temporalcompat_test
 
+// Ported from the functional tests of Temporal server v1.28.1 (MIT
+// license; see NOTICE.md).
+
 // Ported from go.temporal.io/server tests/advanced_visibility_test.go
 // (v1.28.1, MIT license). Not ported beyond their skips: the Elasticsearch-only
 // OrderBy and Scan tests (this harness is SQL visibility), and the worker

@@ -1,5 +1,8 @@
 package temporalcompat_test
 
+// Ported from the functional tests of Temporal server v1.28.1 (MIT
+// license; see NOTICE.md).
+
 // Ported from go.temporal.io/server tests/workflow_reset_with_child_test.go
 // (v1.28.1, MIT license). The first six tests are skipped by the server test
 // itself ("Skipping until reset phase 2 is enabled"); they are represented by

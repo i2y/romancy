@@ -1,5 +1,8 @@
 package temporalcompat_test
 
+// Ported from the functional tests of Temporal server v1.28.1 (MIT
+// license; see NOTICE.md).
+
 // Ported from go.temporal.io/server tests/reset_workflow_test.go (v1.28.1,
 // MIT license). The reapply tests leave out the start that attaches a
 // request ID to the running workflow (OnConflictOptions.AttachRequestId)

@@ -1,5 +1,8 @@
 package temporalcompat_test
 
+// Ported from the functional tests of Temporal server v1.28.1 (MIT
+// license; see NOTICE.md).
+
 // Ported from go.temporal.io/server tests/update_workflow_sdk_test.go (v1.28.1).
 
 import (

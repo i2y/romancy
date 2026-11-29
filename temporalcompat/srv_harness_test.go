@@ -3,7 +3,7 @@ package temporalcompat_test
 // The compact-history assertion helpers in this file are adapted from
 // go.temporal.io/server/common/testing/historyrequire (MIT license), and the
 // poller is a port of the parts of go.temporal.io/server/tests/testcore's
-// TaskPoller used by the ported functional tests.
+// TaskPoller used by the ported functional tests (see NOTICE.md).
 
 import (
 	"bytes"

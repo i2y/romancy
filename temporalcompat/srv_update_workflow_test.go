@@ -1,5 +1,8 @@
 package temporalcompat_test
 
+// Ported from the functional tests of Temporal server v1.28.1 (MIT
+// license; see NOTICE.md).
+
 // Ported from go.temporal.io/server tests/update_workflow_test.go (v1.28.1).
 // Statements that inspect server test-cluster metrics or mutable state are
 // omitted in the ported tests (neither is part of the temporalcompat service
