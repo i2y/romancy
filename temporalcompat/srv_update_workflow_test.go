@@ -1898,7 +1898,6 @@ func TestSrvUpdateWorkflowStickySpeculativeWorkflowTask_AcceptComplete_StickyWor
 }
 
 func TestSrvUpdateWorkflow1stAccept_2ndAccept_2ndComplete_1stComplete(t *testing.T) {
-	t.Skip("temporalcompat: an update RPC without a wait policy returns at accepted instead of completed")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -2653,7 +2652,6 @@ func TestSrvUpdateWorkflowSpeculativeWorkflowTask_ScheduleToStartTimeoutOnNormal
 }
 
 func TestSrvUpdateWorkflowCompleteWorkflow_AbortUpdates(t *testing.T) {
-	t.Skip("temporalcompat: update lifecycle")
 	t.Parallel()
 	s := newSrvSuite(t, nil)
 
@@ -3413,9 +3411,8 @@ func TestSrvUpdateWorkflowSpeculativeWorkflowTask_QueryFailureClearsWFContext(t 
 }
 
 func TestSrvUpdateWorkflowContinueAsNew_UpdateIsNotCarriedOver(t *testing.T) {
-	t.Skip("temporalcompat: update lifecycle")
 	t.Parallel()
-	s := newSrvSuite(t, nil)
+	s := newSrvSuite(t, nil, "srv-tq", "srv-tv-tq_2")
 
 	tv := testvars.New(s.T())
 	firstRunID := s.startWorkflow(tv)

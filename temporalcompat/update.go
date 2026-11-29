@@ -173,12 +173,14 @@ func abortedUpdateOutcome() *updatepb.Outcome {
 	})
 }
 
+// unprocessedUpdateOutcome is the server's unprocessedUpdateFailure, whose
+// type a Temporal server spells "UnprocessedUpdategit".
 func unprocessedUpdateOutcome() *updatepb.Outcome {
 	return failureOutcome(&failurepb.Failure{
 		Message: "Workflow Update is rejected because it wasn't processed by worker. Probably, Workflow Update is not supported by the worker.",
 		Source:  "Server",
 		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
-			Type: "UnprocessedUpdate", NonRetryable: true,
+			Type: "UnprocessedUpdategit", NonRetryable: true,
 		}},
 	})
 }

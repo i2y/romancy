@@ -585,8 +585,12 @@ func newSrvSuite(t *testing.T, adjust func(*temporalcompat.Options), queues ...s
 	// hard-coded queue a hand poller uses, so an SDK poller never takes the hand
 	// poller's tasks.
 	const sdkQueue = "srv-sdk-tq"
-	// srv-tv-tq is the queue returned by testvars.New(t).TaskQueue().
+	// srv-tv-tq is the queue returned by testvars.New(t).TaskQueue(), and
+	// srv-tv-tq-N those of its subtests' test vars.
 	allQueues := append(append([]string{}, queues...), sdkQueue, "srv-tv-tq")
+	for i := 1; i <= srvSubtestQueues; i++ {
+		allQueues = append(allQueues, srvSubtestQueue(i))
+	}
 	e := newEnvWith(t, func(o *temporalcompat.Options) {
 		o.ShowInternalErrorDetails = true
 		// As the server's functional test cluster (testcore's dynamic
@@ -855,15 +859,47 @@ func newSrvTestVars(t *testing.T, taskQueue string) *srvTestVars {
 }
 
 // testvars is the small part of go.temporal.io/server/common/testing/testvars
-// used by the ported tests. Its task queue is deliberately fixed: every test
-// runs in its own frontend, so the server harness's per-test uniqueness is not
-// needed for isolation, and the frontend must know every queue it serves.
+// used by the ported tests. Every test runs in its own frontend, which must
+// know every queue it serves: a test's task queue is srv-tv-tq, and each of
+// its first srvSubtestQueues subtests gets one of its own, as the server's
+// testvars name the queue after the (sub)test, so that a run a subtest
+// leaves open (a continue-as-new) does not hand its tasks to the next one.
 var testvars = srvTestvarsFactory{}
 
 type srvTestvarsFactory struct{}
 
+const srvSubtestQueues = 32
+
+func srvSubtestQueue(i int) string { return fmt.Sprintf("srv-tv-tq-%d", i) }
+
+// srvSubtests numbers the subtests of each test that made test vars, by
+// test name.
+var srvSubtests = struct {
+	sync.Mutex
+	byTest map[string]map[string]int
+}{byTest: map[string]map[string]int{}}
+
 func (srvTestvarsFactory) New(t *testing.T) *srvTestVars {
-	return newSrvTestVars(t, "srv-tv-tq")
+	top, _, sub := strings.Cut(t.Name(), "/")
+	if !sub {
+		return newSrvTestVars(t, "srv-tv-tq")
+	}
+	srvSubtests.Lock()
+	n := srvSubtests.byTest[top]
+	if n == nil {
+		n = map[string]int{}
+		srvSubtests.byTest[top] = n
+	}
+	i, ok := n[t.Name()]
+	if !ok {
+		i = len(n) + 1
+		n[t.Name()] = i
+	}
+	srvSubtests.Unlock()
+	if i > srvSubtestQueues {
+		return newSrvTestVars(t, "srv-tv-tq")
+	}
+	return newSrvTestVars(t, srvSubtestQueue(i))
 }
 
 func (tv *srvTestVars) unique(key string) string { return tv.testName + "_" + key }
