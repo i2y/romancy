@@ -78,9 +78,11 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 }
 
 // continueAsNew is the run a ContinueAsNewWorkflowExecution command starts.
-// What the command leaves out comes from the current run: the type, the
-// task queue, the timeouts, the retry policy, the cron schedule, and the
-// memo and search attributes as they are now.
+// As on a Temporal server, the type, the task queue and the timeouts the
+// command leaves out come from the current run
+// (ValidateContinueAsNewWorkflowExecutionAttributes), and the retry policy,
+// the cron schedule, the memo and the search attributes are the command's,
+// none when it has none (addWorkflowExecutionStartedEventForContinueAsNew).
 func (r *run) continueAsNew(a *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes, now time.Time) (*StartInput, *historypb.WorkflowExecutionStartedEventAttributes) {
 	attrs := r.nextAttrs(enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, r.minBackoff(a.GetBackoffStartInterval().AsDuration(), now))
 	if a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_UNSPECIFIED {
@@ -99,28 +101,20 @@ func (r *run) continueAsNew(a *commandpb.ContinueAsNewWorkflowExecutionCommandAt
 	if d := a.GetWorkflowTaskTimeout(); d.AsDuration() > 0 {
 		attrs.WorkflowTaskTimeout = d
 	}
-	if p := a.GetRetryPolicy(); p != nil {
-		// The command validator normalized the policy in place, as the
-		// server's ValidateContinueAsNewWorkflowExecutionAttributes does.
-		attrs.RetryPolicy = p
-	}
-	if cs := a.GetCronSchedule(); cs != "" {
-		attrs.CronSchedule = cs
-	}
-	if m := a.GetMemo(); m != nil {
-		attrs.Memo = m
-	}
-	if sa := a.GetSearchAttributes(); sa != nil {
-		attrs.SearchAttributes = sa
-	}
+	// The command validator normalized the retry policy in place, as the
+	// server's ValidateContinueAsNewWorkflowExecutionAttributes does.
+	attrs.RetryPolicy, attrs.CronSchedule = a.GetRetryPolicy(), a.GetCronSchedule()
+	attrs.Memo, attrs.SearchAttributes = a.GetMemo(), a.GetSearchAttributes()
 	attrs.LastCompletionResult, attrs.ContinuedFailure = a.GetLastCompletionResult(), a.GetFailure()
 	return r.nextInput(attrs, now), attrs
 }
 
-// nextAttrs are the started attributes a successor inherits.
+// nextAttrs are the started attributes a successor inherits. As a Temporal
+// server's retry and cron (SetupNewWorkflowForRetryOrCron), the memo and
+// search attributes are those the run started with, without what it
+// upserted, and no successor has an identity.
 func (r *run) nextAttrs(init enumspb.ContinueAsNewInitiator, wait time.Duration) *historypb.WorkflowExecutionStartedEventAttributes {
 	cur := r.attrs
-	sa, memo := attributesOf(r.history)
 	next := &historypb.WorkflowExecutionStartedEventAttributes{
 		WorkflowId: r.wfID, WorkflowType: cur.GetWorkflowType(), TaskQueue: cur.GetTaskQueue(),
 		Input: cur.GetInput(), Header: cur.GetHeader(),
@@ -130,22 +124,18 @@ func (r *run) nextAttrs(init enumspb.ContinueAsNewInitiator, wait time.Duration)
 		ParentWorkflowExecution: cur.GetParentWorkflowExecution(), ParentInitiatedEventId: cur.GetParentInitiatedEventId(),
 		RootWorkflowExecution:   cur.GetRootWorkflowExecution(),
 		ContinuedExecutionRunId: r.runID, Initiator: init,
-		FirstExecutionRunId: cur.GetFirstExecutionRunId(), Identity: cur.GetIdentity(),
-		RetryPolicy: cur.GetRetryPolicy(), Attempt: 1,
+		FirstExecutionRunId: cur.GetFirstExecutionRunId(),
+		RetryPolicy:         cur.GetRetryPolicy(), Attempt: 1,
 		// The execution timeout spans the chain: every successor keeps
 		// the expiration time.
 		WorkflowExecutionExpirationTime: stampOrNil(executionExpiration(r.in, cur)),
 		CronSchedule:                    cur.GetCronSchedule(),
 		Priority:                        cur.GetPriority(),
+		Memo:                            cur.GetMemo(),
+		SearchAttributes:                cur.GetSearchAttributes(),
 	}
 	if wait > 0 {
 		next.FirstWorkflowTaskBackoff = durationpb.New(wait)
-	}
-	if len(sa.GetIndexedFields()) > 0 {
-		next.SearchAttributes = sa
-	}
-	if len(memo.GetFields()) > 0 {
-		next.Memo = memo
 	}
 	return next
 }
