@@ -448,7 +448,7 @@ func (f *Frontend) terminateChain(tx context.Context, exec *commonpb.WorkflowExe
 	if err != nil || rec == nil || !rec.Open || rec.FirstRunID != exec.GetRunId() {
 		return err
 	}
-	if err := f.terminateIn(tx, rec, "terminated by schedule overlap policy", identity, nil); err != nil {
+	if err := f.terminateIn(tx, rec, "terminated by schedule overlap policy", identity, nil, nil); err != nil {
 		return err
 	}
 	rec.Open, rec.Status = false, statusTerminated

@@ -326,7 +326,7 @@ func (s *service) DeleteWorkflowExecution(ctx context.Context, req *workflowserv
 
 		current := rec != nil && rec.RunID == runID
 		if current && rec.Open {
-			if err := s.f.terminateIn(tx, rec, "Delete workflow execution", "", nil); err != nil {
+			if err := s.f.terminateIn(tx, rec, "Delete workflow execution", "", nil, nil); err != nil {
 				return err
 			}
 			rec.Open, rec.Status = false, statusTerminated

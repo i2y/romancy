@@ -389,7 +389,7 @@ func (f *Frontend) parentClose(tx context.Context, in parentCloseIn) (struct{}, 
 	}
 	switch enumspb.ParentClosePolicy(in.Policy) {
 	case enumspb.PARENT_CLOSE_POLICY_TERMINATE:
-		if err := f.terminateIn(tx, rec, "by parent close policy", identityHistoryService, nil); err != nil {
+		if err := f.terminateIn(tx, rec, "by parent close policy", identityHistoryService, nil, nil); err != nil {
 			return struct{}{}, abortOn("parent close policy", err)
 		}
 		rec.Open, rec.Status = false, statusTerminated
@@ -406,11 +406,11 @@ func (f *Frontend) parentClose(tx context.Context, in parentCloseIn) (struct{}, 
 // in the same transaction. A run that started children applies its parent
 // close policy before its romancy instance ends: it is woken with a
 // "terminated" message. Any other run's instance is cancelled here.
-func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identity string, details *commonpb.Payloads) error {
+func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identity string, details *commonpb.Payloads, links []*commonpb.Link) error {
 	st := f.app.Storage()
 	ns, runID := rec.Namespace, rec.RunID
 	at := time.Now().UTC()
-	term := terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at}
+	term := terminateRecord{Reason: reason, Identity: identity, Details: pj(details), At: at, Links: linksJSON(links)}
 	var historyLength int64
 	if fz := frozenIn(tx, runID); fz != nil {
 		// The run's driver holds still (withFrozen): the round in flight

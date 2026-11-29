@@ -44,6 +44,9 @@ type StartInput struct {
 	UserMetadata json.RawMessage `json:"user_metadata,omitempty"`
 	// RequestID is the start request's ID (Describe's RequestIdInfos).
 	RequestID string `json:"request_id,omitempty"`
+	// Links are the start request's links (linksJSON): event 1 carries
+	// them, as on a Temporal server.
+	Links json.RawMessage `json:"links,omitempty"`
 	// TaskID is event 1's TaskId (nextTaskID), given when the run is
 	// created.
 	TaskID int64 `json:"task_id,omitempty"`
@@ -127,6 +130,9 @@ type InboxMessage struct {
 	Header   json.RawMessage `json:"header,omitempty"`
 	Identity string          `json:"identity,omitempty"`
 	Reason   string          `json:"reason,omitempty"`
+	// Links are the request's links (linksJSON), which the signaled or
+	// cancel requested event carries, as on a Temporal server.
+	Links json.RawMessage `json:"links,omitempty"`
 	// External is the execution a signal or a cancel request came from
 	// (another workflow's command, or its parent close policy), and
 	// ExternalInitiated the RequestCancelExternal event that sent a cancel.
@@ -2906,17 +2912,21 @@ func signalEvent(m InboxMessage) *historypb.HistoryEvent {
 	if len(m.Header) == 0 || decodeInto(m.Header, header) != nil {
 		header = nil
 	}
-	return newEvent(time.Now(), &historypb.WorkflowExecutionSignaledEventAttributes{
+	e := newEvent(time.Now(), &historypb.WorkflowExecutionSignaledEventAttributes{
 		SignalName: m.Name, Input: payloads(m.Input), Identity: m.Identity, Header: header,
 		ExternalWorkflowExecution: m.External.proto(),
 	})
+	e.Links = decodeLinks(m.Links)
+	return e
 }
 
 // cancelRequestedEvent is the event of a first cancel request (inboxEvent).
 func cancelRequestedEvent(m InboxMessage) *historypb.HistoryEvent {
-	return newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{
+	e := newEvent(time.Now(), &historypb.WorkflowExecutionCancelRequestedEventAttributes{
 		Cause: m.Reason, Identity: m.Identity, ExternalInitiatedEventId: m.ExternalInitiated, ExternalWorkflowExecution: m.External.proto(),
 	})
+	e.Links = decodeLinks(m.Links)
+	return e
 }
 
 // nextDeadline is the earliest of the timers and the run's deadline.

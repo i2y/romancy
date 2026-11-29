@@ -124,7 +124,7 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 	resetRunID := uuid.NewString()
 	res := startResult{runID: resetRunID, started: true}
 	if rec.Open {
-		if err := f.terminateIn(tx, rec, req.GetReason(), identityResetter, nil); err != nil {
+		if err := f.terminateIn(tx, rec, req.GetReason(), identityResetter, nil, nil); err != nil {
 			return startResult{}, err
 		}
 		res.terminated = rec.RunID

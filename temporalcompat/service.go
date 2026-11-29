@@ -401,6 +401,9 @@ func (s *service) StartWorkflowExecution(ctx context.Context, req *workflowservi
 		req = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
 		req.SearchAttributes = sa
 	}
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -437,6 +440,9 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		req = proto.Clone(req).(*workflowservice.SignalWithStartWorkflowExecutionRequest)
 		req.SearchAttributes = sa
 	}
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -450,7 +456,10 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		"SignalWithStartWorkflowExecution", req.GetWorkflowId(), ""); err != nil {
 		return nil, err
 	}
-	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
+	// As on a Temporal server, the request's links go on the signaled event
+	// and, for a run it starts, on event 1.
+	sig := &InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetSignalInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity(),
+		Links: linksJSON(req.GetLinks())}
 	start := &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: req.GetNamespace(), WorkflowId: req.GetWorkflowId(), WorkflowType: req.GetWorkflowType(),
 		TaskQueue: req.GetTaskQueue(), Input: req.GetInput(), WorkflowExecutionTimeout: req.GetWorkflowExecutionTimeout(),
@@ -459,6 +468,7 @@ func (s *service) SignalWithStartWorkflowExecution(ctx context.Context, req *wor
 		WorkflowIdConflictPolicy: req.GetWorkflowIdConflictPolicy(), RetryPolicy: req.GetRetryPolicy(),
 		CronSchedule: req.GetCronSchedule(), Memo: req.GetMemo(), SearchAttributes: req.GetSearchAttributes(), Header: req.GetHeader(),
 		WorkflowStartDelay: req.GetWorkflowStartDelay(), Priority: req.GetPriority(), UserMetadata: req.GetUserMetadata(),
+		Links: req.GetLinks(),
 	}
 	var res startResult
 	var sent *sentMessage
@@ -655,7 +665,7 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 			}
 			// As the server's terminateWorkflowAction.
 			if err := f.terminateIn(tx, rec, "TerminateIfRunning WorkflowIdReusePolicy", identityHistoryService,
-				encodeString("terminated by new runID: "+runID)); err != nil {
+				encodeString("terminated by new runID: "+runID), nil); err != nil {
 				return startResult{}, err
 			}
 			res.terminated = rec.RunID
@@ -682,7 +692,7 @@ func (f *Frontend) startIn(tx context.Context, req *workflowservice.StartWorkflo
 	}
 	in := StartInput{
 		Namespace: ns, WorkflowID: wfID, RunID: runID, Attrs: pj(attrs), StartTime: now, Signal: sig,
-		UserMetadata: pj(req.GetUserMetadata()), RequestID: req.GetRequestId(),
+		UserMetadata: pj(req.GetUserMetadata()), RequestID: req.GetRequestId(), Links: linksJSON(req.GetLinks()),
 	}
 	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
 		return startResult{}, err
@@ -899,6 +909,9 @@ func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowserv
 	if len(req.GetRequestId()) > maxIDLength {
 		return nil, serviceerror.NewInvalidArgument("RequestId length exceeds limit.")
 	}
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
@@ -908,7 +921,8 @@ func (s *service) SignalWorkflowExecution(ctx context.Context, req *workflowserv
 		"SignalWorkflowExecution", req.GetWorkflowExecution().GetWorkflowId(), req.GetWorkflowExecution().GetRunId()); err != nil {
 		return nil, err
 	}
-	m := InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity()}
+	m := InboxMessage{Kind: "signal", Name: req.GetSignalName(), Input: pj(req.GetInput()), Header: pj(req.GetHeader()), Identity: req.GetIdentity(),
+		Links: linksJSON(req.GetLinks())}
 	if err := s.f.signal(ctx, req.GetWorkflowExecution(), m, req.GetRequestId()); err != nil {
 		return nil, err
 	}
@@ -923,12 +937,15 @@ func (s *service) RequestCancelWorkflowExecution(ctx context.Context, req *workf
 	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
 		return nil, err
 	}
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
 	first := req.GetFirstExecutionRunId()
 	exec := chainRun(req.GetWorkflowExecution(), first)
-	m := InboxMessage{Kind: "cancel", Identity: req.GetIdentity(), Reason: req.GetReason()}
+	m := InboxMessage{Kind: "cancel", Identity: req.GetIdentity(), Reason: req.GetReason(), Links: linksJSON(req.GetLinks())}
 	var sent *sentMessage
 	err := s.f.settledFor(ctx, func(settled bool) error {
 		return s.f.inTx(ctx, func(tx context.Context) error {
@@ -966,10 +983,13 @@ func (s *service) TerminateWorkflowExecution(ctx context.Context, req *workflows
 	if err := validateExecution(req.GetWorkflowExecution()); err != nil {
 		return nil, err
 	}
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return nil, err
+	}
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
 		return nil, err
 	}
-	runID, err := s.f.terminateRun(ctx, req.GetWorkflowExecution(), req.GetFirstExecutionRunId(), req.GetReason(), req.GetIdentity(), req.GetDetails())
+	runID, err := s.f.terminateRun(ctx, req.GetWorkflowExecution(), req.GetFirstExecutionRunId(), req.GetReason(), req.GetIdentity(), req.GetDetails(), req.GetLinks())
 	if err != nil {
 		return nil, err
 	}
@@ -1392,7 +1412,7 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 		e := newEvent(term.At, &historypb.WorkflowExecutionTerminatedEventAttributes{
 			Reason: term.Reason, Identity: term.Identity, Details: payloads(term.Details),
 		})
-		e.EventId, e.TaskId = last.EventId+1, term.TaskID
+		e.EventId, e.TaskId, e.Links = last.EventId+1, term.TaskID, decodeLinks(term.Links)
 		v.events = append(v.events, e)
 		v.closed = e
 	}

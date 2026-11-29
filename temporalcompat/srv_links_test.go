@@ -27,7 +27,6 @@ var srvLinks = []*commonpb.Link{
 }
 
 func TestSrvLinksTerminateWorkflow_LinksAttachedToEvent(t *testing.T) {
-	t.Skip("temporalcompat: request links are not written to history events")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "dont-care")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -59,7 +58,6 @@ func TestSrvLinksTerminateWorkflow_LinksAttachedToEvent(t *testing.T) {
 }
 
 func TestSrvLinksRequestCancelWorkflow_LinksAttachedToEvent(t *testing.T) {
-	t.Skip("temporalcompat: request links are not written to history events")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "dont-care")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -99,7 +97,6 @@ func TestSrvLinksRequestCancelWorkflow_LinksAttachedToEvent(t *testing.T) {
 }
 
 func TestSrvLinksSignalWorkflowExecution_LinksAttachedToEvent(t *testing.T) {
-	t.Skip("temporalcompat: request links are not written to history events")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "dont-care")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -141,7 +138,6 @@ func TestSrvLinksSignalWorkflowExecution_LinksAttachedToEvent(t *testing.T) {
 }
 
 func TestSrvLinksSignalWithStartWorkflowExecution_LinksAttachedToRelevantEvents(t *testing.T) {
-	t.Skip("temporalcompat: request links are not written to history events")
 	t.Parallel()
 	s := newSrvSuite(t, nil, "dont-care")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

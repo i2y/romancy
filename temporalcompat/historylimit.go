@@ -215,7 +215,7 @@ func (f *Frontend) overLimit(ctx context.Context, err error) error {
 		return err
 	}
 	exec := &commonpb.WorkflowExecution{WorkflowId: breach.wfID, RunId: breach.runID}
-	if _, err := f.terminateRun(ctx, exec, "", breach.reason, identityHistoryService, nil); err != nil {
+	if _, err := f.terminateRun(ctx, exec, "", breach.reason, identityHistoryService, nil, nil); err != nil {
 		return err
 	}
 	f.log.Warn("execution terminated: its history is past the limit", "wf", breach.wfID, "run", breach.runID, "reason", breach.reason)
@@ -225,7 +225,7 @@ func (f *Frontend) overLimit(ctx context.Context, err error) error {
 // terminateRun terminates the open run exec names (of the chain that
 // starts with first, when that is given) while its driver holds still
 // (withFrozen, terminateIn), and is the run's ID.
-func (f *Frontend) terminateRun(ctx context.Context, exec *commonpb.WorkflowExecution, first, reason, identity string, details *commonpb.Payloads) (runID string, err error) {
+func (f *Frontend) terminateRun(ctx context.Context, exec *commonpb.WorkflowExecution, first, reason, identity string, details *commonpb.Payloads, links []*commonpb.Link) (runID string, err error) {
 	exec = chainRun(exec, first)
 	err = f.withFrozen(ctx, f.openRunID(ctx, exec), func(ctx context.Context) error {
 		return f.inTx(ctx, func(tx context.Context) error {
@@ -236,7 +236,7 @@ func (f *Frontend) terminateRun(ctx context.Context, exec *commonpb.WorkflowExec
 			if first != "" && rec.FirstRunID != first {
 				return errNotInChain()
 			}
-			if err := f.terminateIn(tx, rec, reason, identity, details); err != nil {
+			if err := f.terminateIn(tx, rec, reason, identity, details, links); err != nil {
 				return err
 			}
 			rec.Open, rec.Status = false, statusTerminated

@@ -110,6 +110,9 @@ func checkStartOp(ctx context.Context, f *Frontend, req *workflowservice.StartWo
 		return err
 	}
 	req.SearchAttributes = sa
+	if err := validateLinks(req.GetLinks()); err != nil {
+		return err
+	}
 	switch {
 	case req.GetCronSchedule() != "":
 		return serviceerror.NewInvalidArgument("CronSchedule is not allowed.")

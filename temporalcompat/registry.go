@@ -375,6 +375,9 @@ type terminateRecord struct {
 	At       time.Time       `json:"at"`
 	// TaskID is the terminated event's TaskId (nextTaskID).
 	TaskID int64 `json:"task_id,omitempty"`
+	// Links are the terminate request's links (linksJSON), which the
+	// terminated event carries.
+	Links json.RawMessage `json:"links,omitempty"`
 }
 
 // publishInbox puts a message into a run's inbox, in tx. Waking the run is
