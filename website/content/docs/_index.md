@@ -32,6 +32,7 @@ Romancy is a lightweight durable execution framework for Go that runs as a **lib
 - 🔄 **Recur Pattern**: Erlang-style tail recursion for unbounded workflows without history growth
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery with near-zero latency
 - 🤖 **MCP Integration**: Expose workflows as MCP tools for AI assistants
+- 🕰️ **Temporal Compatibility (experimental)**: Run unmodified Temporal SDK workers and clients on Romancy's SQL database
 
 ## Use Cases
 
@@ -243,6 +244,7 @@ go get github.com/i2y/romancy
 - **[Lifecycle Hooks](core-features/hooks)**: Add observability and monitoring with custom hooks
 - **[CloudEvents HTTP Binding](core-features/events/cloudevents-http-binding)**: CloudEvents specification compliance and error handling
 - **[MCP Integration](integrations/mcp)**: Expose workflows as MCP tools for AI assistants
+- **[Temporal Compatibility](integrations/temporal)**: Run unmodified Temporal SDKs on Romancy's database (experimental)
 
 ## License
 

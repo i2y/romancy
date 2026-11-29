@@ -116,7 +116,7 @@ Result: map[message:Hello, World!]
 | Database | Use Case | Multi-Worker Support | Production Ready |
 |----------|----------|-------------------|------------------|
 | **SQLite** | Development, testing, single-process apps | Single-process only | Limited |
-| **PostgreSQL** | Production, multi-process/multi-pod systems | Yes | Yes (Recommended) |
+| **PostgreSQL 11+** | Production, multi-process/multi-pod systems | Yes | Yes (Recommended) |
 | **MySQL 8.0+** | Production, multi-process systems | Yes | Yes |
 
 ### SQLite (Default)
@@ -158,6 +158,8 @@ app := romancy.NewApp(
 - For production with multiple processes/pods, use PostgreSQL or MySQL 8.0+
 
 ### PostgreSQL
+
+Romancy needs PostgreSQL 11 or later.
 
 1. **Install PostgreSQL** (if not already installed)
 

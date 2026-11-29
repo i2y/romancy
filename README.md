@@ -164,7 +164,7 @@ go get github.com/i2y/romancy
 | Database | Use Case | Multi-Pod Support | Production Ready |
 |----------|----------|-------------------|------------------|
 | **SQLite** | Development, testing, single-process | ⚠️ Limited | ⚠️ Limited |
-| **PostgreSQL** | Production, multi-process/multi-pod | ✅ Yes | ✅ Recommended |
+| **PostgreSQL** | Production, multi-process/multi-pod | ✅ Yes | ✅ Recommended (11+) |
 | **MySQL** | Production, multi-process/multi-pod | ✅ Yes | ✅ Yes (8.0+) |
 
 **Important**: For multi-process or multi-pod deployments (K8s, Docker Compose with multiple replicas), use PostgreSQL or MySQL.
