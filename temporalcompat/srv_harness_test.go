@@ -28,6 +28,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
@@ -97,6 +98,14 @@ var payload = srvPayloadShim{}
 type srvPayloadShim struct{}
 
 func (srvPayloadShim) EncodeString(v string) *commonpb.Payload {
+	p, err := converter.GetDefaultDataConverter().ToPayload(v)
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+func (srvPayloadShim) EncodeBytes(v []byte) *commonpb.Payload {
 	p, err := converter.GetDefaultDataConverter().ToPayload(v)
 	if err != nil {
 		panic(err)
@@ -213,13 +222,19 @@ func (srvProtoutilsShim) MarshalAny(t require.TestingT, msg proto.Message) *anyp
 	return packed
 }
 
-var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks, ClientSuiteLimit: 10}
+var testcore = srvTestcoreShim{WaitForESToSettle: 300 * time.Millisecond, ErrNoTasks: errSrvNoTasks, ClientSuiteLimit: 10, DefaultPageSize: 5}
 
 type srvTestcoreShim struct {
 	WaitForESToSettle time.Duration
 	ErrNoTasks        error
 	ClientSuiteLimit  int
+	// DefaultPageSize is the server functional tests' page size (5).
+	DefaultPageSize int
 }
+
+// UseSQLVisibility is true here: temporalcompat has SQL-backed visibility,
+// so the server tests' Elasticsearch-only branches do not apply.
+func (srvTestcoreShim) UseSQLVisibility() bool { return true }
 
 func (srvTestcoreShim) NewContext() context.Context {
 	return srvVersionHeaders(srvContextWithTimeout(srvRPCTimeout))
@@ -321,6 +336,8 @@ var searchattribute = srvSearchAttributeShim{
 }
 
 type srvSearchAttributeShim struct {
+	MetadataType                       string
+	TestNameTypeMap                    srvSearchAttributeNameTypeMap
 	TemporalWorkerDeploymentVersion    string
 	TemporalWorkerDeployment           string
 	TemporalWorkflowVersioningBehavior string
@@ -340,6 +357,123 @@ func (srvSearchAttributeShim) QueryWithAnyNamespaceDivision(query string) string
 	return query
 }
 
+// srvSearchAttributeMetadataType is searchattribute.MetadataType.
+const srvSearchAttributeMetadataType = "type"
+
+func init() {
+	searchattribute.MetadataType = srvSearchAttributeMetadataType
+	// searchattribute.TestNameTypeMap: the custom search attributes of the
+	// server's functional test cluster.
+	searchattribute.TestNameTypeMap = srvSearchAttributeNameTypeMap{Custom: map[string]enumspb.IndexedValueType{
+		"CustomIntField":      enumspb.INDEXED_VALUE_TYPE_INT,
+		"CustomTextField":     enumspb.INDEXED_VALUE_TYPE_TEXT,
+		"CustomKeywordField":  enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"CustomDatetimeField": enumspb.INDEXED_VALUE_TYPE_DATETIME,
+		"CustomDoubleField":   enumspb.INDEXED_VALUE_TYPE_DOUBLE,
+		"CustomBoolField":     enumspb.INDEXED_VALUE_TYPE_BOOL,
+
+		"Int01":         enumspb.INDEXED_VALUE_TYPE_INT,
+		"Int02":         enumspb.INDEXED_VALUE_TYPE_INT,
+		"Int03":         enumspb.INDEXED_VALUE_TYPE_INT,
+		"Text01":        enumspb.INDEXED_VALUE_TYPE_TEXT,
+		"Keyword01":     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"Keyword02":     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"Keyword03":     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"Datetime01":    enumspb.INDEXED_VALUE_TYPE_DATETIME,
+		"Double01":      enumspb.INDEXED_VALUE_TYPE_DOUBLE,
+		"Bool01":        enumspb.INDEXED_VALUE_TYPE_BOOL,
+		"KeywordList01": enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	}}
+}
+
+// srvSearchAttributePredefined is the server's predefined search
+// attributes (searchattribute/defs.go), which NameTypeMap.getType finds
+// after the custom ones.
+var srvSearchAttributePredefined = map[string]enumspb.IndexedValueType{
+	"TemporalChangeVersion":              enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	"BinaryChecksums":                    enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	"BuildIds":                           enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	"BatcherNamespace":                   enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"BatcherUser":                        enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"TemporalScheduledStartTime":         enumspb.INDEXED_VALUE_TYPE_DATETIME,
+	"TemporalScheduledById":              enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"TemporalSchedulePaused":             enumspb.INDEXED_VALUE_TYPE_BOOL,
+	"TemporalNamespaceDivision":          enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"TemporalPauseInfo":                  enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	"TemporalWorkerDeploymentVersion":    enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"TemporalWorkflowVersioningBehavior": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	"TemporalWorkerDeployment":           enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+}
+
+// srvSearchAttributeNameTypeMap is the part of searchattribute.NameTypeMap
+// the ported tests use: custom field names to their types.
+type srvSearchAttributeNameTypeMap struct {
+	Custom map[string]enumspb.IndexedValueType
+}
+
+// typeOf is NameTypeMap.getType with the custom and predefined
+// categories, as Encode looks names up.
+func (m *srvSearchAttributeNameTypeMap) typeOf(name string) (enumspb.IndexedValueType, error) {
+	if t, ok := m.Custom[name]; ok {
+		return t, nil
+	}
+	if t, ok := srvSearchAttributePredefined[name]; ok {
+		return t, nil
+	}
+	return enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED, fmt.Errorf("invalid search attribute name: %s", name)
+}
+
+// Encode is the server's searchattribute.Encode: default-converter
+// payloads, with the type metadata of the type the map gives. A name the
+// map does not have keeps its payload without metadata, and Encode
+// returns the last such error.
+func (srvSearchAttributeShim) Encode(values map[string]any, nameTypeMap *srvSearchAttributeNameTypeMap) (*commonpb.SearchAttributes, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	fields := make(map[string]*commonpb.Payload, len(values))
+	var lastErr error
+	for name, value := range values {
+		p, err := converter.GetDefaultDataConverter().ToPayload(value)
+		if err != nil {
+			lastErr = err
+			fields[name] = nil
+			continue
+		}
+		fields[name] = p
+		if nameTypeMap != nil {
+			typ, err := nameTypeMap.typeOf(name)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			srvSetSearchAttributeType(p, typ)
+		}
+	}
+	return &commonpb.SearchAttributes{IndexedFields: fields}, lastErr
+}
+
+// EncodeValue is the server's searchattribute.EncodeValue.
+func (srvSearchAttributeShim) EncodeValue(value any, typ enumspb.IndexedValueType) (*commonpb.Payload, error) {
+	p, err := converter.GetDefaultDataConverter().ToPayload(value)
+	if err != nil {
+		return nil, err
+	}
+	srvSetSearchAttributeType(p, typ)
+	return p, nil
+}
+
+// srvSetSearchAttributeType is the server's setMetadataType.
+func srvSetSearchAttributeType(p *commonpb.Payload, typ enumspb.IndexedValueType) {
+	if typ == enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
+		return
+	}
+	if p.Metadata == nil {
+		p.Metadata = map[string][]byte{}
+	}
+	p.Metadata[srvSearchAttributeMetadataType] = []byte(typ.String())
+}
+
 type srvDynamicConfigSetting struct{ name string }
 
 func (s srvDynamicConfigSetting) Key() srvDynamicConfigSetting { return s }
@@ -354,6 +488,20 @@ type srvDynamicConfigShim struct {
 	EnableRequestIdRefLinks        srvDynamicConfigSetting
 	MaxCallbacksPerWorkflow        srvDynamicConfigSetting
 	WorkflowIdReuseMinimalInterval srvDynamicConfigSetting
+}
+
+var worker_versioning = srvWorkerVersioningShim{UnversionedSearchAttribute: "unversioned"}
+
+type srvWorkerVersioningShim struct {
+	UnversionedSearchAttribute string
+}
+
+// The build-ID search attribute values of go.temporal.io/server/common/worker_versioning.
+func (srvWorkerVersioningShim) UnversionedBuildIdSearchAttribute(buildID string) string {
+	return "unversioned:" + buildID
+}
+func (srvWorkerVersioningShim) VersionedBuildIdSearchAttribute(buildID string) string {
+	return "versioned:" + buildID
 }
 
 var scheduler = srvSchedulerShim{
@@ -492,6 +640,10 @@ func (s *srvSuite) Run(name string, f func()) bool {
 
 func (s *srvSuite) FrontendClient() workflowservice.WorkflowServiceClient {
 	return s.env.client.WorkflowService()
+}
+
+func (s *srvSuite) OperatorClient() operatorservice.OperatorServiceClient {
+	return s.env.client.OperatorService()
 }
 
 func (s *srvSuite) Namespace() srvNamespace { return srvNamespace(temporalcompat.Namespace) }

@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -84,6 +85,10 @@ func (f *Frontend) loadRuns(ctx context.Context) ([]*visRun, map[string]visibili
 	if err != nil {
 		return nil, nil, err
 	}
+	registered, err := f.customSearchAttributeTypes(ctx)
+	if err != nil {
+		return nil, nil, errSearchAttributeTypes(err)
+	}
 	runs := make([]*visRun, 0, len(objs))
 	for _, o := range objs {
 		rr := &runRecord{}
@@ -102,6 +107,7 @@ func (f *Frontend) loadRuns(ctx context.Context) ([]*visRun, map[string]visibili
 				f.log.Warn("visibility: memo does not decode", "run", rr.RunID, "error", err)
 			}
 		}
+		listed := listedSearchAttributes(v.sa, registered)
 		custom, used, err := visibility.DecodeSearchAttributes(v.sa, types)
 		if err != nil {
 			f.log.Warn("visibility: search attributes do not decode", "run", rr.RunID, "error", err)
@@ -112,6 +118,7 @@ func (f *Frontend) loadRuns(ctx context.Context) ([]*visRun, map[string]visibili
 				types[k] = t
 			}
 		}
+		v.sa = listed
 		v.vals = custom
 		maps.Copy(v.vals, rr.systemValues())
 		runs = append(runs, v)
@@ -200,9 +207,10 @@ func (f *Frontend) filterRuns(ctx context.Context, query string) ([]*visRun, *vi
 }
 
 // page is the page of runs after the token's run, and the token of the
-// next page (nil after the last one). A token holds the last run's values,
-// so a run that starts or closes between two pages does not shift the
-// pages after it.
+// next page. As in a Temporal server's SQL visibility, a full page has a
+// token, so the page after a full last one is empty and has none. A token
+// holds the last run's values, so a run that starts or closes between two
+// pages does not shift the pages after it.
 func page(runs []*visRun, q *visibility.Query, size int, token []byte) ([]*visRun, []byte, error) {
 	if len(token) > 0 {
 		after, err := decodeCursor(token)
@@ -214,12 +222,40 @@ func page(runs []*visRun, q *visibility.Query, size int, token []byte) ([]*visRu
 	if size <= 0 || size > maxPageSize {
 		size = maxPageSize
 	}
-	if len(runs) <= size {
+	if len(runs) < size {
 		return runs, nil, nil
 	}
 	runs = runs[:size]
 	next, err := encodeCursor(runs[size-1].vals)
 	return runs, next, err
+}
+
+// listedSearchAttributes are search attributes as a Temporal server's SQL
+// visibility lists them (processRowSearchAttributes): each payload of a
+// registered custom or predefined attribute has the attribute's type as its
+// "type" metadata, whatever type it was written with. The others are as
+// written. The result is a copy when a payload changes.
+func listedSearchAttributes(sa *commonpb.SearchAttributes, custom map[string]enumspb.IndexedValueType) *commonpb.SearchAttributes {
+	var out *commonpb.SearchAttributes
+	for name, p := range sa.GetIndexedFields() {
+		typ, err := searchAttributeType(custom, name, customSearchAttributeCategory|predefinedSearchAttributeCategory)
+		if err != nil || typ == enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED || p == nil ||
+			string(p.GetMetadata()[searchAttributeMetadataType]) == typ.String() {
+			continue
+		}
+		if out == nil {
+			out = proto.Clone(sa).(*commonpb.SearchAttributes)
+		}
+		q := out.GetIndexedFields()[name]
+		if q.Metadata == nil {
+			q.Metadata = map[string][]byte{}
+		}
+		q.Metadata[searchAttributeMetadataType] = []byte(typ.String())
+	}
+	if out == nil {
+		return sa
+	}
+	return out
 }
 
 func infos(runs []*visRun) []*workflowpb.WorkflowExecutionInfo {
@@ -258,7 +294,7 @@ func (s *service) ScanWorkflowExecutions(ctx context.Context, req *workflowservi
 	return &workflowservice.ScanWorkflowExecutionsResponse{Executions: res.GetExecutions(), NextPageToken: res.GetNextPageToken()}, nil
 }
 
-var groupByClause = regexp.MustCompile(`(?is)(?:^|\s)group\s+by\s+([A-Za-z_][A-Za-z0-9_]*)\s*$`)
+var groupByClause = regexp.MustCompile(`(?is)(?:^|\s)group\s+by\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*$`)
 
 func (s *service) CountWorkflowExecutions(ctx context.Context, req *workflowservice.CountWorkflowExecutionsRequest) (*workflowservice.CountWorkflowExecutionsResponse, error) {
 	if err := s.f.checkNamespace(req.GetNamespace()); err != nil {
@@ -266,9 +302,13 @@ func (s *service) CountWorkflowExecutions(ctx context.Context, req *workflowserv
 	}
 	query, groupBy := req.GetQuery(), ""
 	if m := groupByClause.FindStringSubmatchIndex(query); m != nil {
-		groupBy, query = query[m[2]:m[3]], query[:m[0]]
-		if groupBy != "ExecutionStatus" {
-			return nil, serviceerror.NewInvalidArgument("invalid query: 'group by' clause is only supported for ExecutionStatus search attribute")
+		fields := strings.Split(query[m[2]:m[3]], ",")
+		groupBy, query = strings.TrimSpace(fields[0]), query[:m[0]]
+		switch {
+		case len(fields) > 1:
+			return nil, serviceerror.NewInvalidArgument("invalid query: operation is not supported: 'group by' clause supports only a single field")
+		case groupBy != "ExecutionStatus":
+			return nil, serviceerror.NewInvalidArgument("invalid query: operation is not supported: 'group by' clause is only supported for ExecutionStatus search attribute")
 		}
 	}
 	runs, _, err := s.f.filterRuns(ctx, query)

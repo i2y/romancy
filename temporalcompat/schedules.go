@@ -70,9 +70,6 @@ const (
 	// scheduleFallback is how much later than the timer the Receive of a
 	// waiting schedule times out.
 	scheduleFallback = time.Second
-	// defaultSchedulePageSize is ListSchedules' page size when the request
-	// names none.
-	defaultSchedulePageSize = 1000
 	// scheduleRequestMemory is how many PatchSchedule and UpdateSchedule
 	// request IDs a schedule remembers, to apply a repeated request once.
 	scheduleRequestMemory = 100
@@ -853,7 +850,13 @@ func (f *Frontend) matchSchedules(ctx context.Context, query string) ([]*schedEn
 	if err != nil {
 		return nil, err
 	}
-	types["ScheduleId"] = enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	// ScheduleId is the schedule's ID unless a custom search attribute of
+	// that name is registered: a Temporal server then queries the custom
+	// attribute (QueryConverter.convertColName).
+	_, customScheduleID := types["ScheduleId"]
+	if !customScheduleID {
+		types["ScheduleId"] = enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	}
 	var entries []*schedEntry
 	for _, o := range objs {
 		rec := &schedRecord{}
@@ -875,7 +878,9 @@ func (f *Frontend) matchSchedules(ctx context.Context, query string) ([]*schedEn
 				types[k] = t
 			}
 		}
-		vals["ScheduleId"] = rec.ScheduleID
+		if !customScheduleID {
+			vals["ScheduleId"] = rec.ScheduleID
+		}
 		vals["TemporalSchedulePaused"] = rec.State.Schedule.GetState().GetPaused()
 		entries = append(entries, &schedEntry{rec: rec, vals: vals})
 	}
@@ -918,21 +923,27 @@ func (s *service) ListSchedules(ctx context.Context, req *workflowservice.ListSc
 		return nil, err
 	}
 	size := int(req.GetMaximumPageSize())
-	if size <= 0 {
-		size = defaultSchedulePageSize
+	if size <= 0 || size > maxPageSize {
+		size = maxPageSize
+	}
+	registered, err := f.customSearchAttributeTypes(ctx)
+	if err != nil {
+		return nil, errSearchAttributeTypes(err)
 	}
 	res := &workflowservice.ListSchedulesResponse{}
-	end := min(tok.Offset+size, len(entries))
-	for _, e := range entries[min(tok.Offset, len(entries)):end] {
+	start := min(tok.Offset, len(entries))
+	end := min(start+size, len(entries))
+	for _, e := range entries[start:end] {
 		memo, sa, err := e.rec.attributes()
 		if err != nil {
 			return nil, err
 		}
 		res.Schedules = append(res.Schedules, &schedulepb.ScheduleListEntry{
-			ScheduleId: e.rec.ScheduleID, Memo: memo, SearchAttributes: sa, Info: e.rec.State.ListInfo(),
+			ScheduleId: e.rec.ScheduleID, Memo: memo, SearchAttributes: listedSearchAttributes(sa, registered), Info: e.rec.State.ListInfo(),
 		})
 	}
-	if end < len(entries) {
+	// As the workflow lists (page): a full page has a token.
+	if end-start == size {
 		res.NextPageToken, _ = json.Marshal(schedPageToken{Offset: end})
 	}
 	return res, nil
