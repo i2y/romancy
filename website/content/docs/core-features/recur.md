@@ -257,6 +257,23 @@ var scheduledTask = romancy.DefineWorkflow("scheduled_task",
 )
 ```
 
+## Knowing when to Recur
+
+A workflow cannot choose a good fixed batch size for every input. `GetHistoryStats` reports the history recorded in the current iteration, so the workflow can recur when its history grows large:
+
+```go
+stats, err := romancy.GetHistoryStats(ctx)
+if err != nil {
+    return Result{}, err
+}
+if stats.Events > 1000 || stats.Bytes > 1<<20 {
+    _, err := romancy.Recur(ctx, state) // archives the history and continues with state
+    return Result{}, err
+}
+```
+
+`Events` is the number of history events, and `Bytes` is the total size of their stored payload data. The value does not include the record of the `GetHistoryStats` call itself. After a Recur, the new iteration's history starts with one event, the record of the Recur, which holds the new input. In workflow code the call is a recorded step: a replay returns the value the first run read, so branching on it stays deterministic. Inside an activity body it reads the current history without recording another event.
+
 ## Best Practices
 
 ### 1. Choose Appropriate Batch Sizes

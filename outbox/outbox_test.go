@@ -200,6 +200,9 @@ func (m *mockStorage) GetHistoryPaginated(ctx context.Context, instanceID string
 func (m *mockStorage) GetHistoryCount(ctx context.Context, instanceID string) (int64, error) {
 	return 0, nil
 }
+func (m *mockStorage) GetHistoryStats(ctx context.Context, instanceID string) (events int, bytes int64, err error) {
+	return 0, 0, nil
+}
 
 // TimerSubscriptionManager stubs
 func (m *mockStorage) RegisterTimerSubscription(ctx context.Context, sub *storage.TimerSubscription) error {

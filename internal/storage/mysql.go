@@ -993,6 +993,22 @@ func (s *MySQLStorage) GetHistoryCount(ctx context.Context, instanceID string) (
 	return count, err
 }
 
+// GetHistoryStats counts the live history rows of an instance and sums the
+// byte lengths of their payload columns, counting NULL as 0.
+func (s *MySQLStorage) GetHistoryStats(ctx context.Context, instanceID string) (events int, bytes int64, err error) {
+	conn := s.getConn(ctx)
+	var eventCount int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT COUNT(*), CAST(COALESCE(SUM(
+			COALESCE(LENGTH(event_data), 0) +
+				COALESCE(LENGTH(event_data_binary), 0)
+		), 0) AS SIGNED)
+		FROM workflow_history
+		WHERE instance_id = ?
+	`, instanceID).Scan(&eventCount, &bytes)
+	return int(eventCount), bytes, err
+}
+
 // --- Timer Subscription Manager ---
 
 // RegisterTimerSubscription registers a timer for a workflow.

@@ -234,6 +234,10 @@ var ErrCursorNotFound = storage.ErrCursorNotFound
 // recorded as the outcome of the step.
 var ErrInvalidArgument = errors.New("invalid argument")
 
+// ErrAppNotRunning is returned by operations accepted only while the app is
+// running: before Start, or once Shutdown has begun.
+var ErrAppNotRunning = errors.New("app is not running")
+
 // ErrRunAborted matches the error of a run that stopped without an outcome:
 // a step hit a storage error, the run lost its lock, or the worker is shutting
 // down. Nothing of the failed step is recorded; the instance stays running

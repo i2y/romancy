@@ -1619,7 +1619,7 @@ func (a *App) handleCloudEvent(w http.ResponseWriter, r *http.Request) {
 
 // errAppNotRunning refuses an incoming event while the app is not running:
 // before Start, or once Shutdown has begun.
-var errAppNotRunning = errors.New("app is not running")
+var errAppNotRunning = ErrAppNotRunning
 
 // acceptCloudEvent stores an incoming event before the endpoint answers 202
 // (SEMANTICS §3c): it publishes the event to its channel and, unless the event

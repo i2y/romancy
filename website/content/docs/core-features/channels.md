@@ -475,6 +475,65 @@ romancy.SendTo(ctx, targetInstanceID, "messages", Message{
 })
 ```
 
+## Sending from outside a workflow
+
+Workflow code publishes with `Publish` and `SendTo`. Code outside workflows — an HTTP handler, a CLI command, or a test — uses `SendToWorkflow` and `PublishToChannel`. Both functions require a running app and return once the message is stored; delivery to a waiting workflow follows right after.
+
+`SendToWorkflow` writes to the instance's direct channel. The workflow receives it with `Receive` after `Subscribe(ctx, "approval", romancy.ModeDirect)`, or with `WaitEvent(ctx, "approval")`:
+
+```go
+func approvalHandler(app *romancy.App) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        instanceID := r.PathValue("instanceID")
+
+        var body struct {
+            Approved bool   `json:"approved"`
+            Note     string `json:"note"`
+        }
+        if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+            http.Error(w, "invalid JSON", http.StatusBadRequest)
+            return
+        }
+
+        err := romancy.SendToWorkflow(r.Context(), app, instanceID, "approval", body)
+        if err != nil {
+            var notFound *romancy.WorkflowNotFoundError
+            switch {
+            case errors.As(err, &notFound):
+                http.Error(w, "workflow not found", http.StatusNotFound)
+            case errors.Is(err, romancy.ErrWorkflowAlreadyCompleted):
+                http.Error(w, "workflow already completed", http.StatusConflict)
+            default:
+                http.Error(w, "could not send approval", http.StatusInternalServerError)
+            }
+            return
+        }
+        w.WriteHeader(http.StatusAccepted)
+    }
+}
+```
+
+`PublishToChannel` writes to the channel itself, with the same delivery rules as `Publish`: every broadcast subscriber receives the message, and exactly one competing subscriber does:
+
+```go
+err := romancy.PublishToChannel(ctx, app, "orders", OrderAccepted{OrderID: "order-42"})
+if err != nil {
+    return err
+}
+```
+
+`WithMetadata` attaches metadata as it does for workflow code. On a sealed channel, pass `WithPublishCapability(token)`; without a valid capability the message is refused. If the context carries a Romancy storage transaction, the message commits or rolls back with that transaction.
+
+Errors include:
+
+- `romancy.ErrAppNotRunning`: the app has not started, or shutdown has begun
+- `romancy.ErrInvalidArgument`: an empty channel or instance ID, or data that cannot be encoded
+- `*romancy.WorkflowNotFoundError`: `SendToWorkflow`'s instance does not exist
+- `romancy.ErrWorkflowAlreadyCompleted`, `romancy.ErrWorkflowAlreadyFailed`, or `romancy.ErrWorkflowAlreadyCancelled`: the target instance is terminal
+- `romancy.ErrChannelForbidden`: the channel is sealed and the capability is missing or invalid
+
+No message is stored for these errors.
+
 ## See Also
 
 - **[Event Waiting](/docs/core-features/events/wait-event)**: Wait for external CloudEvents

@@ -269,6 +269,12 @@ type HistoryManager interface {
 
 	// GetHistoryCount returns the total number of history events for an instance.
 	GetHistoryCount(ctx context.Context, instanceID string) (int64, error)
+
+	// GetHistoryStats counts the live (not archived) history rows of an
+	// instance and sums the byte lengths of event_data and event_data_binary,
+	// counting NULL as 0. Inside a transaction it reads through that
+	// transaction.
+	GetHistoryStats(ctx context.Context, instanceID string) (events int, bytes int64, err error)
 }
 
 // TimerSubscriptionManager handles timer subscriptions.

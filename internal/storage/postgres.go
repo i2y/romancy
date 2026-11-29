@@ -906,6 +906,22 @@ func (s *PostgresStorage) GetHistoryCount(ctx context.Context, instanceID string
 	return count, err
 }
 
+// GetHistoryStats counts the live history rows of an instance and sums the
+// byte lengths of their payload columns, counting NULL as 0.
+func (s *PostgresStorage) GetHistoryStats(ctx context.Context, instanceID string) (events int, bytes int64, err error) {
+	conn := s.getConn(ctx)
+	var eventCount int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(
+			COALESCE(octet_length(event_data), 0) +
+				COALESCE(octet_length(event_data_binary), 0)
+		), 0)
+		FROM workflow_history
+		WHERE instance_id = $1
+	`, instanceID).Scan(&eventCount, &bytes)
+	return int(eventCount), bytes, err
+}
+
 // --- Timer Subscription Manager ---
 
 // RegisterTimerSubscription registers a timer for a workflow.

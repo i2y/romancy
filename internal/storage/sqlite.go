@@ -974,6 +974,22 @@ func (s *SQLiteStorage) GetHistoryCount(ctx context.Context, instanceID string) 
 	return count, err
 }
 
+// GetHistoryStats counts the live history rows of an instance and sums the
+// byte lengths of their payload columns, counting NULL as 0.
+func (s *SQLiteStorage) GetHistoryStats(ctx context.Context, instanceID string) (events int, bytes int64, err error) {
+	conn := s.getConn(ctx)
+	var eventCount int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(
+			COALESCE(LENGTH(CAST(event_data AS BLOB)), 0) +
+				COALESCE(LENGTH(CAST(event_data_binary AS BLOB)), 0)
+		), 0)
+		FROM workflow_history
+		WHERE instance_id = ?
+	`, instanceID).Scan(&eventCount, &bytes)
+	return int(eventCount), bytes, err
+}
+
 // --- Timer Subscription Manager ---
 
 // RegisterTimerSubscription registers a timer for a workflow.
