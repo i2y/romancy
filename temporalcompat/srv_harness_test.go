@@ -578,28 +578,30 @@ func (srvTestvarsFactory) New(t *testing.T) *srvTestVars {
 
 func (tv *srvTestVars) unique(key string) string { return tv.testName + "_" + key }
 
+// stringValue is testvars' getOrCreate: the number a With...Number clone
+// set applies from the first read on.
 func (tv *srvTestVars) stringValue(key string) string {
-	if v, ok := tv.values[key]; ok {
-		if n, ok := tv.numbers[key]; ok {
-			return fmt.Sprintf("%s_%d", v.(string), n)
-		}
-		return v.(string)
+	v, ok := tv.values[key]
+	if !ok {
+		v = tv.unique(key)
+		tv.values[key] = v
 	}
-	v := tv.unique(key)
-	tv.values[key] = v
-	return v
+	if n, ok := tv.numbers[key]; ok {
+		return fmt.Sprintf("%s_%d", v.(string), n)
+	}
+	return v.(string)
 }
 
 func (tv *srvTestVars) uuidValue(key string) string {
-	if v, ok := tv.values[key]; ok {
-		if n, ok := tv.numbers[key]; ok && n != 0 {
-			return fmt.Sprintf("%s_%d", v.(string), n)
-		}
-		return v.(string)
+	v, ok := tv.values[key]
+	if !ok {
+		v = srvUUID()
+		tv.values[key] = v
 	}
-	v := srvUUID()
-	tv.values[key] = v
-	return v
+	if n, ok := tv.numbers[key]; ok && n != 0 {
+		return fmt.Sprintf("%s_%d", v.(string), n)
+	}
+	return v.(string)
 }
 
 func (tv *srvTestVars) clone() *srvTestVars {

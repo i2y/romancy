@@ -45,10 +45,7 @@ func (r *run) successor(kind closeKind, failure *failurepb.Failure, result *comm
 				}},
 			}
 		}
-		var expiration time.Time // none: a nil timestamp is 1970, not zero
-		if e := r.attrs.GetWorkflowExecutionExpirationTime(); e != nil {
-			expiration = e.AsTime()
-		}
+		expiration := executionExpiration(r.in, r.attrs)
 		var wait time.Duration
 		wait, state = workflowRetry(p, retried, r.attrs.GetAttempt(), now, expiration)
 		if state == enumspb.RETRY_STATE_IN_PROGRESS {
@@ -136,7 +133,7 @@ func (r *run) nextAttrs(init enumspb.ContinueAsNewInitiator, wait time.Duration)
 		RetryPolicy: cur.GetRetryPolicy(), Attempt: 1,
 		// The execution timeout spans the chain: every successor keeps
 		// the expiration time.
-		WorkflowExecutionExpirationTime: cur.GetWorkflowExecutionExpirationTime(),
+		WorkflowExecutionExpirationTime: stampOrNil(executionExpiration(r.in, cur)),
 		CronSchedule:                    cur.GetCronSchedule(),
 		Priority:                        cur.GetPriority(),
 	}

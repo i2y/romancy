@@ -427,6 +427,10 @@ func (f *Frontend) updateStage(ctx context.Context, runID, id string) (enumspb.U
 type updState struct {
 	req      *updatepb.Request
 	accepted int64 // the WorkflowExecutionUpdateAccepted event; 0 until accepted
+	// durable: a WorkflowExecutionUpdateAdmitted event admitted the update
+	// (a reset reapplied it), whose accepted event then carries no request,
+	// as on a Temporal server.
+	durable bool
 }
 
 // takeUpdate takes an update request from the inbox: the next task
@@ -456,6 +460,14 @@ func (r *run) rejectUpdates(ids []string) {
 // applyUpdateEvent keeps track of the updates a recorded event accepts or
 // completes.
 func (r *run) applyUpdateEvent(e *historypb.HistoryEvent) {
+	if a := e.GetWorkflowExecutionUpdateAdmittedEventAttributes(); a != nil {
+		// The next task delivers it, as an update taken from the inbox.
+		id := a.GetRequest().GetMeta().GetUpdateId()
+		if _, ok := r.updates[id]; !ok {
+			r.updates[id] = &updState{req: a.GetRequest(), durable: true}
+			r.admitted = append(r.admitted, id)
+		}
+	}
 	if a := e.GetWorkflowExecutionUpdateAcceptedEventAttributes(); a != nil {
 		id := a.GetProtocolInstanceId()
 		u := r.updates[id]
@@ -477,6 +489,11 @@ func (r *run) applyUpdateEvent(e *historypb.HistoryEvent) {
 func (r *run) updateMessages(startedID int64) ([]*protocolpb.Message, error) {
 	msgs := make([]*protocolpb.Message, 0, len(r.admitted))
 	for _, id := range r.admitted {
+		if r.updates[id].durable {
+			// Its UpdateAdmitted event carries it to the worker, as on a
+			// Temporal server (Update.Send).
+			continue
+		}
 		body, err := anypb.New(r.updates[id].req)
 		if err != nil {
 			return nil, err
@@ -589,12 +606,22 @@ func (t *taskMessages) message(m *protocolpb.Message, add func(proto.Message) *h
 		if !admitted {
 			return t.unknown(id)
 		}
-		req := b.GetAcceptedRequest()
-		if req == nil {
-			req = t.r.updates[id].req
+		// As the server's onAcceptanceMsg (validateAcceptanceMsg): the event
+		// names the request message the server sent and carries the request
+		// it admitted, which an UpdateAdmitted event carries instead when
+		// there is one.
+		switch {
+		case b.GetAcceptedRequestSequencingEventId() == 0:
+			return badCommandf(badUpdateMessage, "invalid %T: accepted_request_sequencing_event_id is not set", b)
+		case b.GetAcceptedRequestMessageId() == "":
+			return badCommandf(badUpdateMessage, "invalid %T: accepted_request_message_id is not set", b)
+		}
+		req := t.r.updates[id].req
+		if t.r.updates[id].durable {
+			req = nil
 		}
 		e := add(&historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
-			ProtocolInstanceId: id, AcceptedRequestMessageId: b.GetAcceptedRequestMessageId(),
+			ProtocolInstanceId: id, AcceptedRequestMessageId: id + "/request",
 			AcceptedRequestSequencingEventId: b.GetAcceptedRequestSequencingEventId(), AcceptedRequest: req,
 		})
 		t.handled[id], t.accepted[id] = true, e.GetEventId()
@@ -612,8 +639,16 @@ func (t *taskMessages) message(m *protocolpb.Message, add func(proto.Message) *h
 		if acceptedID == 0 || t.completed[id] {
 			return t.unknown(id)
 		}
-		if b.GetOutcome().GetValue() == nil {
-			return badCommandf(badUpdateMessage, "the response to update %s has no outcome", id)
+		// As the server's validateResponseMsg.
+		switch {
+		case b.GetMeta() == nil:
+			return badCommandf(badUpdateMessage, "invalid %T: meta is not set", b)
+		case b.GetMeta().GetUpdateId() == "":
+			return badCommandf(badUpdateMessage, "invalid %T: meta.update_id is not set", b)
+		case b.GetMeta().GetUpdateId() != id:
+			return badCommandf(badUpdateMessage, "invalid %T: meta.update_id != %v", b, id)
+		case b.GetOutcome() == nil:
+			return badCommandf(badUpdateMessage, "invalid %T: outcome is not set", b)
 		}
 		add(&historypb.WorkflowExecutionUpdateCompletedEventAttributes{
 			Meta: b.GetMeta(), AcceptedEventId: acceptedID, Outcome: b.GetOutcome(),

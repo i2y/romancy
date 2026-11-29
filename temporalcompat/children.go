@@ -452,6 +452,7 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 	if err := f.notifySchedule(tx, rec); err != nil {
 		return err
 	}
+	afterCommit(tx, st, func(context.Context) { f.runTerminated(runID) })
 	if rec.Children {
 		if err := f.sendIn(tx, runID, InboxMessage{Kind: "terminated"}); err != nil {
 			return err

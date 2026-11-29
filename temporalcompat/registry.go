@@ -78,6 +78,8 @@ type runRecord struct {
 	ParentRunID      string          `json:"parent_run_id,omitempty"`
 	RootWorkflowID   string          `json:"root_workflow_id,omitempty"`
 	RootRunID        string          `json:"root_run_id,omitempty"`
+	// ResetRunID is the run that the last reset of this run created.
+	ResetRunID string `json:"reset_run_id,omitempty"`
 }
 
 // Status names, as Temporal's visibility spells them.

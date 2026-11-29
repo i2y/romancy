@@ -95,12 +95,18 @@ func (s *service) RespondWorkflowTaskFailed(ctx context.Context, req *workflowse
 
 func (s *service) PollActivityTaskQueue(ctx context.Context, req *workflowservice.PollActivityTaskQueueRequest) (*workflowservice.PollActivityTaskQueueResponse, error) {
 	s.f.pollers.record(req.GetTaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY, req.GetIdentity(), time.Now().UTC())
-	it, ok := s.f.atQueue(req.GetTaskQueue().GetName()).pop(ctx, pollWait)
-	if !ok {
-		return &workflowservice.PollActivityTaskQueueResponse{}, nil
+	deadline := time.Now().Add(pollWait)
+	for {
+		it, ok := s.f.atQueue(req.GetTaskQueue().GetName()).pop(ctx, time.Until(deadline))
+		if !ok {
+			return &workflowservice.PollActivityTaskQueueResponse{}, nil
+		}
+		if s.f.atTerminated(it) {
+			continue // its attempt ends when the driver stops
+		}
+		it.take(req.GetIdentity())
+		return it.resp, nil
 	}
-	it.take(req.GetIdentity())
-	return it.resp, nil
 }
 
 func (s *service) RecordActivityTaskHeartbeat(ctx context.Context, req *workflowservice.RecordActivityTaskHeartbeatRequest) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
@@ -1070,12 +1076,16 @@ func (s *service) DescribeWorkflowExecution(ctx context.Context, req *workflowse
 		info.CloseTime = v.closed.EventTime
 		info.ExecutionDuration = durationpb.New(v.closed.EventTime.AsTime().Sub(info.ExecutionTime.AsTime()))
 	}
-	if exp := a.GetWorkflowExecutionExpirationTime(); exp != nil {
-		ext.ExecutionExpirationTime = exp
+	// As a Temporal server's mutable state: the run expiration time is
+	// the zero time without a run timeout. A reset run counts both from
+	// the reset, shows its time as the last reset's, and the run it reset
+	// points at it.
+	ext.ExecutionExpirationTime = stampOrNil(executionExpiration(v.in, a))
+	ext.RunExpirationTime = timestamppb.New(runExpiration(v.in, a))
+	if orig := a.GetOriginalExecutionRunId(); orig != "" && orig != v.in.RunID {
+		ext.LastResetTime = info.StartTime
 	}
-	if d := a.GetWorkflowRunTimeout().AsDuration(); d > 0 {
-		ext.RunExpirationTime = timestamppb.New(info.ExecutionTime.AsTime().Add(d))
-	}
+	ext.ResetRunId = v.resetRunID
 	return &workflowservice.DescribeWorkflowExecutionResponse{
 		ExecutionConfig: &workflowpb.WorkflowExecutionConfig{
 			TaskQueue:                  &taskqueuepb.TaskQueue{Name: a.GetTaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -1128,6 +1138,8 @@ type execView struct {
 	closed *historypb.HistoryEvent
 	// attempts are the recorded activity attempts, by scheduled event ID.
 	attempts map[int64]*activityAttempts
+	// resetRunID is the run that the last reset of this run created.
+	resetRunID string
 }
 
 // currentRun is the run ID of a workflow ID's current run.
@@ -1178,7 +1190,7 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 	if inst == nil || !strings.HasPrefix(inst.WorkflowName, "temporal/") {
 		return nil, notFound
 	}
-	v := &execView{inst: inst, attrs: &historypb.WorkflowExecutionStartedEventAttributes{}}
+	v := &execView{inst: inst, attrs: &historypb.WorkflowExecutionStartedEventAttributes{}, resetRunID: vis.ResetRunID}
 	if err := json.Unmarshal(inst.InputData, &v.in); err != nil {
 		return nil, fmt.Errorf("decode input of %s: %w", runID, err)
 	}
@@ -1188,7 +1200,9 @@ func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, err
 	if err := decodeInto(v.in.Attrs, v.attrs); err != nil {
 		return nil, err
 	}
-	v.events = []*historypb.HistoryEvent{startedEvent(v.in, v.attrs)}
+	if v.events, err = firstEvents(v.in, v.attrs); err != nil {
+		return nil, fmt.Errorf("decode first events of %s: %w", runID, err)
+	}
 	var term *terminateRecord
 	var after int64
 	for {

@@ -142,6 +142,11 @@ func (f *Frontend) pendingActivity(v *execView, e *historypb.HistoryEvent, cance
 	a := e.GetActivityTaskScheduledEventAttributes()
 	policy := a.GetRetryPolicy()
 	scheduledAt := e.GetEventTime().AsTime()
+	if v.in.Reset != nil && scheduledAt.Before(v.in.StartTime) {
+		// Pending at the reset point: scheduled again at the reset, as on a
+		// Temporal server (failInflightActivity).
+		scheduledAt = v.in.StartTime
+	}
 	p := &workflowpb.PendingActivityInfo{
 		ActivityId: a.GetActivityId(), ActivityType: a.GetActivityType(), Priority: a.GetPriority(),
 		MaximumAttempts: policy.GetMaximumAttempts(),

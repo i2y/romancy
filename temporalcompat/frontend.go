@@ -832,6 +832,37 @@ func (f *Frontend) dropAT(it *atItem) {
 	f.mu.Unlock()
 }
 
+// runTerminated takes the activity tasks of a run that a terminate closed
+// off their queues as the terminate commits, before the run's driver stops
+// their attempts, and marks the run so that a poll drops the tasks an
+// attempt queues until then (atTerminated): no worker gets one after the
+// terminate returned, as a Temporal server's matching drops the task of a
+// closed run (RecordActivityTaskStarted refuses it).
+func (f *Frontend) runTerminated(runID string) {
+	f.mu.Lock()
+	if lr := f.runs[runID]; lr != nil {
+		lr.terminated.Store(true)
+	}
+	var its []*atItem
+	for _, it := range f.ats {
+		if _, r := tokenWorkflowIDs([]byte(it.token)); r == runID && it.q != nil {
+			its = append(its, it)
+		}
+	}
+	f.mu.Unlock()
+	for _, it := range its {
+		it.q.remove(it)
+	}
+}
+
+// atTerminated reports whether a terminate closed the run of an activity
+// task (runTerminated).
+func (f *Frontend) atTerminated(it *atItem) bool {
+	_, runID := tokenWorkflowIDs([]byte(it.token))
+	lr := f.local(runID)
+	return lr != nil && lr.terminated.Load()
+}
+
 func (f *Frontend) claimAT(token []byte) *atItem {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1104,6 +1135,10 @@ type localRun struct {
 	// (freezeRun); gone closes when the run stops running in this process.
 	freeze chan freezeReq
 	gone   chan struct{}
+	// terminated is set as a terminate that closed the run commits, before
+	// the driver stops: activity polls drop the run's tasks from then on
+	// (runTerminated).
+	terminated atomic.Bool
 	// ended is the last attempt that ended of each activity (by its
 	// scheduled event ID), which the run may still be recording
 	// (run.attempt). A Temporal server changes an activity's info in the

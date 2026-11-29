@@ -146,6 +146,9 @@ func newEvent(t time.Time, attrs proto.Message) *historypb.HistoryEvent {
 	case *historypb.ExternalWorkflowExecutionCancelRequestedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_CANCEL_REQUESTED
 		e.Attributes = &historypb.HistoryEvent_ExternalWorkflowExecutionCancelRequestedEventAttributes{ExternalWorkflowExecutionCancelRequestedEventAttributes: a}
+	case *historypb.WorkflowExecutionUpdateAdmittedEventAttributes:
+		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED
+		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionUpdateAdmittedEventAttributes{WorkflowExecutionUpdateAdmittedEventAttributes: a}
 	case *historypb.WorkflowExecutionUpdateAcceptedEventAttributes:
 		e.EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
 		e.Attributes = &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{WorkflowExecutionUpdateAcceptedEventAttributes: a}
@@ -406,6 +409,14 @@ func (f *Frontend) continueAsNewReasons(size, startedID int64) []enumspb.Suggest
 func encodeString(s string) *commonpb.Payloads {
 	data, _ := json.Marshal(s)
 	return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: data}}}
+}
+
+// stampOrNil is t as a timestamp, nil for the zero time.
+func stampOrNil(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t)
 }
 
 func pj(m proto.Message) json.RawMessage {

@@ -47,6 +47,27 @@ type StartInput struct {
 	// TaskID is event 1's TaskId (nextTaskID), given when the run is
 	// created.
 	TaskID int64 `json:"task_id,omitempty"`
+	// Reset is set on a run that ResetWorkflowExecution created; StartTime
+	// is then the reset's time.
+	Reset *ResetStart `json:"reset,omitempty"`
+}
+
+// ResetStart is how a run that ResetWorkflowExecution created begins
+// (reset.go): with the events of the base run up to the reset point, then
+// the events the reset wrote after them, as a Temporal server's reset run
+// begins on a fork of the base run's history.
+type ResetStart struct {
+	BaseRunID string          `json:"base_run_id"`
+	History   json.RawMessage `json:"history"` // protojson History, from event 1
+}
+
+// firstEvents are the events a run begins with: event 1, made from its
+// input, or for a reset run the history the reset gave it.
+func firstEvents(in StartInput, attrs *historypb.WorkflowExecutionStartedEventAttributes) ([]*historypb.HistoryEvent, error) {
+	if in.Reset == nil {
+		return []*historypb.HistoryEvent{startedEvent(in, attrs)}, nil
+	}
+	return decodeEvents(in.Reset.History)
 }
 
 // Output is the romancy output of a Temporal run.
@@ -416,14 +437,53 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 // execution timeout comes first.
 func runDeadline(in StartInput, a *historypb.WorkflowExecutionStartedEventAttributes) (deadline time.Time, expires bool) {
 	if d := a.GetWorkflowRunTimeout().AsDuration(); d > 0 {
-		deadline = in.StartTime.Add(a.GetFirstWorkflowTaskBackoff().AsDuration() + d)
+		deadline = runTimeoutFrom(in, a).Add(d)
 	}
-	if e := a.GetWorkflowExecutionExpirationTime(); e != nil && !e.AsTime().IsZero() {
-		if exp := e.AsTime(); deadline.IsZero() || !deadline.Before(exp) {
+	if exp := executionExpiration(in, a); !exp.IsZero() {
+		if deadline.IsZero() || !deadline.Before(exp) {
 			deadline, expires = exp, true
 		}
 	}
 	return deadline, expires
+}
+
+// runTimeoutFrom is when a run's run timeout starts to count: at its start
+// plus the backoff before its first task, or for a reset run at the reset,
+// as on a Temporal server (RefreshExpirationTimeoutTask).
+func runTimeoutFrom(in StartInput, a *historypb.WorkflowExecutionStartedEventAttributes) time.Time {
+	if in.Reset != nil {
+		return in.StartTime
+	}
+	return in.StartTime.Add(a.GetFirstWorkflowTaskBackoff().AsDuration())
+}
+
+// executionExpiration is when a run's execution timeout ends it (zero:
+// never): the expiration time its chain carries, or for a reset run its
+// execution timeout from the reset, as on a Temporal server
+// (RefreshExpirationTimeoutTask), which the runs after it carry.
+func executionExpiration(in StartInput, a *historypb.WorkflowExecutionStartedEventAttributes) time.Time {
+	if d := a.GetWorkflowExecutionTimeout().AsDuration(); in.Reset != nil && d > 0 {
+		return in.StartTime.Add(d)
+	}
+	if e := a.GetWorkflowExecutionExpirationTime(); e != nil && !e.AsTime().IsZero() {
+		return e.AsTime()
+	}
+	return time.Time{}
+}
+
+// runExpiration is a Temporal server's WorkflowRunExpirationTime of a run:
+// its run timeout's end, not after its execution timeout's; zero when it
+// has no run timeout.
+func runExpiration(in StartInput, a *historypb.WorkflowExecutionStartedEventAttributes) time.Time {
+	d := a.GetWorkflowRunTimeout().AsDuration()
+	if d == 0 {
+		return time.Time{}
+	}
+	at := runTimeoutFrom(in, a).Add(d)
+	if exp := executionExpiration(in, a); !exp.IsZero() && at.After(exp) {
+		at = exp
+	}
+	return at
 }
 
 func shortID(id string) string {
@@ -437,8 +497,27 @@ func (r *run) execute() (Output, error) {
 	if err := romancy.Subscribe(r.ctx, Inbox, romancy.ModeDirect); err != nil {
 		return Output{}, err
 	}
-	r.history = []*historypb.HistoryEvent{startedEvent(r.in, r.attrs)}
-	r.histBytes = eventBytes(r.history[0])
+	first, err := firstEvents(r.in, r.attrs)
+	if err != nil {
+		return Output{}, errHistory("first events: %v", err)
+	}
+	if r.in.Reset == nil {
+		r.history = first
+		r.histBytes = eventBytes(first[0])
+	} else {
+		r.apply(first, false)
+		// As a Temporal server's reset (AddWorkflowTaskFailedEvent with
+		// RESET_WORKFLOW), the run's workflow task attempts start again,
+		// also after a retry that a worker started, whose failure the
+		// history does not get.
+		r.wtAttempt, r.closeAttempted, r.schedSticky = 1, false, false
+		// As a Temporal server's reset (failInflightActivity), the
+		// activities pending at the reset point are scheduled again at the
+		// reset.
+		for _, a := range r.acts {
+			a.scheduledAt = r.in.StartTime
+		}
+	}
 	for k := 1; ; k++ {
 		rec, ok, err := r.peekRound(k)
 		if err != nil {
@@ -483,7 +562,13 @@ func (r *run) execute() (Output, error) {
 	if _, ok := r.ctx.GetCachedResultRaw("terminate"); ok {
 		return r.terminated()
 	}
-	if r.k == 0 && r.wtAttempt == 1 {
+	if r.k == 0 && r.wtAttempt == 1 && r.in.Reset != nil {
+		// The reset scheduled a normal task, never a speculative one, and
+		// the activities pending at the reset point go out at once.
+		r.forceTask = true
+		r.effects()
+	}
+	if r.k == 0 && r.wtAttempt == 1 && r.in.Reset == nil {
 		// SignalWithStart's signal is event 2.
 		if r.in.Signal != nil {
 			r.carry = append(r.carry, r.inboxEvent(*r.in.Signal)...)
@@ -624,6 +709,12 @@ func (r *run) apply(events []*historypb.HistoryEvent, unstuck bool) {
 			r.lastStarted = a.WorkflowTaskCompletedEventAttributes.GetStartedEventId()
 			r.wtAttempt, r.closeAttempted = 1, false
 		case *historypb.HistoryEvent_WorkflowTaskFailedEventAttributes:
+			if a.WorkflowTaskFailedEventAttributes.GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW {
+				// A reset run's next task is attempt 1 on the normal queue,
+				// as on a Temporal server (AddWorkflowTaskFailedEvent).
+				r.wtAttempt, r.closeAttempted, r.schedSticky = 1, false, false
+				break
+			}
 			if a.WorkflowTaskFailedEventAttributes.GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND {
 				// New events came while the task closed the workflow: a new
 				// task with them at once, not a failed attempt. As on the
@@ -1740,6 +1831,11 @@ func (r *run) addLate(it *wtItem, b *wtBuild, partial bool, inputs []*historypb.
 func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) error {
 	now := timestamppb.New(time.Now().UTC())
 	if !b.afterLate || len(b.late) == 0 || r.wtAttempt == 1 {
+		if s := b.sched.GetEventTime().AsTime(); !now.AsTime().After(s) {
+			// Only a task whose scheduled event the start writes has its
+			// time (atBatchEnd); the clock may not have moved since.
+			now = timestamppb.New(s.Add(time.Microsecond))
+		}
 		r.f.takeAt(it, tr.identity, tr.tq.GetName(), now)
 		return nil
 	}
