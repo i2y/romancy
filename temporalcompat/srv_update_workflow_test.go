@@ -4900,7 +4900,13 @@ func TestSrvUpdateWorkflowSpeculativeWorkflowTask_QueryFailureClearsWFContext(t 
 		// But first query must not time out before 2nd query reached server,
 		// because 2 queries overflow the query buffer (default size 1),
 		// which leads to clearing of WF context.
-		shortCtx, cancel := context.WithTimeout(testcore.NewContext(), 100*time.Millisecond)
+		// temporalcompat: 1s under the race detector, which can hold the
+		// second query back for more than 100ms.
+		timeout := 100 * time.Millisecond
+		if raceDetector {
+			timeout = time.Second
+		}
+		shortCtx, cancel := context.WithTimeout(testcore.NewContext(), timeout)
 		defer cancel()
 		queryResp, err := s.FrontendClient().QueryWorkflow(shortCtx, &workflowservice.QueryWorkflowRequest{
 			Namespace: s.Namespace().String(),
