@@ -877,7 +877,30 @@ type wtBuild struct {
 	// newOnly: the task goes to its worker in the response to a heartbeat
 	// (updateMessages).
 	newOnly bool
-	events  []*historypb.HistoryEvent // the round in flight, numbered
+	// stampLate: the server writes the task's started event only when the
+	// task ends (a later attempt, or a speculative task still speculative),
+	// with the identity and worker version stamp of what ends it
+	// (lateStamp), not of the poll that took it. Set when a worker takes the
+	// task (takeTask).
+	stampLate bool
+	events    []*historypb.HistoryEvent // the round in flight, numbered
+}
+
+// lateStamp gives task b's started event, when the server writes it only
+// as the task ends (stampLate), the identity and worker version stamp of
+// what ends it: a completion's or a failure's, none for a timeout
+// (AddWorkflowTaskTimedOutEvent), the history service's for a force close
+// (FailWorkflowTask). The event is replaced, not changed: readers of the
+// task in flight may hold it. It returns the started event.
+func (r *run) lateStamp(b *wtBuild, identity string, stamp *commonpb.WorkerVersionStamp) *historypb.HistoryEvent {
+	if !b.stampLate {
+		return b.started
+	}
+	started := proto.Clone(b.started).(*historypb.HistoryEvent)
+	a := started.GetWorkflowTaskStartedEventAttributes()
+	a.Identity, a.WorkerVersion = identity, stamp //nolint:staticcheck // as the server
+	b.events[len(b.events)-1], b.started = started, started
+	return started
 }
 
 // written reports whether the task's scheduled event is in the history
@@ -1124,6 +1147,7 @@ func (r *run) workflowTask() (err error) {
 		case res.completed != nil:
 			c := res.completed
 			if r.heartbeatTimedOut(c, it) {
+				started = r.lateStamp(b, "", nil)
 				// As on a Temporal server, a run that only heartbeated its
 				// task for WorkflowTaskHeartbeatTimeout: the task times out
 				// instead, and the next one is scheduled on the normal
@@ -1147,6 +1171,7 @@ func (r *run) workflowTask() (err error) {
 				r.f.answerQueries(r.wfID, r.runID, c.GetQueryResults(), true)
 				return nil
 			}
+			started = r.lateStamp(b, c.GetIdentity(), c.GetWorkerVersionStamp()) //nolint:staticcheck // as the server
 			done := newEvent(time.Now(), completedAttrs(c, sched.EventId, started.EventId))
 			done.EventId = id
 			tm := r.taskMessages(c.GetMessages())
@@ -1302,8 +1327,10 @@ func (r *run) workflowTask() (err error) {
 		case res.failed != nil:
 			r.log.Warn("workflow task failed", "attempt", r.wtAttempt, "cause", res.failed.GetCause().String(),
 				"failure", res.failed.GetFailure().GetMessage())
+			started = r.lateStamp(b, res.failed.GetIdentity(), res.failed.GetWorkerVersion())                                              //nolint:staticcheck // as the server
 			return failTask(res.failed.GetCause(), res.failed.GetFailure(), res.failed.GetIdentity(), res.failed.GetBinaryChecksum(), nil) //nolint:staticcheck // as the server
 		case res.timedOut:
+			started = r.lateStamp(b, "", nil)
 			// As the server's timer queue: the timeout (a transient
 			// attempt's is not written), the inputs that came meanwhile and
 			// the scheduled event of a task that is not transient (one
@@ -1354,6 +1381,14 @@ func (r *run) forceClosedTask(b *wtBuild, taken, speculative bool) []*historypb.
 		evs = append(evs, b.events[:len(b.events)-1]...)
 	default:
 		evs = append(evs, b.events...)
+		if b.stampLate {
+			// The force close writes a speculative task's started event
+			// (FailWorkflowTask): the history service's.
+			started := proto.Clone(b.started).(*historypb.HistoryEvent)
+			a := started.GetWorkflowTaskStartedEventAttributes()
+			a.Identity, a.WorkerVersion = identityHistoryService, nil //nolint:staticcheck // as the server
+			evs[len(evs)-1] = started
+		}
 		failed := newEvent(time.Now(), &historypb.WorkflowTaskFailedEventAttributes{
 			ScheduledEventId: b.sched.EventId, StartedEventId: b.started.EventId,
 			Cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND, Identity: identityHistoryService,
@@ -1824,9 +1859,22 @@ func (r *run) dispatch(b *wtBuild, stickyQ string, msgs []*protocolpb.Message) (
 		if err != nil || n == 0 {
 			return err
 		}
+		// The server writes the task's events now
+		// (convertSpeculativeWorkflowTaskToNormal), its started event with
+		// no worker's identity: readers of the task in flight see it so.
+		started := proto.Clone(b.started).(*historypb.HistoryEvent)
+		a := started.GetWorkflowTaskStartedEventAttributes()
+		a.Identity, a.WorkerVersion = "", nil //nolint:staticcheck // as the server
 		r.f.mu.Lock()
 		it.speculative = false
+		if it.started == b.started {
+			// A copy: the response the worker got may share it.full.
+			full := slices.Clone(it.full)
+			full[len(full)-1] = started
+			it.full, it.started = full, started
+		}
 		r.f.mu.Unlock()
+		b.events[len(b.events)-1], b.started, b.stampLate = started, started, false
 		buffering()
 		return nil
 	}
@@ -2070,6 +2118,7 @@ func (r *run) takeTask(it *wtItem, b *wtBuild, partial bool, tr takeRequest) err
 			// time (atBatchEnd); the clock may not have moved since.
 			now = timestamppb.New(s.Add(time.Microsecond))
 		}
+		b.stampLate = r.wtAttempt > 1 || (b.speculative && len(b.late) == 0)
 		r.f.takeAt(it, tr, now)
 		return nil
 	}
