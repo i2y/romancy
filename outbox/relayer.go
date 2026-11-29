@@ -1,6 +1,7 @@
 package outbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -320,8 +321,11 @@ func setOutboxData(ce *cloudevents.Event, event *storage.OutboxEvent) error {
 	case mediatype.IsJSON(mediatype.Of(contentType)):
 		ce.DataEncoded = event.EventData
 	default:
+		// Only a JSON string is its text: json.Unmarshal of null into a
+		// string succeeds and leaves it empty.
 		var text string
-		if json.Unmarshal(event.EventData, &text) == nil {
+		if trimmed := bytes.TrimSpace(event.EventData); len(trimmed) > 0 && trimmed[0] == '"' &&
+			json.Unmarshal(trimmed, &text) == nil {
 			ce.DataEncoded = []byte(text)
 		} else {
 			ce.DataEncoded = event.EventData

@@ -139,6 +139,9 @@ func TestRelayer_SendsEachRowAsWritten(t *testing.T) {
 		{"an object with text/plain is its JSON text", func(t *testing.T, s storage.Storage, _ *sql.DB) {
 			require.NoError(t, SendEventTransactional(storageContext{s}, "t", "s", map[string]int{"a": 1}, WithContentType("text/plain")))
 		}, "text/plain", `{"a":1}`},
+		{"null with text/plain is its JSON text", func(t *testing.T, s storage.Storage, _ *sql.DB) {
+			require.NoError(t, SendEventTransactional(storageContext{s}, "t", "s", any(nil), WithContentType("text/plain")))
+		}, "text/plain", "null"},
 		{"a row with an empty data_type is JSON", func(t *testing.T, _ storage.Storage, db *sql.DB) {
 			_, err := db.Exec(`INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
 				VALUES ('e1', 't', 's', '{"a":1}', '', 'application/json', 'pending')`)
