@@ -783,7 +783,7 @@ type srvAny struct{}
 func (srvAny) Payloads() *commonpb.Payloads          { return srvMustPayloads("test") }
 func (srvAny) String() string                        { return "test" }
 func (srvAny) Int() int                              { return 1 }
-func (srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(100 * time.Hour) }
+func (srvAny) InfiniteTimeout() *durationpb.Duration { return durationpb.New(10 * time.Hour) }
 
 // --- update workflow helpers ----------------------------------------------------
 //
@@ -852,21 +852,24 @@ func (s *srvSuite) updateRequestFromMessage(t require.TestingT, requestMsg *prot
 	return srvUnmarshalAny[*updatepb.Request](t, requestMsg.GetBody())
 }
 
+// The update message helpers are common/testing/updateutils'.
+
 func (s *srvSuite) UpdateAcceptMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
 	s.t.Helper()
-	return []*protocolpb.Message{srvUpdateProtocolMessage(requestMsg.GetProtocolInstanceId(), tv.MessageID()+"_update-accepted", &updatepb.Acceptance{
+	updRequest := s.updateRequestFromMessage(s.t, requestMsg)
+	return []*protocolpb.Message{srvUpdateProtocolMessage(updRequest.GetMeta().GetUpdateId(), tv.MessageID()+"_update-accepted", &updatepb.Acceptance{
 		AcceptedRequestMessageId:         requestMsg.GetId(),
 		AcceptedRequestSequencingEventId: requestMsg.GetEventId(),
-		AcceptedRequest:                  s.updateRequestFromMessage(s.t, requestMsg),
+		AcceptedRequest:                  updRequest,
 	})}
 }
 
 func (s *srvSuite) UpdateCompleteMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
 	s.t.Helper()
-	protocolInstanceID := requestMsg.GetProtocolInstanceId()
-	return []*protocolpb.Message{srvUpdateProtocolMessage(protocolInstanceID, tv.MessageID()+"_update-completed", &updatepb.Response{
-		Meta:    &updatepb.Meta{UpdateId: protocolInstanceID, Identity: tv.ClientIdentity()},
-		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: payloads.EncodeString("success-result-of-" + protocolInstanceID)}},
+	updRequest := s.updateRequestFromMessage(s.t, requestMsg)
+	return []*protocolpb.Message{srvUpdateProtocolMessage(updRequest.GetMeta().GetUpdateId(), tv.MessageID()+"_update-completed", &updatepb.Response{
+		Meta:    updRequest.GetMeta(),
+		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: payloads.EncodeString("success-result-of-" + updRequest.GetMeta().GetUpdateId())}},
 	})}
 }
 
@@ -876,11 +879,15 @@ func (s *srvSuite) UpdateAcceptCompleteMessages(tv *srvTestVars, requestMsg *pro
 
 func (s *srvSuite) UpdateRejectMessages(tv *srvTestVars, requestMsg *protocolpb.Message) []*protocolpb.Message {
 	s.t.Helper()
-	return []*protocolpb.Message{srvUpdateProtocolMessage(requestMsg.GetProtocolInstanceId(), tv.MessageID()+"_update-rejected", &updatepb.Rejection{
+	updRequest := s.updateRequestFromMessage(s.t, requestMsg)
+	return []*protocolpb.Message{srvUpdateProtocolMessage(updRequest.GetMeta().GetUpdateId(), tv.MessageID()+"_update-rejected", &updatepb.Rejection{
 		RejectedRequestMessageId:         requestMsg.GetId(),
 		RejectedRequestSequencingEventId: requestMsg.GetEventId(),
-		RejectedRequest:                  s.updateRequestFromMessage(s.t, requestMsg),
-		Failure:                          &failurepb.Failure{Message: "rejection-of-" + tv.UpdateID()},
+		RejectedRequest:                  updRequest,
+		Failure: &failurepb.Failure{
+			Message:     "rejection-of-" + updRequest.GetMeta().GetUpdateId(),
+			FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}},
+		},
 	})}
 }
 
@@ -1407,7 +1414,7 @@ func srvErrorType(err error) string {
 
 // --- small subset of common/testing/taskpoller -------------------------------
 
-var errSrvNoWorkflowTaskAvailable = errors.New("no workflow task available")
+var errSrvNoWorkflowTaskAvailable = errors.New("taskpoller test helper timed out while waiting for the PollWorkflowTaskQueue API response, meaning no workflow task was ever created")
 var errSrvNoActivityTaskAvailable = errors.New("no activity task available")
 
 var taskpoller = srvTaskpollerShim{}
@@ -1436,16 +1443,36 @@ func (p *srvModernTaskPoller) PollAndHandleWorkflowTask(
 	p.t.Helper()
 	ctx, cancel := srvPollCtx()
 	defer cancel()
-	resp, err := p.client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+	req := &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: p.namespace,
 		TaskQueue: tv.TaskQueue(),
 		Identity:  tv.WorkerIdentity(),
-	})
+	}
+	resp, err := p.client.PollWorkflowTaskQueue(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to poll workflow task: %w", err)
 	}
 	if resp == nil || len(resp.TaskToken) == 0 {
-		return nil, errSrvNoWorkflowTaskAvailable
+		return nil, fmt.Errorf("failed to poll workflow task: %w", errSrvNoWorkflowTaskAvailable)
+	}
+	// As taskpoller's pollTask: it reads the rest of the history, and
+	// hands the handler the poll's response as it came.
+	if resp.History == nil {
+		return nil, errors.New("failed to poll workflow task: history is nil")
+	}
+	if len(resp.History.Events) == 0 && req.TaskQueue.GetKind() != enumspb.TASK_QUEUE_KIND_STICKY {
+		return nil, errors.New("failed to poll workflow task: history events are empty")
+	}
+	for token := resp.NextPageToken; token != nil; {
+		page, err := p.client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:     p.namespace,
+			Execution:     resp.WorkflowExecution,
+			NextPageToken: token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to poll workflow task: %w", err)
+		}
+		token = page.NextPageToken
 	}
 	reply, handlerErr := handler(resp)
 	if handlerErr != nil {
