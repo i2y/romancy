@@ -798,7 +798,9 @@ func (a *App) runTimerCheckWithContext(ctx context.Context) {
 
 // runDeadlineLoop runs check when the earliest deadline returned by
 // nextDeadline is due and at least every interval. kick asks it to read the
-// earliest deadline again because this process registered a newer one.
+// earliest deadline again because this process registered a newer one. The
+// first check runs at once: deadlines that passed while no leader ran (a
+// restart, a failover) fire without waiting for the interval.
 func (a *App) runDeadlineLoop(
 	ctx context.Context,
 	kick <-chan struct{},
@@ -809,7 +811,7 @@ func (a *App) runDeadlineLoop(
 	deadlineErrorMessage string,
 	observer func(),
 ) {
-	timer := time.NewTimer(a.planDeadlineWake(interval, nextDeadline, deadlineErrorMessage))
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 
 	for {
