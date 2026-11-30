@@ -205,7 +205,6 @@ func TestPlanScheduleDue(t *testing.T) {
 		require.Zero(t, plan.State.Missed)
 		require.Equal(t, epoch, plan.State.LastFire)
 	})
-
 }
 
 func startScheduleTestApp(t *testing.T, register func(app *App), opts ...Option) *App {

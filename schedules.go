@@ -972,7 +972,7 @@ func applyScheduleControlRequest(ctx *WorkflowContext, state *scheduleState, wir
 
 // applyScheduleControl applies one control to the state. It reports whether
 // the state changed; a nonempty rejection is the request's answer instead.
-func applyScheduleControl(ctx *WorkflowContext, state *scheduleState, msg scheduleControlMessage, now time.Time) (bool, string, error) {
+func applyScheduleControl(ctx *WorkflowContext, state *scheduleState, msg scheduleControlMessage, now time.Time) (changed bool, rejection string, err error) {
 	switch msg.Type {
 	case "pause":
 		if state.Definition.Paused && state.Definition.Note == msg.Note {
