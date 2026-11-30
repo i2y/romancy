@@ -60,8 +60,8 @@ type StartInput struct {
 // the events the reset wrote after them, as a Temporal server's reset run
 // begins on a fork of the base run's history.
 type ResetStart struct {
-	BaseRunID string          `json:"base_run_id"`
-	History   json.RawMessage `json:"history"` // protojson History, from event 1
+	BaseRunID string `json:"base_run_id"`
+	History   []byte `json:"history"` // proto binary History, from event 1
 	// Point is the last event of the base run that History begins with: a
 	// Temporal server's LowestCommonAncestorEventId. A child initiated up
 	// to it may run already, started by the base run (startChild).
@@ -85,9 +85,9 @@ type Output struct {
 
 // Round is the record of one workflow task (round:<k>).
 type Round struct {
-	K        int             `json:"k"`
-	Receives int             `json:"receives"` // Receive calls on the inbox since the previous round
-	History  json.RawMessage `json:"history"`  // protojson History: the events the round added
+	K        int    `json:"k"`
+	Receives int    `json:"receives"` // Receive calls on the inbox since the previous round
+	History  []byte `json:"history"`  // proto binary History: the events the round added
 	// Unhandled marks the round recorded instead of a closing one because
 	// a message reached the inbox first (roundInput.Unhandled).
 	Unhandled bool `json:"unhandled,omitempty"`
@@ -2699,7 +2699,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		stickyTimeout = 0
 	}
 	in := roundInput{
-		Round: Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: events}),
+		Round: Round{K: k, Receives: r.sinceRound, History: encodeEvents(events),
 			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq, Attempt: attempt, Quiet: quiet},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
@@ -2712,7 +2712,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		cl.Parent = parentOf(r.attrs)
 		in.Close = cl
 		if unhandled != nil {
-			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: pj(&historypb.History{Events: unhandled}), Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
+			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: encodeEvents(unhandled), Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
 			if alt.u != nil {
 				in.UnhandledUpdates = alt.u.changes
 			}

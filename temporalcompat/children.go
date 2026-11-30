@@ -479,7 +479,7 @@ func (f *Frontend) terminateIn(tx context.Context, rec *wfRecord, reason, identi
 			return err
 		}
 		if len(held.events) > 0 {
-			term.Events = pj(&historypb.History{Events: withTaskIDs(held.events)})
+			term.Events = encodeEvents(withTaskIDs(held.events))
 		}
 		historyLength = held.next
 	}

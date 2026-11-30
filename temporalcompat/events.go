@@ -452,10 +452,23 @@ func payloads(raw json.RawMessage) *commonpb.Payloads {
 	return p
 }
 
-func decodeEvents(raw json.RawMessage) ([]*historypb.HistoryEvent, error) {
+// encodeEvents is the proto binary of a History of events: the form in
+// which rounds, reset runs and terminates store their events (decodeEvents).
+func encodeEvents(events []*historypb.HistoryEvent) []byte {
+	b, err := proto.Marshal(&historypb.History{Events: events})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func decodeEvents(raw []byte) ([]*historypb.HistoryEvent, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
 	h := &historypb.History{}
-	if err := decodeInto(raw, h); err != nil {
-		return nil, fmt.Errorf("decode round history: %w", err)
+	if err := proto.Unmarshal(raw, h); err != nil {
+		return nil, fmt.Errorf("decode history events: %w", err)
 	}
 	return h.Events, nil
 }

@@ -159,7 +159,7 @@ func (f *Frontend) resetIn(tx context.Context, req *workflowservice.ResetWorkflo
 	in := StartInput{
 		Namespace: ns, WorkflowID: wfID, RunID: resetRunID, Attrs: pj(attrs), StartTime: now,
 		RequestID: req.GetRequestId(), UserMetadata: v.in.UserMetadata,
-		Reset: &ResetStart{BaseRunID: baseRunID, History: pj(&historypb.History{Events: events}), Point: point},
+		Reset: &ResetStart{BaseRunID: baseRunID, History: encodeEvents(events), Point: point},
 	}
 	if err := createRun(tx, st, newRun{in: in, attrs: attrs}); err != nil {
 		return startResult{}, err
