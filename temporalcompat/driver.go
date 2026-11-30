@@ -2682,8 +2682,8 @@ type unhandledRound struct {
 
 // roundHistoryTotals is the size and length of the history after events,
 // from the size and next event ID before them.
-func roundHistoryTotals(size, nextID int64, events []*historypb.HistoryEvent) (int64, int64) {
-	count := nextID - 1
+func roundHistoryTotals(before, nextID int64, events []*historypb.HistoryEvent) (size, count int64) {
+	size, count = before, nextID-1
 	for _, e := range events {
 		size += eventBytes(e)
 		count = e.GetEventId()

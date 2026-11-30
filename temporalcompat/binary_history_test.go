@@ -102,7 +102,7 @@ func TestRoundRowsStoreBinaryHistory(t *testing.T) {
 	}
 	sort.Slice(rounds, func(i, j int) bool { return rounds[i].K < rounds[j].K })
 
-	var roundEvents []*historypb.HistoryEvent
+	roundEvents := make([]*historypb.HistoryEvent, 0, len(history))
 	for _, round := range rounds {
 		if len(round.History) == 0 || round.History[0] != '"' {
 			t.Fatalf("round %d history is %s, want a base64 JSON string", round.K, round.History)
