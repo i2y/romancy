@@ -15,13 +15,15 @@ import (
 
 // Requests are point-to-point messages with a durable answer. They use
 // framework channels: the request travels on the instance's direct channel of
-// "romancy.request.{name}", and the states of its answer are appended to
-// "romancy.reply:{instanceID}:{requestID}". Channel names starting with
-// "romancy." are reserved for the framework.
+// "durax.request.{name}", and the states of its answer are appended to
+// "durax.reply:{instanceID}:{requestID}". The protocol is the same in edda
+// and shikibu (SEMANTICS §3f), so a caller of any runtime reaches a workflow
+// of any runtime. Channel names starting with "durax." or "romancy." are
+// reserved for the frameworks.
 
 const (
-	requestChannelPrefix = "romancy.request."
-	replyChannelPrefix   = "romancy.reply:"
+	requestChannelPrefix = "durax.request."
+	replyChannelPrefix   = "durax.reply:"
 )
 
 // ErrRequestRejected matches the error Request returns for a request the workflow rejected.

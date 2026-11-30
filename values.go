@@ -14,7 +14,7 @@ import (
 
 // valuePath is the actor-FS path of the value instanceID publishes under key.
 func valuePath(instanceID, key string) string {
-	return fmt.Sprintf("/actor/%s/.romancy/values/%s", instanceID, key)
+	return fmt.Sprintf("/actor/%s/.durax/values/%s", instanceID, key)
 }
 
 // validateValueKey rejects the keys that cannot name one value file.

@@ -27,7 +27,7 @@ type requestCallResult[T any] struct {
 }
 
 func requestReplyChannelForTest(instanceID, requestID string) string {
-	return "romancy.reply:" + instanceID + ":" + requestID
+	return "durax.reply:" + instanceID + ":" + requestID
 }
 
 func requestReplyStatesForTest(t *testing.T, app *App, channel string) []string {
@@ -147,7 +147,7 @@ func TestRequestWithSameIDReturnsFirstAnswer(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 	require.Equal(t, int32(1), deliveries.Load(), "the workflow received the reused request ID again")
-	messages, err := app.Storage().ChannelMessagesAfter(ctx, "romancy.request.add:"+id, 0)
+	messages, err := app.Storage().ChannelMessagesAfter(ctx, "durax.request.add:"+id, 0)
 	require.NoError(t, err)
 	require.Len(t, messages, 1, "the answered request was sent again")
 }

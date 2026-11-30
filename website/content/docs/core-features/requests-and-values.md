@@ -48,7 +48,7 @@ func progressHandler(app *romancy.App) http.HandlerFunc {
 
 From workflow code `SetValue` is a recorded step: a replay does not write the value again. Inside an activity body it writes in the activity's transaction, so a failing and rolled-back activity does not publish it. Keys are non-empty, at most 200 bytes, and cannot contain `/`.
 
-Values are files of the instance's [actor filesystem](/docs/actor-os), under `/actor/{instanceID}/.romancy/values/`. `FSList` of the instance's own directory lists them; leave that directory to `SetValue`.
+Values are files of the instance's [actor filesystem](/docs/actor-os), under `/actor/{instanceID}/.durax/values/`, as the value's JSON. `FSList` of the instance's own directory lists them; leave that directory to `SetValue`. edda and shikibu use the same files, so `GetValue` reads the values of their workflows too, and theirs read the values of romancy's.
 
 ## Requests
 
@@ -145,7 +145,7 @@ A workflow can end after receiving a request but before answering it. The waitin
 
 ## Reserved channel names
 
-Requests are built on framework channels named `romancy.request.{name}` and `romancy.reply:{instanceID}:{requestID}`. These are implementation details; do not publish or subscribe to them directly. Channel names starting with `romancy.` are reserved for the framework.
+Requests are built on framework channels named `durax.request.{name}` and `durax.reply:{instanceID}:{requestID}`. edda and shikibu speak the same protocol, so a request can go from an app of one runtime to a workflow of another. Do not publish or subscribe to these channels directly. Channel names starting with `durax.` or `romancy.` are reserved for the frameworks.
 
 ## See Also
 

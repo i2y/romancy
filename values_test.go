@@ -73,7 +73,7 @@ func TestSetValueReplayDoesNotWriteAgain(t *testing.T) {
 	id, err := StartWorkflow(ctx, app, wf, struct{}{})
 	require.NoError(t, err)
 
-	path := fmt.Sprintf("/actor/%s/.romancy/values/%s", id, "progress")
+	path := fmt.Sprintf("/actor/%s/.durax/values/%s", id, "progress")
 	require.Eventually(t, func() bool {
 		obj, err := app.Storage().FSGet(ctx, path)
 		return err == nil && obj != nil && obj.Version == 1
