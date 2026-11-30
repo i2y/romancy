@@ -67,30 +67,6 @@ func patchMarkerCount(t *testing.T, app *App, instanceID, patchID string) int {
 	return count
 }
 
-func patchMarkerCountQuiet(app *App, instanceID, patchID string) int {
-	events, _, err := app.Storage().GetHistoryPaginated(context.Background(), instanceID, 0, 1000)
-	if err != nil {
-		return -1
-	}
-	count := 0
-	for _, event := range events {
-		if event.EventType != storage.HistoryPatchMarker {
-			continue
-		}
-		if patchID == "" || event.ActivityID == replay.PatchMarkerActivityPrefix+patchID {
-			count++
-		}
-	}
-	return count
-}
-
-func waitForPatchMarkerCount(t *testing.T, app *App, instanceID, patchID string, want int) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		return patchMarkerCountQuiet(app, instanceID, patchID) == want
-	}, 2*time.Second, 10*time.Millisecond, "patch marker count for %q did not become %d", patchID, want)
-}
-
 func patchOutputString(t *testing.T, instance *storage.WorkflowInstance) string {
 	t.Helper()
 	var out string

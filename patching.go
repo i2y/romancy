@@ -43,7 +43,7 @@ func Patched(ctx *WorkflowContext, id string) bool {
 	if execCtx == nil {
 		return true
 	}
-	if len(id) == 0 || len(id) > maxPatchIDBytes {
+	if id == "" || len(id) > maxPatchIDBytes {
 		slog.Error("invalid patch ID",
 			"instance_id", ctx.InstanceID(),
 			"patch_id_length", len(id),
