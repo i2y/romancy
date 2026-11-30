@@ -368,6 +368,43 @@ func blockingChildWorkflow(channel string) *WorkflowFunc[string, string] {
 	})
 }
 
+// TestLinkedChildCancelRetriesWhileItsLockIsHeld: a parent that ends while
+// its linked child is in the middle of a run (the child's lock is held)
+// cancels the child once the lock is released, without the leader sweep,
+// which runs once an hour in this test app.
+func TestLinkedChildCancelRetriesWhileItsLockIsHeld(t *testing.T) {
+	app, cleanup := startChildrenTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	const childID = "linked-child-locked-when-parent-ends"
+	child := blockingChildWorkflow("linked-locked-release")
+	parent := DefineWorkflow("linked_locked_parent", func(ctx *WorkflowContext, _ string) (string, error) {
+		return ExecuteChild(ctx, child, "x", WithChildInstanceID(childID))
+	})
+	RegisterWorkflow(app, child)
+	RegisterWorkflow(app, parent)
+	parentID, err := StartWorkflow(ctx, app, parent, "x")
+	require.NoError(t, err)
+	require.True(t, waitForStatus(t, ctx, app, parentID, storage.StatusWaitingForMessage, 5*time.Second))
+	require.True(t, waitForStatus(t, ctx, app, childID, storage.StatusWaitingForMessage, 5*time.Second))
+
+	// Hold the child's lock, as a run of the child in progress does.
+	holder := storage.NewLockIdentity("another-worker")
+	acquired, err := app.Storage().TryAcquireLock(ctx, childID, holder, 300)
+	require.NoError(t, err)
+	require.True(t, acquired)
+
+	require.NoError(t, CancelWorkflow(ctx, app, parentID, "test cancel"))
+	time.Sleep(200 * time.Millisecond)
+	inst, err := app.Storage().GetInstance(ctx, childID)
+	require.NoError(t, err)
+	require.Equal(t, storage.StatusWaitingForMessage, inst.Status, "the child's lock is held, so it cannot be cancelled yet")
+
+	require.NoError(t, app.Storage().ReleaseLock(ctx, childID, holder))
+	require.True(t, waitForStatus(t, ctx, app, childID, storage.StatusCancelled, 3*time.Second),
+		"the linked child was not cancelled once its lock was released")
+}
+
 func TestParentEndCancelsLinkedChild(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

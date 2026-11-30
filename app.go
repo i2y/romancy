@@ -70,6 +70,11 @@ type App struct {
 	requestWaiters   map[string]*requestWaiter
 	requestWaitersMu sync.Mutex
 
+	// Linked children whose cancel is being tried again because a run held
+	// their lock (retryLinkedCancel), so that one retry runs per child.
+	linkedCancelRetries   map[string]bool
+	linkedCancelRetriesMu sync.Mutex
+
 	// Concurrency control semaphores
 	resumptionSem *semaphore.Weighted
 	timerSem      *semaphore.Weighted
@@ -116,20 +121,21 @@ func NewApp(opts ...Option) *App {
 	}
 
 	app := &App{
-		config:             config,
-		hooks:              config.hooks,
-		workflows:          make(map[string]any),
-		workflowRunners:    make(map[string]replay.WorkflowRunner),
-		workflowHashes:     make(map[string]string),
-		eventHandlers:      make(map[string]string),
-		requestWaiters:     make(map[string]*requestWaiter),
-		resumptionSem:      semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
-		timerSem:           semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
-		messageSem:         semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
-		resumeWakeEvent:    make(chan struct{}, 1),
-		outboxWakeEvent:    make(chan struct{}, 1),
-		timerDeadlineWake:  make(chan struct{}, 1),
-		channelTimeoutWake: make(chan struct{}, 1),
+		config:              config,
+		hooks:               config.hooks,
+		workflows:           make(map[string]any),
+		workflowRunners:     make(map[string]replay.WorkflowRunner),
+		workflowHashes:      make(map[string]string),
+		eventHandlers:       make(map[string]string),
+		requestWaiters:      make(map[string]*requestWaiter),
+		linkedCancelRetries: make(map[string]bool),
+		resumptionSem:       semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
+		timerSem:            semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
+		messageSem:          semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
+		resumeWakeEvent:     make(chan struct{}, 1),
+		outboxWakeEvent:     make(chan struct{}, 1),
+		timerDeadlineWake:   make(chan struct{}, 1),
+		channelTimeoutWake:  make(chan struct{}, 1),
 	}
 	// Every worker can continue a schedule, so the built-in workflow carries
 	// no source hash.
@@ -2153,15 +2159,93 @@ func (a *App) restartRecurredInstance(ctx context.Context, instanceID string) {
 }
 
 // cancelLinkedTargets cancels the targets of linked-child monitors whose
-// watcher ended, logging a failure (a target locked by a running run, say)
-// and going on: the leader sweep is the backstop for what is left.
+// watcher ended. A target whose lock a run holds (the child is in the middle
+// of a run) is tried again shortly (retryLinkedCancel); any other failure is
+// logged. The leader sweep is the backstop for what is left.
 func (a *App) cancelLinkedTargets(ctx context.Context, links []storage.MonitorLink) {
 	for _, link := range links {
 		reason := fmt.Sprintf("parent workflow %s ended", link.WatcherInstanceID)
-		if err := a.cancelWorkflow(ctx, link.TargetInstanceID, reason); err != nil {
+		err := a.cancelWorkflow(ctx, link.TargetInstanceID, reason)
+		switch {
+		case errors.Is(err, errWorkflowLockedByAnotherWorker):
+			a.retryLinkedCancel(link.TargetInstanceID, reason)
+		case err != nil:
 			a.logLoopError("error cancelling linked child", err, "instance_id", link.TargetInstanceID)
 		}
 	}
+}
+
+// A linked child whose cancel found its lock held is tried again after
+// linkedCancelRetryMin, then twice as long each time up to
+// linkedCancelRetryMax, for linkedCancelRetryFor. A run holds the lock only
+// while it runs and releases it when it suspends or ends, so the cancel
+// usually succeeds within moments. A child still locked after that is left
+// to the leader sweep.
+const (
+	linkedCancelRetryMin = 50 * time.Millisecond
+	linkedCancelRetryMax = time.Second
+	linkedCancelRetryFor = 30 * time.Second
+)
+
+// retryLinkedCancel tries again, in the background, to cancel a linked child
+// whose lock was held. One retry runs per child at a time. It is a
+// background task of the app: Shutdown cancels it and waits for it, and
+// before Start or once Shutdown has begun it does nothing (the sweep of a
+// running worker is the backstop).
+func (a *App) retryLinkedCancel(instanceID, reason string) {
+	a.linkedCancelRetriesMu.Lock()
+	if a.linkedCancelRetries[instanceID] {
+		a.linkedCancelRetriesMu.Unlock()
+		return
+	}
+	ctx, tracked := a.beginRun()
+	if !tracked {
+		a.linkedCancelRetriesMu.Unlock()
+		return
+	}
+	a.linkedCancelRetries[instanceID] = true
+	a.linkedCancelRetriesMu.Unlock()
+
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			a.linkedCancelRetriesMu.Lock()
+			delete(a.linkedCancelRetries, instanceID)
+			a.linkedCancelRetriesMu.Unlock()
+		}()
+		delay := linkedCancelRetryMin
+		deadline := time.Now().Add(linkedCancelRetryFor)
+		for {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			instance, err := a.storage.GetInstance(ctx, instanceID)
+			if err != nil {
+				a.logLoopError("error reading linked child", err, "instance_id", instanceID)
+				return
+			}
+			if instance == nil || storage.IsTerminalStatus(instance.Status) {
+				return // it ended in the meantime: nothing to cancel
+			}
+			err = a.cancelWorkflow(ctx, instanceID, reason)
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, errWorkflowLockedByAnotherWorker) {
+				a.logLoopError("error cancelling linked child", err, "instance_id", instanceID)
+				return
+			}
+			if time.Now().After(deadline) {
+				a.logLoopError("linked child is still locked, leaving its cancel to the leader sweep", err, "instance_id", instanceID)
+				return
+			}
+			delay = min(delay*2, linkedCancelRetryMax)
+		}
+	}()
 }
 
 // handleLivenessProbe handles the liveness probe.
