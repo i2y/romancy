@@ -341,6 +341,7 @@ func (a *App) initStorage() error {
 	a.engine = replay.NewEngine(a.storage, a.hooks, a.config.workerID)
 
 	a.engine.SetChannelWaitHook(a.recheckChannelWait)
+	a.engine.SetChannelWaitPendingHook(func(context.Context, string) { a.WakeResumption() })
 
 	// Set up compensation runner to execute compensations via the global registry
 	a.engine.SetCompensationRunner(func(ctx context.Context, instanceID, funcName string, arg []byte) error {
@@ -1951,7 +1952,25 @@ func cloudEventChannelMessage(event *CloudEvent) (payload messagePayload, metada
 // This is the App-level version of wakeWaitingSubscribers from channels.go.
 // Targeted delivery is handled via dynamic channel names (e.g., "channel:instance_id").
 func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storage.ChannelMessage) {
-	channelName := message.Channel
+	a.deliverWaitingChannelSubscribers(ctx, message.Channel, message)
+}
+
+// WakeChannelSubscribers makes the subscribers waiting on channel take what
+// is pending for them now, instead of after a sweep finds them. Code that
+// stores a message on channel through the storage in its own transaction
+// calls it after the transaction commits. Each delivery is lock-first and
+// records the oldest message the subscriber may receive; an instance whose
+// lock another worker holds is skipped. When a delivery happens, this worker
+// looks for resumable instances now.
+func (a *App) WakeChannelSubscribers(ctx context.Context, channel string) {
+	a.deliverWaitingChannelSubscribers(ctx, channel, nil)
+}
+
+// deliverWaitingChannelSubscribers wakes the subscribers waiting on
+// channelName; trigger is the message whose publish prompted the wake, nil
+// when the wake is for the channel rather than one stored message. The
+// delivery itself records the oldest message its subscriber may receive.
+func (a *App) deliverWaitingChannelSubscribers(ctx context.Context, channelName string, trigger *storage.ChannelMessage) {
 	// Find waiting subscribers
 	waitingSubs, err := a.storage.GetChannelSubscribersWaiting(ctx, channelName)
 	if err != nil {
@@ -1971,7 +1990,7 @@ func (a *App) wakeWaitingChannelSubscribers(ctx context.Context, message *storag
 			ctx,
 			sub.InstanceID,
 			channelName,
-			message,
+			trigger,
 			storage.NewLockIdentity(a.config.workerID),
 			lockTimeoutSec,
 		)

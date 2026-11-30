@@ -36,11 +36,13 @@ type CachedResult struct {
 
 // Engine handles workflow execution with deterministic replay.
 type Engine struct {
-	storage            storage.Storage
-	hooks              hooks.WorkflowHooks
-	workerID           string
-	compensationRunner CompensationRunner
-	channelWaitHook    ChannelWaitHook
+	storage                           storage.Storage
+	hooks                             hooks.WorkflowHooks
+	workerID                          string
+	compensationRunner                CompensationRunner
+	channelWaitHook                   ChannelWaitHook
+	channelWaitPendingHook            ChannelWaitPendingHook
+	beforeChannelWaitRegistrationHook BeforeChannelWaitRegistrationHook
 }
 
 // NewEngine creates a new replay engine.
@@ -726,6 +728,10 @@ func (e *Engine) handleChannelMessageSuspend(ctx context.Context, instanceID str
 		t := time.Now().UTC().Add(*sig.Timeout)
 		timeoutAt = &t
 	}
+	channels := append([]string{sig.Channel}, sig.AlsoChannels...)
+	if e.beforeChannelWaitRegistrationHook != nil {
+		e.beforeChannelWaitRegistrationHook(ctx, instanceID, channels)
+	}
 	// registered=false means a message was already pending at registration
 	// time: the instance is left 'running' and unlocked so a resumption
 	// replays it and Receive drains the pending message.
@@ -736,8 +742,12 @@ func (e *Engine) handleChannelMessageSuspend(ctx context.Context, instanceID str
 		}
 		return fmt.Errorf("failed to register channel receive: %w", err)
 	}
-	if registered && e.channelWaitHook != nil {
-		e.channelWaitHook(ctx, instanceID, append([]string{sig.Channel}, sig.AlsoChannels...))
+	if registered {
+		if e.channelWaitHook != nil {
+			e.channelWaitHook(ctx, instanceID, channels)
+		}
+	} else if e.channelWaitPendingHook != nil {
+		e.channelWaitPendingHook(ctx, instanceID)
 	}
 
 	return nil
@@ -866,6 +876,28 @@ type ChannelWaitHook func(ctx context.Context, instanceID string, channels []str
 // SetChannelWaitHook sets the hook called after a channel wait commits.
 func (e *Engine) SetChannelWaitHook(hook ChannelWaitHook) {
 	e.channelWaitHook = hook
+}
+
+// ChannelWaitPendingHook is called after a run released its lock without
+// registering its channel wait because a message was already pending. The
+// instance is left running and unlocked for a resumption that drains it.
+type ChannelWaitPendingHook func(ctx context.Context, instanceID string)
+
+// SetChannelWaitPendingHook sets the hook called when a pending message
+// keeps a channel wait from being registered.
+func (e *Engine) SetChannelWaitPendingHook(hook ChannelWaitPendingHook) {
+	e.channelWaitPendingHook = hook
+}
+
+// BeforeChannelWaitRegistrationHook is called immediately before a channel
+// receive wait is registered. It is a test seam for the window after
+// Receive's own pending check; production engines leave it nil.
+type BeforeChannelWaitRegistrationHook func(ctx context.Context, instanceID string, channels []string)
+
+// SetBeforeChannelWaitRegistrationHook sets the test seam called before a
+// channel receive wait is registered.
+func (e *Engine) SetBeforeChannelWaitRegistrationHook(hook BeforeChannelWaitRegistrationHook) {
+	e.beforeChannelWaitRegistrationHook = hook
 }
 
 // executeCompensations runs all pending compensations for a workflow in LIFO order.

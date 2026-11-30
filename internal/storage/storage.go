@@ -461,10 +461,11 @@ type ChannelManager interface {
 	// 4. Record that message in history
 	// 5. Update status to 'running'
 	// 6. Release lock
-	// trigger is the message whose publish prompted the delivery. It is not
-	// necessarily the one delivered: the wakes of two publishes run in
-	// either order, and delivering the later message first would move the
-	// cursor past the earlier one. Returns the delivery info if successful,
+	// trigger is the message whose publish prompted the delivery, or nil when
+	// the wake is for the channel as a whole. It is not necessarily the one
+	// delivered: the wakes of two publishes run in either order, and delivering
+	// the later message first would move the cursor past the earlier one.
+	// Returns the delivery info if successful,
 	// nil if the lock was not acquired, the instance does not wait on
 	// channelName, or there is nothing to deliver.
 	DeliverChannelMessageWithLock(
