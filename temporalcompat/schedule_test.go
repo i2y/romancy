@@ -494,9 +494,13 @@ func TestScheduleList(t *testing.T) {
 func TestScheduleOverlapPolicies(t *testing.T) {
 	t.Parallel()
 	e := newScheduleEnv(t)
-	// The subtests run after this function returns.
-	ctx, cancel := rpcCtx(2 * time.Minute)
-	t.Cleanup(cancel)
+	// The subtests run after this function returns, and may wait for a
+	// parallel slot long after it: each takes its own deadline when it runs.
+	subCtx := func(t *testing.T) context.Context {
+		ctx, cancel := rpcCtx(2 * time.Minute)
+		t.Cleanup(cancel)
+		return ctx
+	}
 
 	// first creates a schedule and triggers its first run.
 	first := func(t *testing.T, id string, policy enumspb.ScheduleOverlapPolicy) (client.ScheduleHandle, client.ScheduleWorkflowExecution) {
@@ -506,7 +510,7 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 		d := waitForSchedule(t, h, "a running workflow", func(d *client.ScheduleDescription) bool { return len(d.Info.RunningWorkflows) == 1 })
 		return h, d.Info.RunningWorkflows[0]
 	}
-	status := func(t *testing.T, ex client.ScheduleWorkflowExecution, want enumspb.WorkflowExecutionStatus) {
+	status := func(t *testing.T, ctx context.Context, ex client.ScheduleWorkflowExecution, want enumspb.WorkflowExecutionStatus) {
 		t.Helper()
 		waitForCondition(t, fmt.Sprintf("%s is %s", ex.WorkflowID, want), 20*time.Second, func() (bool, error) {
 			d, err := e.client.DescribeWorkflow(ctx, ex.WorkflowID, ex.FirstExecutionRunID)
@@ -529,6 +533,7 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 
 	t.Run("buffer one", func(t *testing.T) {
 		t.Parallel()
+		ctx := subCtx(t)
 		h, run := first(t, "buffer-one", enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
@@ -548,11 +553,12 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 		if d.Info.NumActionsSkippedOverlap != 1 {
 			t.Fatalf("skipped: %d", d.Info.NumActionsSkippedOverlap)
 		}
-		status(t, run, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+		status(t, ctx, run, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
 	})
 
 	t.Run("buffer all", func(t *testing.T) {
 		t.Parallel()
+		ctx := subCtx(t)
 		h, run := first(t, "buffer-all", enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
@@ -572,6 +578,7 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 
 	t.Run("cancel other", func(t *testing.T) {
 		t.Parallel()
+		ctx := subCtx(t)
 		h, run := first(t, "cancel-other", enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
 		d := waitForSchedule(t, h, "the second run", func(d *client.ScheduleDescription) bool {
@@ -580,11 +587,12 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 		if d.Info.RunningWorkflows[0].FirstExecutionRunID == run.FirstExecutionRunID {
 			t.Fatal("the cancelled run is still tracked")
 		}
-		status(t, run, enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED)
+		status(t, ctx, run, enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED)
 	})
 
 	t.Run("terminate other", func(t *testing.T) {
 		t.Parallel()
+		ctx := subCtx(t)
 		h, run := first(t, "terminate-other", enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER)
 		triggerSchedule(t, h, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED)
 		d := waitForSchedule(t, h, "the second run", func(d *client.ScheduleDescription) bool {
@@ -593,11 +601,12 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 		if d.Info.RunningWorkflows[0].FirstExecutionRunID == run.FirstExecutionRunID {
 			t.Fatal("the terminated run is still tracked")
 		}
-		status(t, run, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+		status(t, ctx, run, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
 	})
 
 	t.Run("allow all", func(t *testing.T) {
 		t.Parallel()
+		ctx := subCtx(t)
 		h := createSchedule(t, e.client, client.ScheduleOptions{
 			ID: "allow-all", Spec: hourlyFromTomorrow(), Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
 			Action: schedAction("allow-all-wf", "sched-block"),
@@ -613,7 +622,7 @@ func TestScheduleOverlapPolicies(t *testing.T) {
 			t.Fatalf("an ALLOW_ALL schedule tracks %v", d.Info.RunningWorkflows)
 		}
 		for _, a := range d.Info.RecentActions {
-			status(t, *a.StartWorkflowResult, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
+			status(t, ctx, *a.StartWorkflowResult, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
 		}
 	})
 }
