@@ -2737,8 +2737,9 @@ func (s *SQLiteStorage) ClaimTask(ctx context.Context, channel, claimant string)
 	// Optimistic claim: pick the oldest open task, then take it with a
 	// conditional UPDATE — exactly one claimant wins (spec/TaskClaim.tla) and
 	// the winner knows which row it took. A claimant that lost the race
-	// retries against the next oldest task.
-	for range 3 {
+	// retries against the next oldest task, until none is left. SQLite has
+	// one writer and no SKIP LOCKED (SEMANTICS §4).
+	for {
 		var id string
 		err := conn.QueryRowContext(ctx, `
 			SELECT id FROM actor_tasks
@@ -2778,7 +2779,6 @@ func (s *SQLiteStorage) ClaimTask(ctx context.Context, channel, claimant string)
 		}
 		return t, nil
 	}
-	return nil, nil
 }
 
 func (s *SQLiteStorage) CompleteTask(ctx context.Context, taskID, claimant string, result []byte, failed bool) error {

@@ -2703,51 +2703,42 @@ func (s *PostgresStorage) GetTask(ctx context.Context, taskID string) (*ActorTas
 
 func (s *PostgresStorage) ClaimTask(ctx context.Context, channel, claimant string) (*ActorTask, error) {
 	conn := s.getConn(ctx)
-	// Optimistic claim: pick the oldest open task, then take it with a
-	// conditional UPDATE — exactly one claimant wins (spec/TaskClaim.tla) and
-	// the winner knows which row it took. A claimant that lost the race
-	// retries against the next oldest task.
-	for range 3 {
-		var id string
-		err := conn.QueryRowContext(ctx, `
+	// One statement picks the oldest open task that no other claim holds
+	// and claims it (SEMANTICS §4). The pick locks its row until the
+	// transaction ends, so concurrent claims take different tasks instead of
+	// waiting for one another's rows (they still commit one at a time: the
+	// notice takes the insert lock of its channel). The state guard keeps
+	// the claim conditional (spec/TaskClaim.tla).
+	now := time.Now().UTC()
+	var id string
+	err := conn.QueryRowContext(ctx, `
+		WITH pick AS (
 			SELECT id FROM actor_tasks
 			WHERE channel = $1 AND state = 'open'
-			ORDER BY created_at, id LIMIT 1`, channel).Scan(&id)
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		now := time.Now().UTC()
-		res, err := conn.ExecContext(ctx, `
-			UPDATE actor_tasks SET state = 'claimed', claimed_by = $1, claimed_at = $2,
-				attempts = attempts + 1, updated_at = $3
-			WHERE id = $4 AND state = 'open'`,
-			claimant, now, now, id)
-		if err != nil {
-			return nil, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			continue // another claimant took it first
-		}
-		t, err := s.GetTask(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if t == nil {
-			return nil, fmt.Errorf("claimed task %s vanished", id)
-		}
-		if err := s.publishTaskNotice(ctx, channel, taskClaimedNotice(id, claimant)); err != nil {
-			return nil, err
-		}
-		return t, nil
+			ORDER BY created_at, id LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE actor_tasks t SET state = 'claimed', claimed_by = $2, claimed_at = $3,
+			attempts = t.attempts + 1, updated_at = $4
+		FROM pick WHERE t.id = pick.id AND t.state = 'open'
+		RETURNING t.id`, channel, claimant, now, now).Scan(&id)
+	if err == sql.ErrNoRows {
+		return nil, nil // no open task, or every one is held by a claim in progress
 	}
-	return nil, nil
+	if err != nil {
+		return nil, err
+	}
+	t, err := s.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, fmt.Errorf("claimed task %s vanished", id)
+	}
+	if err := s.publishTaskNotice(ctx, channel, taskClaimedNotice(id, claimant)); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func (s *PostgresStorage) CompleteTask(ctx context.Context, taskID, claimant string, result []byte, failed bool) error {

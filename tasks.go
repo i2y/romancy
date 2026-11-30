@@ -60,7 +60,11 @@ func PostTask(ctx *WorkflowContext, channel string, data []byte) (string, error)
 }
 
 // ClaimTask atomically claims the oldest open task on channel for this
-// instance. Returns nil, nil when no open task exists.
+// instance. On PostgreSQL and MySQL it skips the open tasks that claims in
+// progress hold (FOR UPDATE SKIP LOCKED). Returns nil, nil when no open task
+// can be claimed now: there is none, or every one is held by a claim in
+// progress. Claims of one channel commit one at a time (each publishes a
+// notice on TasksChannel(channel)).
 func ClaimTask(ctx *WorkflowContext, channel string) (*storage.ActorTask, error) {
 	return runEffect(ctx, "romancy.claim_task", func(ctx *WorkflowContext) (*storage.ActorTask, error) {
 		s := ctx.Storage()

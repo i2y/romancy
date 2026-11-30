@@ -2874,20 +2874,54 @@ func (s *MySQLStorage) GetTask(ctx context.Context, taskID string) (*ActorTask, 
 	return &t, nil
 }
 
+// ClaimTask claims the oldest open task of channel that no other claim
+// holds (SEMANTICS §4). The pick locks its row with FOR UPDATE SKIP LOCKED,
+// and the claim must commit in the pick's transaction: without one of the
+// caller's, it runs in a short one of its own.
 func (s *MySQLStorage) ClaimTask(ctx context.Context, channel, claimant string) (*ActorTask, error) {
+	if s.InTransaction(ctx) {
+		return s.claimTaskInTx(ctx, channel, claimant)
+	}
+	for attempt := 1; ; attempt++ {
+		t, err := s.claimTaskOnce(ctx, channel, claimant)
+		if err == nil || attempt >= maxChannelInsertAttempts || !IsWriteConflict(err) {
+			return t, err
+		}
+	}
+}
+
+// claimTaskOnce claims in a transaction of its own.
+func (s *MySQLStorage) claimTaskOnce(ctx context.Context, channel, claimant string) (*ActorTask, error) {
+	txCtx, err := s.BeginTransaction(ctx)
+	if err != nil {
+		return nil, err
+	}
+	t, err := s.claimTaskInTx(txCtx, channel, claimant)
+	if err == nil {
+		err = s.CommitTransaction(txCtx)
+	}
+	if err != nil {
+		_ = s.RollbackTransaction(txCtx)
+		return nil, err
+	}
+	return t, nil
+}
+
+// claimTaskInTx claims in the transaction of ctx. MySQL locks every row a
+// locking read reads: the index (channel, state, created_at, id) lets the
+// pick read the open tasks in claim order and stop at the first free one,
+// so it locks only the task it returns.
+func (s *MySQLStorage) claimTaskInTx(ctx context.Context, channel, claimant string) (*ActorTask, error) {
 	conn := s.getConn(ctx)
-	// Optimistic claim: pick the oldest open task, then take it with a
-	// conditional UPDATE — exactly one claimant wins (spec/TaskClaim.tla) and
-	// the winner knows which row it took. A claimant that lost the race
-	// retries against the next oldest task.
-	for range 3 {
+	for {
 		var id string
 		err := conn.QueryRowContext(ctx, `
 			SELECT id FROM actor_tasks
 			WHERE channel = ? AND state = 'open'
-			ORDER BY created_at, id LIMIT 1`, channel).Scan(&id)
+			ORDER BY created_at, id LIMIT 1
+			FOR UPDATE SKIP LOCKED`, channel).Scan(&id)
 		if err == sql.ErrNoRows {
-			return nil, nil
+			return nil, nil // no open task, or every one is held by a claim in progress
 		}
 		if err != nil {
 			return nil, err
@@ -2906,7 +2940,7 @@ func (s *MySQLStorage) ClaimTask(ctx context.Context, channel, claimant string) 
 			return nil, err
 		}
 		if n == 0 {
-			continue // another claimant took it first
+			continue // the pick holds the row, so this is not expected; pick again
 		}
 		t, err := s.GetTask(ctx, id)
 		if err != nil {
@@ -2920,7 +2954,6 @@ func (s *MySQLStorage) ClaimTask(ctx context.Context, channel, claimant string) 
 		}
 		return t, nil
 	}
-	return nil, nil
 }
 
 func (s *MySQLStorage) CompleteTask(ctx context.Context, taskID, claimant string, result []byte, failed bool) error {
