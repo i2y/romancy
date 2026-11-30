@@ -80,6 +80,9 @@ type ExecutionContext struct {
 	cachedResults map[string]*CachedResult
 	cachedErrors  map[string]error
 
+	// patches is the run's patch decision state.
+	patches *PatchDecider
+
 	// Replay statistics
 	cacheHits     int
 	newActivities int
@@ -202,12 +205,14 @@ func (ec *ExecutionContext) GetCachedResult(activityID string) (any, bool) {
 	cachedErr, okErr := ec.cachedErrors[activityID]
 	ec.cacheMu.RUnlock()
 	if okResult {
+		ec.noteRecordedCacheHit(activityID)
 		ec.counterMu.Lock()
 		ec.cacheHits++
 		ec.counterMu.Unlock()
 		return cached.Value, true
 	}
 	if okErr {
+		ec.noteRecordedCacheHit(activityID)
 		ec.counterMu.Lock()
 		ec.cacheHits++
 		ec.counterMu.Unlock()
@@ -223,6 +228,7 @@ func (ec *ExecutionContext) GetCachedResultRaw(activityID string) (*CachedResult
 	ec.cacheMu.RLock()
 	defer ec.cacheMu.RUnlock()
 	if cached, ok := ec.cachedResults[activityID]; ok {
+		ec.noteRecordedCacheHit(activityID)
 		return cached, true
 	}
 	return nil, false
@@ -413,6 +419,7 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 	// Build cached results from history
 	cachedResults := make(map[string]*CachedResult)
 	cachedErrors := make(map[string]error)
+	patchHistory := NewPatchHistory()
 	historyCount := 0
 
 	for {
@@ -433,11 +440,15 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 						RawJSON: event.EventData,
 						Value:   result,
 					}
+					patchHistory.NoteRecorded(event.ActivityID, event.ID)
 				}
 			}
 		case storage.HistoryActivityFailed, storage.HistoryMessageTimeout:
 			// Both activity failures and message timeouts are cached as errors
 			cachedErrors[event.ActivityID] = decodeRecordedFailure(event.EventData)
+			patchHistory.NoteRecorded(event.ActivityID, event.ID)
+		case storage.HistoryPatchMarker:
+			patchHistory.NoteMarker(event)
 		}
 	}
 	if err := iter.Err(); err != nil {
@@ -485,7 +496,13 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 		isReplaying:     isReplaying,
 		cachedResults:   cachedResults,
 		cachedErrors:    cachedErrors,
+		patches:         NewPatchDecider(patchHistory),
 	}
+	// The recur record is this iteration's input, consumed before workflow
+	// code runs. Count it as replayed: otherwise its row, which no workflow
+	// reads back through the cache, would make every patch call of the new
+	// iteration look like a point the old code had already passed.
+	execCtx.patches.NoteCacheHit("recur")
 
 	startTime := time.Now()
 

@@ -74,6 +74,9 @@ const (
 	// Message receive timeout
 	HistoryMessageTimeout HistoryEventType = "MessageTimeout"
 
+	// Patch marker (Patched took the new-code branch at this point)
+	HistoryPatchMarker HistoryEventType = "PatchMarker"
+
 	// Compensation events
 	HistoryCompensationExecuted HistoryEventType = "CompensationExecuted"
 	HistoryCompensationFailed   HistoryEventType = "CompensationFailed"
