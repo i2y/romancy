@@ -476,7 +476,10 @@ func TestPostgresStorage_TransactionCommit(t *testing.T) {
 	}
 }
 
-func TestPostgresStorage_SelectForUpdateSkipLocked(t *testing.T) {
+// GetPendingOutboxEvents only peeks: relayers claim with ClaimOutboxEvents
+// (TestPostgresIntegration_OutboxClaimSkipLocked), so an open transaction
+// that peeked hides nothing from another.
+func TestPostgresStorage_GetPendingOutboxEventsOnlyPeeks(t *testing.T) {
 	store := setupPostgresStorage(t)
 	defer store.Close()
 
@@ -507,8 +510,7 @@ func TestPostgresStorage_SelectForUpdateSkipLocked(t *testing.T) {
 		t.Errorf("tx1: len(events) = %d, want 2", len(events1))
 	}
 
-	// Start transaction 2 and get pending events
-	// With FOR UPDATE SKIP LOCKED, it should skip the locked rows
+	// Start transaction 2 and get pending events: the peek in tx1 locked nothing
 	ctx2, _ := store.BeginTransaction(ctx)
 
 	events2, err := store.GetPendingOutboxEvents(ctx2, 2)
@@ -516,9 +518,8 @@ func TestPostgresStorage_SelectForUpdateSkipLocked(t *testing.T) {
 		t.Fatalf("GetPendingOutboxEvents (tx2) failed: %v", err)
 	}
 
-	// Should only get the remaining unlocked row
-	if len(events2) != 1 {
-		t.Errorf("tx2: len(events) = %d, want 1 (SKIP LOCKED)", len(events2))
+	if len(events2) != 2 {
+		t.Errorf("tx2: len(events) = %d, want 2 (a peek locks nothing)", len(events2))
 	}
 
 	// Cleanup transactions

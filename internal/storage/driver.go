@@ -10,18 +10,6 @@ type Driver interface {
 	// DriverName returns the driver name (e.g., "sqlite", "postgres")
 	DriverName() string
 
-	// GetCurrentTimeExpr returns the SQL expression for current time.
-	// SQLite: datetime('now'), PostgreSQL: NOW()
-	GetCurrentTimeExpr() string
-
-	// MakeDatetimeComparable wraps a datetime column for comparison.
-	// SQLite needs datetime() wrapper, PostgreSQL doesn't.
-	MakeDatetimeComparable(column string) string
-
-	// SelectForUpdateSkipLocked returns the clause for row locking.
-	// PostgreSQL: "FOR UPDATE SKIP LOCKED", SQLite: "" (uses table-level locking)
-	SelectForUpdateSkipLocked() string
-
 	// Placeholder returns the placeholder for the nth parameter.
 	// SQLite: ?, PostgreSQL: $n
 	Placeholder(n int) string
@@ -50,19 +38,6 @@ type SQLiteDriver struct{}
 
 func (d *SQLiteDriver) DriverName() string {
 	return "sqlite"
-}
-
-func (d *SQLiteDriver) GetCurrentTimeExpr() string {
-	return "datetime('now')"
-}
-
-func (d *SQLiteDriver) MakeDatetimeComparable(column string) string {
-	return fmt.Sprintf("datetime(%s)", column)
-}
-
-func (d *SQLiteDriver) SelectForUpdateSkipLocked() string {
-	// SQLite uses table-level locking, no row-level locking support
-	return ""
 }
 
 func (d *SQLiteDriver) Placeholder(n int) string {
@@ -105,19 +80,6 @@ func (d *PostgresDriver) DriverName() string {
 	return "postgres"
 }
 
-func (d *PostgresDriver) GetCurrentTimeExpr() string {
-	return "NOW()"
-}
-
-func (d *PostgresDriver) MakeDatetimeComparable(column string) string {
-	// PostgreSQL timestamps are already comparable
-	return column
-}
-
-func (d *PostgresDriver) SelectForUpdateSkipLocked() string {
-	return "FOR UPDATE SKIP LOCKED"
-}
-
 func (d *PostgresDriver) Placeholder(n int) string {
 	return fmt.Sprintf("$%d", n)
 }
@@ -155,19 +117,6 @@ type MySQLDriver struct{}
 
 func (d *MySQLDriver) DriverName() string {
 	return "mysql"
-}
-
-func (d *MySQLDriver) GetCurrentTimeExpr() string {
-	return "NOW()"
-}
-
-func (d *MySQLDriver) MakeDatetimeComparable(column string) string {
-	// MySQL timestamps are directly comparable
-	return column
-}
-
-func (d *MySQLDriver) SelectForUpdateSkipLocked() string {
-	return "FOR UPDATE SKIP LOCKED"
 }
 
 func (d *MySQLDriver) Placeholder(n int) string {
