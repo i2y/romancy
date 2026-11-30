@@ -38,10 +38,14 @@ func TestTimerOfWorkflowRunElsewhereFires(t *testing.T) {
 
 	require.Eventually(t, func() bool { return countTimers(t, s, id) == 0 },
 		5*time.Second, 20*time.Millisecond, "the timer of a workflow this worker does not run never fired")
+	// The lock is released after the timer's transaction commits.
+	require.Eventually(t, func() bool {
+		inst, err := s.GetInstance(ctx, id)
+		return err == nil && inst != nil && inst.LockedBy == ""
+	}, 5*time.Second, 20*time.Millisecond, "the instance was left locked")
 	inst, err := s.GetInstance(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, storage.StatusRunning, inst.Status)
-	require.Empty(t, inst.LockedBy, "the instance was left locked")
 	events, _, err := s.GetHistoryPaginated(ctx, id, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 1, "the timer's completion was not recorded")
