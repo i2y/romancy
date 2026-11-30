@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sort"
 	"time"
 
@@ -20,10 +21,12 @@ import (
 // "romancy.schedule"; it keeps its state in that instance's input with Recur,
 // so the workers that share the database continue it after a restart.
 //
-// PauseSchedule, ResumeSchedule, UpdateSchedule and TriggerSchedule store a
-// control message for the schedule and return once it is stored. The schedule
-// applies the message within moments; DescribeSchedule shows the change after
-// that. DeleteSchedule returns once the schedule is gone.
+// PauseSchedule, ResumeSchedule, UpdateSchedule and TriggerSchedule return
+// after the schedule has applied the control and stored the state that has it:
+// they send a request to the schedule and wait for its answer, so give their
+// ctx a deadline when the wait must be bounded. DescribeSchedule called after
+// one of them returns shows the change. DeleteSchedule returns once the
+// schedule is gone.
 
 const (
 	scheduleWorkflowName = "romancy.schedule"
@@ -59,6 +62,9 @@ const (
 	OverlapBufferOne OverlapPolicy = "buffer_one"
 	// OverlapAllowAll starts the fire anyway.
 	OverlapAllowAll OverlapPolicy = "allow_all"
+	// OverlapCancelOther keeps the fire waiting, asks the running runs to
+	// cancel, and starts the fire after they have ended.
+	OverlapCancelOther OverlapPolicy = "cancel_other"
 )
 
 // ScheduleRun is a run a schedule started.
@@ -109,15 +115,73 @@ type scheduleDefinition struct {
 // scheduleState is the input of the schedule workflow. Recur carries it from
 // iteration to iteration, so it is also the source DescribeSchedule reads.
 type scheduleState struct {
-	Definition   scheduleDefinition `json:"definition"`
-	CreatedAt    time.Time          `json:"created_at"`
-	UpdatedAt    time.Time          `json:"updated_at"`
-	LastFire     time.Time          `json:"last_fire"`
-	Running      []string           `json:"running"`
-	BufferedFire *time.Time         `json:"buffered_fire"`
-	Recent       []ScheduleRun      `json:"recent"`
-	Skipped      int64              `json:"skipped"`
-	Missed       int64              `json:"missed"`
+	Definition   scheduleDefinition              `json:"definition"`
+	CreatedAt    time.Time                       `json:"created_at"`
+	UpdatedAt    time.Time                       `json:"updated_at"`
+	LastFire     time.Time                       `json:"last_fire"`
+	Running      []string                        `json:"running"`
+	BufferedFire *time.Time                      `json:"buffered_fire"`
+	Recent       []ScheduleRun                   `json:"recent"`
+	Skipped      int64                           `json:"skipped"`
+	Missed       int64                           `json:"missed"`
+	Replies      []pendingReply                  `json:"replies,omitempty"`
+	Cancelling   map[string]scheduleCancellation `json:"cancelling,omitempty"`
+}
+
+// pendingReply is the final answer a control request is owed. It travels in
+// the state through the Recur that stores the control's change: the next
+// iteration publishes it as a recorded step, then drops it from the state it
+// recurs into.
+type pendingReply struct {
+	ReplyChannel string `json:"reply_channel"`
+	RequestID    string `json:"request_id"`
+	Outcome      string `json:"outcome"` // done or rejected
+	Reason       string `json:"reason,omitempty"`
+}
+
+// scheduleCancellation is the retry state of one run cancellation requested
+// by the cancel_other overlap policy. Backoff is the wait after the next
+// failed attempt; it starts at one second and doubles up to thirty seconds.
+type scheduleCancellation struct {
+	NextRetry time.Time     `json:"next_retry"`
+	Backoff   time.Duration `json:"backoff"`
+}
+
+// schedulePolicyBuffersFire reports whether the policy uses BufferedFire.
+func schedulePolicyBuffersFire(policy OverlapPolicy) bool {
+	return policy == OverlapBufferOne || policy == OverlapCancelOther
+}
+
+// requestCancellation adds one run to the cancellation retry state, unless
+// it is already there.
+func (state *scheduleState) requestCancellation(id string, now time.Time) {
+	if state.Cancelling == nil {
+		state.Cancelling = make(map[string]scheduleCancellation)
+	}
+	if _, ok := state.Cancelling[id]; !ok {
+		state.Cancelling[id] = scheduleCancellation{NextRetry: now, Backoff: scheduleCancelInitialBackoff}
+	}
+}
+
+// requestCancellationForRunning adds every running run that is not already
+// being cancelled to the cancellation retry state.
+func (state *scheduleState) requestCancellationForRunning(now time.Time) {
+	for _, id := range state.Running {
+		state.requestCancellation(id, now)
+	}
+}
+
+// removeRunning drops a run whose DOWN arrived, together with any cancel
+// retry state it had.
+func (state *scheduleState) removeRunning(id string) bool {
+	for i, running := range state.Running {
+		if running == id {
+			state.Running = append(state.Running[:i], state.Running[i+1:]...)
+			delete(state.Cancelling, id)
+			return true
+		}
+	}
+	return false
 }
 
 // validateSchedule validates and normalizes a definition. The normalized
@@ -151,7 +215,7 @@ func validateSchedule(s Schedule) (scheduleDefinition, error) {
 		overlap = OverlapSkip
 	}
 	switch overlap {
-	case OverlapSkip, OverlapBufferOne, OverlapAllowAll:
+	case OverlapSkip, OverlapBufferOne, OverlapAllowAll, OverlapCancelOther:
 	default:
 		return invalid("unknown overlap policy %q", overlap)
 	}
@@ -318,23 +382,38 @@ type scheduleControlMessage struct {
 }
 
 func sendScheduleControl(ctx context.Context, app *App, id string, msg scheduleControlMessage) error {
+	return sendScheduleControlWithRequestID(ctx, app, id, msg, uuid.NewString())
+}
+
+// sendScheduleControlWithRequestID sends a control as one request on the
+// schedule's direct channel and waits for the schedule's answer. The fixed
+// request ID form exists so tests can find the reply channel.
+func sendScheduleControlWithRequestID(ctx context.Context, app *App, id string, msg scheduleControlMessage, requestID string) error {
 	instance, err := findScheduleInstance(ctx, app, id)
 	if err != nil {
 		return err
 	}
-	if err := SendToWorkflow(ctx, app, instance.InstanceID, scheduleChannel, msg); err != nil {
-		var notFound *WorkflowNotFoundError
-		if errors.As(err, &notFound) || errors.Is(err, ErrWorkflowAlreadyCompleted) ||
-			errors.Is(err, ErrWorkflowAlreadyFailed) || errors.Is(err, ErrWorkflowAlreadyCancelled) {
-			return scheduleNotFound(id)
-		}
-		return err
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("%w: failed to serialize schedule control: %w", ErrInvalidArgument, err)
 	}
-	return nil
+	_, err = requestOnChannel[struct{}](ctx, app, instance.InstanceID, "schedule."+msg.Type, scheduleChannel, data, requestID)
+	if err == nil {
+		return nil
+	}
+	var notFound *WorkflowNotFoundError
+	if errors.As(err, &notFound) || errors.Is(err, ErrWorkflowAlreadyCompleted) ||
+		errors.Is(err, ErrWorkflowAlreadyFailed) || errors.Is(err, ErrWorkflowAlreadyCancelled) ||
+		errors.Is(err, ErrRequestUnanswered) {
+		return scheduleNotFound(id)
+	}
+	return err
 }
 
-// UpdateSchedule replaces the definition of s.ID. It returns once the update
-// message is stored; the schedule applies it within moments.
+// UpdateSchedule replaces the definition of s.ID. It returns after the
+// schedule has applied the update and stored the state that has it, so give
+// ctx a deadline when the wait must be bounded. An update the schedule
+// rejects returns an error matching ErrRequestRejected.
 func UpdateSchedule(ctx context.Context, app *App, s Schedule) error {
 	if !beginScheduleWork(app) {
 		return ErrAppNotRunning
@@ -347,8 +426,8 @@ func UpdateSchedule(ctx context.Context, app *App, s Schedule) error {
 	return sendScheduleControl(ctx, app, s.ID, scheduleControlMessage{Type: "update", Definition: &def})
 }
 
-// PauseSchedule pauses a schedule. It returns once the pause message is
-// stored; the schedule applies it within moments.
+// PauseSchedule pauses a schedule. It returns after the schedule has stored
+// the paused state, so give ctx a deadline when the wait must be bounded.
 func PauseSchedule(ctx context.Context, app *App, id, note string) error {
 	if !beginScheduleWork(app) {
 		return ErrAppNotRunning
@@ -357,10 +436,10 @@ func PauseSchedule(ctx context.Context, app *App, id, note string) error {
 	return sendScheduleControl(ctx, app, id, scheduleControlMessage{Type: "pause", Note: note})
 }
 
-// ResumeSchedule resumes a paused schedule. It returns once the resume
-// message is stored; the schedule applies it within moments. Fires that came
-// during the pause are not started or counted: the schedule continues from
-// the time of the resume.
+// ResumeSchedule resumes a paused schedule. It returns after the schedule
+// has stored the resumed state, so give ctx a deadline when the wait must be
+// bounded. Fires that came during the pause are not started or counted: the
+// schedule continues from the time of the resume.
 func ResumeSchedule(ctx context.Context, app *App, id, note string) error {
 	if !beginScheduleWork(app) {
 		return ErrAppNotRunning
@@ -370,8 +449,9 @@ func ResumeSchedule(ctx context.Context, app *App, id, note string) error {
 }
 
 // TriggerSchedule starts a run of a schedule now, whatever its overlap
-// policy and pause state. It returns once the trigger message is stored; the
-// schedule starts the run within moments.
+// policy and pause state. It returns after the schedule has stored the state
+// that has the run in Running and Recent, so give ctx a deadline when the
+// wait must be bounded.
 func TriggerSchedule(ctx context.Context, app *App, id string) error {
 	if !beginScheduleWork(app) {
 		return ErrAppNotRunning
@@ -628,8 +708,15 @@ func planScheduleDueForTimes(state scheduleState, now time.Time, times scheduleD
 		return plan
 	}
 	running := len(state.Running) > 0
-	if state.BufferedFire != nil && !running {
-		plan.StartFire = *state.BufferedFire
+	if def.Overlap == OverlapCancelOther && state.BufferedFire != nil && !running && times.count > 0 &&
+		(def.CatchupWindow == 0 || now.Sub(times.latest) <= def.CatchupWindow) {
+		// A newer fire is due as the runs it waited for have ended: it
+		// replaces the waiting fire, which would only start to be cancelled.
+		plan.State.BufferedFire = nil
+		plan.State.Skipped++
+	}
+	if plan.State.BufferedFire != nil && !running {
+		plan.StartFire = *plan.State.BufferedFire
 		plan.Start = true
 		plan.State.BufferedFire = nil
 		plan.Changed = true
@@ -658,6 +745,17 @@ func planScheduleDueForTimes(state scheduleState, now time.Time, times scheduleD
 		} else {
 			plan.State.Skipped++
 		}
+	case def.Overlap == OverlapCancelOther:
+		// A fire that arrives while one is already waiting replaces it; the
+		// replaced fire counts as skipped. Every run the schedule started is
+		// asked to cancel, including a run that first appeared meanwhile. A
+		// buffered fire is never started here: the check above replaced it.
+		buffered := times.latest
+		if plan.State.BufferedFire != nil {
+			plan.State.Skipped++
+		}
+		plan.State.BufferedFire = &buffered
+		plan.State.requestCancellationForRunning(now)
 	default:
 		plan.State.Skipped++
 	}
@@ -673,6 +771,15 @@ var scheduleWorkflow = DefineWorkflow(scheduleWorkflowName, func(ctx *WorkflowCo
 func runScheduleWorkflow(ctx *WorkflowContext, state scheduleState) error {
 	if err := Subscribe(ctx, scheduleChannel, ModeDirect); err != nil {
 		return err
+	}
+	if len(state.Replies) > 0 {
+		if err := publishSchedulePendingReplies(ctx, state.Replies); err != nil {
+			return err
+		}
+		// The input still carries the replies until some later change recurs.
+		// A restart before then replays this iteration; the recorded publish
+		// steps answer from history instead of publishing again.
+		state.Replies = nil
 	}
 	earlyWakes := 0
 	for {
@@ -734,6 +841,27 @@ func scheduleNow(ctx *WorkflowContext) (time.Time, error) {
 	})
 }
 
+// publishSchedulePendingReplies answers the control requests carried into
+// this iteration. Respond and Reject are recorded effects, so replaying the
+// iteration observes their recorded outcomes and cannot publish them again.
+func publishSchedulePendingReplies(ctx *WorkflowContext, replies []pendingReply) error {
+	for _, reply := range replies {
+		var err error
+		switch reply.Outcome {
+		case "done":
+			err = respondRequest(ctx, reply.ReplyChannel, reply.RequestID, struct{}{})
+		case "rejected":
+			err = rejectRequest(ctx, reply.ReplyChannel, reply.RequestID, reply.Reason)
+		default:
+			err = fmt.Errorf("unknown pending schedule reply outcome %q", reply.Outcome)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyScheduleDue(ctx *WorkflowContext, state scheduleState, now time.Time) (scheduleState, bool, error) {
 	if state.Definition.Paused {
 		return state, false, nil
@@ -743,7 +871,7 @@ func applyScheduleDue(ctx *WorkflowContext, state scheduleState, now time.Time) 
 		return state, false, err
 	}
 	runningChanged := false
-	if len(state.Running) > 0 && (state.BufferedFire != nil || times.count > 0) {
+	if len(state.Running) > 0 && (state.BufferedFire != nil || times.count > 0 || len(state.Cancelling) > 0) {
 		before := len(state.Running)
 		running, err := runStep(ctx, "romancy.schedule.running", func(tx *WorkflowContext) ([]string, error) {
 			s := tx.Storage()
@@ -767,6 +895,17 @@ func applyScheduleDue(ctx *WorkflowContext, state scheduleState, now time.Time) 
 		}
 		state.Running = running
 		runningChanged = len(running) != before
+		if runningChanged {
+			alive := make(map[string]bool, len(running))
+			for _, id := range running {
+				alive[id] = true
+			}
+			for id := range state.Cancelling {
+				if !alive[id] {
+					delete(state.Cancelling, id)
+				}
+			}
+		}
 	}
 	plan := planScheduleDueForTimes(state, now, times)
 	if plan.Start {
@@ -774,58 +913,247 @@ func applyScheduleDue(ctx *WorkflowContext, state scheduleState, now time.Time) 
 			return state, false, err
 		}
 	}
-	return plan.State, plan.Changed || runningChanged, nil
+	cancelChanged, err := applyDueScheduleCancellations(ctx, &plan.State, now)
+	if err != nil {
+		return state, false, err
+	}
+	return plan.State, plan.Changed || runningChanged || cancelChanged, nil
 }
 
 func applyScheduleMessage(ctx *WorkflowContext, state *scheduleState, raw json.RawMessage, now time.Time) (bool, error) {
+	var wire requestWireMessage
+	if err := json.Unmarshal(raw, &wire); err == nil && wire.ID != "" && len(wire.Data) > 0 {
+		return applyScheduleControlRequest(ctx, state, wire, now)
+	}
+
 	var msg scheduleControlMessage
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		slog.Warn("schedule ignored an undecodable message", "instance_id", ctx.InstanceID(), "error", err)
+	if err := json.Unmarshal(raw, &msg); err == nil && msg.Type == "DOWN" && msg.Actor != "" {
+		return state.removeRunning(msg.Actor), nil
+	}
+	slog.Warn("schedule ignored an unknown message", "instance_id", ctx.InstanceID())
+	return false, nil
+}
+
+// applyScheduleControlRequest accepts a control request and either answers
+// it at once (nothing changed, or the control is rejected) or appends its
+// answer to the state that the following Recur stores.
+func applyScheduleControlRequest(ctx *WorkflowContext, state *scheduleState, wire requestWireMessage, now time.Time) (bool, error) {
+	replyChannel := requestReplyChannel(ctx.InstanceID(), wire.ID)
+	accepted, err := acceptRequest(ctx, replyChannel)
+	if err != nil {
+		return false, err
+	}
+	if !accepted {
 		return false, nil
 	}
+
+	var msg scheduleControlMessage
+	if err := json.Unmarshal(wire.Data, &msg); err != nil {
+		reason := fmt.Sprintf("failed to decode schedule control: %v", err)
+		return false, rejectRequest(ctx, replyChannel, wire.ID, reason)
+	}
+	changed, rejectReason, err := applyScheduleControl(ctx, state, msg, now)
+	if err != nil {
+		return false, err
+	}
+	if rejectReason != "" {
+		return false, rejectRequest(ctx, replyChannel, wire.ID, rejectReason)
+	}
+	if !changed {
+		return false, respondRequest(ctx, replyChannel, wire.ID, struct{}{})
+	}
+	state.Replies = append(state.Replies, pendingReply{
+		ReplyChannel: replyChannel,
+		RequestID:    wire.ID,
+		Outcome:      "done",
+	})
+	return true, nil
+}
+
+// applyScheduleControl applies one control to the state. It reports whether
+// the state changed; a nonempty rejection is the request's answer instead.
+func applyScheduleControl(ctx *WorkflowContext, state *scheduleState, msg scheduleControlMessage, now time.Time) (bool, string, error) {
 	switch msg.Type {
 	case "pause":
+		if state.Definition.Paused && state.Definition.Note == msg.Note {
+			return false, "", nil
+		}
 		state.Definition.Paused = true
 		state.Definition.Note = msg.Note
 		state.UpdatedAt = now
 		if state.BufferedFire != nil {
 			state.BufferedFire = nil
 			state.Skipped++
+			state.Cancelling = nil
 		}
-		return true, nil
+		return true, "", nil
 	case "resume":
+		wasPaused := state.Definition.Paused
+		if !wasPaused && state.Definition.Note == msg.Note {
+			return false, "", nil
+		}
 		state.Definition.Paused = false
 		state.Definition.Note = msg.Note
 		state.UpdatedAt = now
-		state.LastFire = now
-		return true, nil
+		if wasPaused {
+			state.LastFire = now
+		}
+		return true, "", nil
 	case "update":
-		if msg.Definition == nil || msg.Definition.ID != state.Definition.ID {
-			slog.Warn("schedule ignored an update with the wrong ID", "instance_id", ctx.InstanceID())
-			return false, nil
+		if msg.Definition == nil {
+			return false, "update has no definition", nil
+		}
+		if msg.Definition.ID != state.Definition.ID {
+			return false, fmt.Sprintf("update definition ID %q does not match schedule ID %q", msg.Definition.ID, state.Definition.ID), nil
+		}
+		if reflect.DeepEqual(state.Definition, *msg.Definition) {
+			return false, "", nil
 		}
 		state.Definition = *msg.Definition
 		state.UpdatedAt = now
 		state.LastFire = now
-		if state.Definition.Overlap != OverlapBufferOne && state.BufferedFire != nil {
+		if !schedulePolicyBuffersFire(state.Definition.Overlap) && state.BufferedFire != nil {
 			state.BufferedFire = nil
 			state.Skipped++
 		}
-		return true, nil
-	case "trigger":
-		return true, startScheduleRun(ctx, state, now, true)
-	case "DOWN":
-		for i, id := range state.Running {
-			if id == msg.Actor {
-				state.Running = append(state.Running[:i], state.Running[i+1:]...)
-				return true, nil
-			}
+		if state.Definition.Overlap != OverlapCancelOther {
+			state.Cancelling = nil
 		}
-		return false, nil
+		return true, "", nil
+	case "trigger":
+		if err := startScheduleRun(ctx, state, now, true); err != nil {
+			return false, "", err
+		}
+		return true, "", nil
 	default:
-		slog.Warn("schedule ignored an unknown message", "instance_id", ctx.InstanceID(), "type", msg.Type)
+		return false, fmt.Sprintf("unknown schedule control type %q", msg.Type), nil
+	}
+}
+
+const (
+	scheduleCancelOutcomeCancelled      = "cancelled"
+	scheduleCancelOutcomeEnded          = "ended"
+	scheduleCancelOutcomeNotCancellable = "not_cancellable"
+	scheduleCancelOutcomeRetry          = "retry"
+
+	scheduleCancelInitialBackoff = time.Second
+	scheduleCancelMaxBackoff     = 30 * time.Second
+)
+
+type scheduleCancelRunInput struct {
+	InstanceID string `json:"instance_id"`
+}
+
+type scheduleCancelRunResult struct {
+	Outcome string `json:"outcome"`
+	Error   string `json:"error,omitempty"`
+}
+
+// scheduleCancelRunActivity cancels one scheduled run through the app-level
+// cancellation path, which runs its compensations. It is non-transactional:
+// the cancellation is a multi-step operation of its own and must not be part
+// of the activity's result transaction. Its outcome is data, so the schedule
+// controls the backoff; infrastructure errors still abort the activity.
+var scheduleCancelRunActivity = DefineActivity(
+	"romancy.schedule.cancel_run",
+	func(ctx context.Context, input scheduleCancelRunInput) (scheduleCancelRunResult, error) {
+		wfCtx := GetWorkflowContext(ctx)
+		if wfCtx == nil {
+			return scheduleCancelRunResult{}, fmt.Errorf("workflow context not available")
+		}
+		app := wfCtx.App()
+		if app == nil || app.storage == nil {
+			return scheduleCancelRunResult{}, fmt.Errorf("cancelling a scheduled run needs the workflow's app")
+		}
+		if err := ctx.Err(); err != nil {
+			return scheduleCancelRunResult{}, err
+		}
+
+		instance, err := app.storage.GetInstance(ctx, input.InstanceID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return scheduleCancelRunResult{}, ctx.Err()
+			}
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeRetry, Error: err.Error()}, nil
+		}
+		if instance == nil || storage.IsTerminalStatus(instance.Status) {
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeEnded}, nil
+		}
+
+		err = app.cancelWorkflow(ctx, input.InstanceID, "schedule overlap cancel_other")
+		if err == nil {
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeCancelled}, nil
+		}
+		if ctx.Err() != nil {
+			return scheduleCancelRunResult{}, ctx.Err()
+		}
+		if errors.Is(err, ErrWorkflowNotCancellable) {
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeNotCancellable}, nil
+		}
+		var notFound *WorkflowNotFoundError
+		if errors.As(err, &notFound) {
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeEnded}, nil
+		}
+		// A run can end between the first status read and the cancellation.
+		// Its plain completed/failed error is not a sentinel, so read it again.
+		if after, readErr := app.storage.GetInstance(ctx, input.InstanceID); readErr == nil &&
+			(after == nil || storage.IsTerminalStatus(after.Status)) {
+			return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeEnded}, nil
+		}
+		return scheduleCancelRunResult{Outcome: scheduleCancelOutcomeRetry, Error: err.Error()}, nil
+	},
+	WithTransactional[scheduleCancelRunInput, scheduleCancelRunResult](false),
+)
+
+// applyDueScheduleCancellations attempts the cancellations whose retry time
+// has come. The attempt is a recorded activity and every outcome change is
+// carried by the state, so a restart continues the same backoff.
+func applyDueScheduleCancellations(ctx *WorkflowContext, state *scheduleState, now time.Time) (bool, error) {
+	if len(state.Cancelling) == 0 {
 		return false, nil
 	}
+	running := make(map[string]bool, len(state.Running))
+	for _, id := range state.Running {
+		running[id] = true
+	}
+	ids := make([]string, 0, len(state.Cancelling))
+	for id := range state.Cancelling {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	changed := false
+	for _, id := range ids {
+		cancellation := state.Cancelling[id]
+		if !running[id] {
+			delete(state.Cancelling, id)
+			changed = true
+			continue
+		}
+		if cancellation.NextRetry.After(now) {
+			continue
+		}
+		result, err := scheduleCancelRunActivity.Execute(ctx, scheduleCancelRunInput{InstanceID: id})
+		if err != nil {
+			return changed, err
+		}
+		switch result.Outcome {
+		case scheduleCancelOutcomeCancelled, scheduleCancelOutcomeEnded, scheduleCancelOutcomeNotCancellable:
+			delete(state.Cancelling, id)
+		case scheduleCancelOutcomeRetry:
+			delay := cancellation.Backoff
+			if delay < scheduleCancelInitialBackoff {
+				delay = scheduleCancelInitialBackoff
+			}
+			cancellation.NextRetry = now.Add(delay)
+			cancellation.Backoff = min(2*delay, scheduleCancelMaxBackoff)
+			state.Cancelling[id] = cancellation
+		default:
+			return changed, fmt.Errorf("unknown schedule cancel outcome %q", result.Outcome)
+		}
+		changed = true
+	}
+	return changed, nil
 }
 
 func scheduleReceiveTimeout(state scheduleState, now time.Time) (time.Duration, bool) {
@@ -834,6 +1162,16 @@ func scheduleReceiveTimeout(state scheduleState, now time.Time) (time.Duration, 
 	if !state.Definition.Paused {
 		if next, yes, err := firstScheduleFireAfter(state.Definition, now); err == nil && yes {
 			timeout = next.Sub(now)
+			ok = true
+		}
+	}
+	for _, cancellation := range state.Cancelling {
+		wait := cancellation.NextRetry.Sub(now)
+		if wait < 0 {
+			wait = 0
+		}
+		if !ok || wait < timeout {
+			timeout = wait
 			ok = true
 		}
 	}

@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/i2y/romancy/hooks"
 	"github.com/i2y/romancy/internal/storage"
 )
 
@@ -160,6 +163,37 @@ func TestPlanScheduleDue(t *testing.T) {
 		require.Equal(t, now, plan.State.LastFire)
 	})
 
+	t.Run("cancel_other starts a newer due fire instead of the waiting one", func(t *testing.T) {
+		def := newDef()
+		def.Overlap = OverlapCancelOther
+		state := testDueState(def, epoch)
+		waiting := epoch.Add(10 * time.Second)
+		state.BufferedFire = &waiting // the runs it waited for have ended
+		now := epoch.Add(20 * time.Second)
+		plan, err := planScheduleDue(state, now)
+		require.NoError(t, err)
+		require.True(t, plan.Start)
+		require.Equal(t, epoch.Add(20*time.Second), plan.StartFire)
+		require.Nil(t, plan.State.BufferedFire)
+		require.Equal(t, int64(1), plan.State.Skipped)
+		require.Empty(t, plan.State.Cancelling, "a run that was never started must not be cancelled")
+	})
+
+	t.Run("cancel_other keeps the fire waiting and cancels the running run", func(t *testing.T) {
+		def := newDef()
+		def.Overlap = OverlapCancelOther
+		state := testDueState(def, epoch)
+		state.Running = []string{"run-1"}
+		now := epoch.Add(10 * time.Second)
+		plan, err := planScheduleDue(state, now)
+		require.NoError(t, err)
+		require.False(t, plan.Start)
+		require.NotNil(t, plan.State.BufferedFire)
+		require.Equal(t, epoch.Add(10*time.Second), *plan.State.BufferedFire)
+		require.Contains(t, plan.State.Cancelling, "run-1")
+		require.Zero(t, plan.State.Skipped)
+	})
+
 	t.Run("paused starts and counts nothing", func(t *testing.T) {
 		def := newDef()
 		def.Paused = true
@@ -171,6 +205,7 @@ func TestPlanScheduleDue(t *testing.T) {
 		require.Zero(t, plan.State.Missed)
 		require.Equal(t, epoch, plan.State.LastFire)
 	})
+
 }
 
 func startScheduleTestApp(t *testing.T, register func(app *App), opts ...Option) *App {
@@ -214,6 +249,63 @@ func waitForScheduleDescription(t *testing.T, app *App, id string, predicate fun
 	}
 	require.NoError(t, err)
 	return nil
+}
+
+func waitForScheduleState(t *testing.T, app *App, id string, predicate func(scheduleState) bool, timeout time.Duration) scheduleState {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last scheduleState
+	for time.Now().Before(deadline) {
+		instance, err := findScheduleInstance(context.Background(), app, id)
+		if err == nil {
+			state, decodeErr := decodeScheduleState(instance.InputData)
+			if decodeErr == nil {
+				last = state
+				if predicate(state) {
+					return state
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.True(t, predicate(last), "schedule %s did not reach the expected state: %+v", id, last)
+	return last
+}
+
+// lockWorkflowInstanceForTest holds an instance lock so no worker can run
+// the instance. It is the reliable way these tests use to stop a schedule
+// without stopping the app: message delivery and resumption both need the
+// same lock.
+func lockWorkflowInstanceForTest(t *testing.T, app *App, instanceID string) string {
+	t.Helper()
+	lockID := storage.NewLockIdentity("schedule-test-lock")
+	acquired := false
+	require.Eventually(t, func() bool {
+		var err error
+		acquired, err = app.Storage().TryAcquireLock(context.Background(), instanceID, lockID, 300)
+		return err == nil && acquired
+	}, 2*time.Second, 10*time.Millisecond, "could not lock %s", instanceID)
+	return lockID
+}
+
+func unlockWorkflowInstanceForTest(t *testing.T, app *App, instanceID, lockID string) {
+	t.Helper()
+	require.NoError(t, app.Storage().ReleaseLock(context.Background(), instanceID, lockID))
+}
+
+type scheduleWaitingHook struct {
+	hooks.NoOpHooks
+	suspended chan<- string
+}
+
+func (h *scheduleWaitingHook) OnWorkflowSuspended(_ context.Context, info hooks.WorkflowSuspendedInfo) {
+	if info.WorkflowName != scheduleWorkflowName || info.Reason != hooks.SuspendWaiting {
+		return
+	}
+	select {
+	case h.suspended <- info.InstanceID:
+	default:
+	}
 }
 
 func scheduleInstanceCount(t *testing.T, app *App, workflowName string) int {
@@ -688,4 +780,409 @@ func TestScheduleNotFound(t *testing.T) {
 	} {
 		require.ErrorIs(t, call(), ErrScheduleNotFound, name)
 	}
+}
+
+func TestScheduleControlsReturnAfterApplied(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	id := "control-synchronous"
+
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: "control-target", Input: scheduleTestInput{N: 1}, Every: time.Hour,
+	}))
+
+	control := func(call func(context.Context) error) {
+		t.Helper()
+		controlCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		require.NoError(t, call(controlCtx))
+	}
+
+	control(func(c context.Context) error { return PauseSchedule(c, app, id, "hold") })
+	desc, err := DescribeSchedule(ctx, app, id)
+	require.NoError(t, err)
+	require.True(t, desc.Schedule.Paused)
+	require.Equal(t, "hold", desc.Schedule.Note)
+
+	control(func(c context.Context) error { return ResumeSchedule(c, app, id, "run") })
+	desc, err = DescribeSchedule(ctx, app, id)
+	require.NoError(t, err)
+	require.False(t, desc.Schedule.Paused)
+	require.Equal(t, "run", desc.Schedule.Note)
+
+	control(func(c context.Context) error {
+		return UpdateSchedule(c, app, Schedule{
+			ID: id, Workflow: "control-target", Input: scheduleTestInput{N: 42}, Every: 2 * time.Hour,
+		})
+	})
+	desc, err = DescribeSchedule(ctx, app, id)
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Hour, desc.Schedule.Every)
+	input, ok := desc.Schedule.Input.(json.RawMessage)
+	require.True(t, ok, "schedule input is %T, not json.RawMessage", desc.Schedule.Input)
+	require.JSONEq(t, `{"n":42}`, string(input))
+
+	control(func(c context.Context) error { return TriggerSchedule(c, app, id) })
+	desc, err = DescribeSchedule(ctx, app, id)
+	require.NoError(t, err)
+	require.Len(t, desc.Running, 1)
+	require.Len(t, desc.Recent, 1)
+	require.True(t, desc.Recent[0].Triggered)
+	require.Equal(t, desc.Running[0], desc.Recent[0].InstanceID)
+}
+
+func TestScheduleControlNotFoundAndDeadline(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	t.Run("deleted schedule", func(t *testing.T) {
+		require.NoError(t, CreateSchedule(ctx, app, Schedule{
+			ID: "control-deleted", Workflow: "control-target", Every: time.Hour, Paused: true,
+		}))
+		require.NoError(t, DeleteSchedule(ctx, app, "control-deleted"))
+		require.ErrorIs(t, PauseSchedule(ctx, app, "control-deleted", "again"), ErrScheduleNotFound)
+	})
+
+	t.Run("deadline while no worker can run the schedule", func(t *testing.T) {
+		id := "control-locked"
+		require.NoError(t, CreateSchedule(ctx, app, Schedule{
+			ID: id, Workflow: "control-target", Every: time.Hour, Paused: true,
+		}))
+		instance, err := findScheduleInstance(ctx, app, id)
+		require.NoError(t, err)
+		require.True(t, waitForStatus(t, ctx, app, instance.InstanceID, storage.StatusWaitingForMessage, 2*time.Second),
+			"the schedule did not settle into its channel wait")
+		lockID := lockWorkflowInstanceForTest(t, app, instance.InstanceID)
+		defer unlockWorkflowInstanceForTest(t, app, instance.InstanceID, lockID)
+
+		controlCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		err = TriggerSchedule(controlCtx, app, id)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), 2*time.Second, "the control wait outlived its context")
+	})
+
+	t.Run("schedule ends before answering", func(t *testing.T) {
+		id := "control-ended-in-flight"
+		require.NoError(t, CreateSchedule(ctx, app, Schedule{
+			ID: id, Workflow: "control-target", Every: time.Hour, Paused: true,
+		}))
+		instance, err := findScheduleInstance(ctx, app, id)
+		require.NoError(t, err)
+		require.True(t, waitForStatus(t, ctx, app, instance.InstanceID, storage.StatusWaitingForMessage, 2*time.Second),
+			"the schedule did not settle into its channel wait")
+		lockID := lockWorkflowInstanceForTest(t, app, instance.InstanceID)
+		defer unlockWorkflowInstanceForTest(t, app, instance.InstanceID, lockID)
+
+		answer := make(chan error, 1)
+		go func() {
+			answer <- sendScheduleControlWithRequestID(ctx, app, id, scheduleControlMessage{Type: "trigger"}, "ended-in-flight-request")
+		}()
+		directChannel := scheduleChannel + ":" + instance.InstanceID
+		require.Eventually(t, func() bool {
+			messages, err := app.Storage().ChannelMessagesAfter(ctx, directChannel, 0)
+			return err == nil && len(messages) == 1
+		}, 2*time.Second, 10*time.Millisecond, "the control request was not stored")
+
+		// The test ends the row directly because the point is the caller-side
+		// outcome, not cancellation or compensations (the schedule has none).
+		require.NoError(t, app.Storage().CancelInstance(ctx, instance.InstanceID, "test ends the schedule"))
+		select {
+		case err := <-answer:
+			require.ErrorIs(t, err, ErrScheduleNotFound)
+		case <-time.After(2 * time.Second):
+			t.Fatal("the control call did not return after the schedule ended")
+		}
+	})
+}
+
+func TestScheduleControlRejected(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	id := "control-rejected"
+
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: "control-target", Every: time.Hour, Paused: true,
+	}))
+	wrong := testScheduleDefinition("another-schedule")
+	err := sendScheduleControlWithRequestID(ctx, app, id, scheduleControlMessage{Type: "update", Definition: &wrong}, "rejected-control-request")
+	require.ErrorIs(t, err, ErrRequestRejected)
+	var rejected *RequestRejectedError
+	require.ErrorAs(t, err, &rejected)
+	require.Contains(t, rejected.Reason, "another-schedule")
+	require.Contains(t, rejected.Reason, id)
+}
+
+func TestSchedulePendingReplyPublishedOnceOnReplay(t *testing.T) {
+	app := startScheduleTestApp(t, nil)
+	ctx := context.Background()
+	id := "control-reply-replay"
+	requestID := "control-reply-replay-request"
+
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: "control-target", Every: time.Hour,
+	}))
+	require.NoError(t, sendScheduleControlWithRequestID(ctx, app, id, scheduleControlMessage{Type: "pause", Note: "hold"}, requestID))
+	instance, err := findScheduleInstance(ctx, app, id)
+	require.NoError(t, err)
+	replyChannel := requestReplyChannel(instance.InstanceID, requestID)
+	require.Equal(t, []string{"accepted", "done"}, requestReplyStatesForTest(t, app, replyChannel))
+
+	// No fire or other control follows the pause, so no later Recur has
+	// dropped the pending reply from the stored input yet. Marking the row
+	// running makes the next app replay this same iteration from live history.
+	state := waitForScheduleState(t, app, id, func(state scheduleState) bool {
+		return len(state.Replies) == 1
+	}, 2*time.Second)
+	require.Equal(t, requestID, state.Replies[0].RequestID)
+	databasePath := app.config.databaseURL
+	require.NoError(t, app.Shutdown(ctx))
+
+	store, err := storage.NewSQLiteStorage(databasePath)
+	require.NoError(t, err)
+	lockID := storage.NewLockIdentity("schedule-replay-test")
+	acquired, err := store.TryAcquireLock(ctx, instance.InstanceID, lockID, 300)
+	require.NoError(t, err)
+	require.True(t, acquired, "the stopped schedule was still locked")
+	require.NoError(t, store.UpdateInstanceStatusIfLocked(ctx, instance.InstanceID, storage.StatusRunning, "", lockID))
+	require.NoError(t, store.ReleaseLock(ctx, instance.InstanceID, lockID))
+	require.NoError(t, store.Close())
+
+	suspended := make(chan string, 10)
+	app2 := NewApp(
+		WithDatabase(databasePath), WithAutoMigrate(false),
+		WithWorkflowResumptionInterval(20*time.Millisecond),
+		WithRecurCheckInterval(50*time.Millisecond),
+		WithMessageCheckInterval(100*time.Millisecond),
+		WithTimerCheckInterval(100*time.Millisecond),
+		WithHooks(&scheduleWaitingHook{suspended: suspended}),
+	)
+	defer func() { _ = app2.Shutdown(context.Background()) }()
+	require.NoError(t, app2.Start(ctx))
+	select {
+	case got := <-suspended:
+		require.Equal(t, instance.InstanceID, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replayed schedule did not suspend again")
+	}
+	require.Equal(t, []string{"accepted", "done"}, requestReplyStatesForTest(t, app2, replyChannel),
+		"replaying the publishing iteration published the reply again")
+}
+
+func TestScheduleOverlapCancelOtherCancelsAndStartsBufferedRun(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	const workflowName = "sched_cancel_other_wait"
+	const channel = "sched-cancel-other-wait-release"
+	var compensations atomic.Int32
+
+	marked := DefineActivity("sched_cancel_other_wait_mark", func(ctx context.Context, _ struct{}) (struct{}, error) {
+		return struct{}{}, nil
+	}, WithCompensation[struct{}, struct{}](func(ctx context.Context, _ struct{}) error {
+		compensations.Add(1)
+		return nil
+	}))
+	wf := DefineWorkflow(workflowName, func(ctx *WorkflowContext, _ json.RawMessage) (string, error) {
+		if _, err := marked.Execute(ctx, struct{}{}); err != nil {
+			return "", err
+		}
+		if err := Subscribe(ctx, channel, ModeDirect); err != nil {
+			return "", err
+		}
+		if _, err := Receive[string](ctx, channel); err != nil {
+			return "", err
+		}
+		return "released", nil
+	})
+	RegisterWorkflow(app, wf)
+	id := "cancel-other-basic"
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: workflowName, Every: time.Second, Overlap: OverlapCancelOther,
+	}))
+
+	first := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 1
+	}, 4*time.Second).Recent[0]
+	requireStatus(t, app, first.InstanceID, storage.StatusWaitingForMessage)
+	requireStatus(t, app, first.InstanceID, storage.StatusCancelled)
+	require.Eventually(t, func() bool { return compensations.Load() >= 1 }, 2*time.Second, 10*time.Millisecond,
+		"the cancelled run's compensation did not run")
+
+	desc := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 2 && len(desc.Running) == 1 && desc.Running[0] != first.InstanceID
+	}, 6*time.Second)
+	second := desc.Recent[1]
+	require.NotEqual(t, first.InstanceID, second.InstanceID)
+	require.Equal(t, second.InstanceID, desc.Running[0])
+
+	// Let another fire time pass while the policy keeps cycling. The
+	// schedule's own state must never claim that the old and new runs overlap.
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		state := waitForScheduleState(t, app, id, func(state scheduleState) bool { return true }, time.Second)
+		require.LessOrEqual(t, len(state.Running), 1, "two cancel_other runs were running at once: %+v", state)
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.NoError(t, PauseSchedule(ctx, app, id, "stop cancel_other test"))
+}
+
+func TestScheduleOverlapCancelOtherRetriesWhileRunHoldsLock(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	const workflowName = "sched_cancel_other_locked"
+	const channel = "sched-cancel-other-locked-release"
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	blocking := DefineActivity("sched_cancel_other_locked_block", func(ctx context.Context, _ struct{}) (struct{}, error) {
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+			return struct{}{}, nil
+		case <-ctx.Done():
+			return struct{}{}, ctx.Err()
+		}
+	}, WithTransactional[struct{}, struct{}](false))
+	wf := DefineWorkflow(workflowName, func(ctx *WorkflowContext, _ json.RawMessage) (string, error) {
+		// The blocking activity keeps the instance lock, as the test needs, but
+		// must not keep the resumption batch's slot: that would stop the schedule
+		// itself from being resumed for its retries.
+		ctx.Detach()
+		if _, err := blocking.Execute(ctx, struct{}{}); err != nil {
+			return "", err
+		}
+		if err := Subscribe(ctx, channel, ModeDirect); err != nil {
+			return "", err
+		}
+		if _, err := Receive[string](ctx, channel); err != nil {
+			return "", err
+		}
+		return "released", nil
+	})
+	RegisterWorkflow(app, wf)
+	id := "cancel-other-locked"
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: workflowName, Every: time.Second, Overlap: OverlapCancelOther,
+	}))
+
+	first := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 1
+	}, 4*time.Second).Recent[0]
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first run's blocking activity did not start")
+	}
+
+	// Two failed cancellation attempts grow the persisted backoff from 1s to
+	// 2s and then 4s while the locked run is still the only run.
+	waitForScheduleState(t, app, id, func(state scheduleState) bool {
+		cancellation, ok := state.Cancelling[first.InstanceID]
+		return ok && cancellation.Backoff >= 4*time.Second
+	}, 6*time.Second)
+	state := waitForScheduleState(t, app, id, func(state scheduleState) bool { return true }, time.Second)
+	require.Len(t, state.Recent, 1, "the waiting fire started while the run still held its lock")
+
+	releaseOnce.Do(func() { close(release) })
+	requireStatus(t, app, first.InstanceID, storage.StatusCancelled)
+	desc := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 2 && len(desc.Running) == 1 && desc.Running[0] != first.InstanceID
+	}, 8*time.Second)
+	require.NotEqual(t, first.InstanceID, desc.Recent[1].InstanceID)
+	require.NoError(t, PauseSchedule(ctx, app, id, "stop cancel_other lock test"))
+}
+
+func TestScheduleOverlapCancelOtherReplacesWaitingFire(t *testing.T) {
+	app, cleanup := startTimingTestApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	const workflowName = "sched_cancel_other_replace"
+	const channel = "sched-cancel-other-replace-release"
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	blocking := DefineActivity("sched_cancel_other_replace_block", func(ctx context.Context, _ struct{}) (struct{}, error) {
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+			return struct{}{}, nil
+		case <-ctx.Done():
+			return struct{}{}, ctx.Err()
+		}
+	}, WithTransactional[struct{}, struct{}](false))
+	wf := DefineWorkflow(workflowName, func(ctx *WorkflowContext, _ json.RawMessage) (string, error) {
+		// The blocking activity keeps the instance lock, as the test needs, but
+		// must not keep the resumption batch's slot: that would stop the schedule
+		// itself from being resumed for its retries.
+		ctx.Detach()
+		if _, err := blocking.Execute(ctx, struct{}{}); err != nil {
+			return "", err
+		}
+		if err := Subscribe(ctx, channel, ModeDirect); err != nil {
+			return "", err
+		}
+		if _, err := Receive[string](ctx, channel); err != nil {
+			return "", err
+		}
+		return "released", nil
+	})
+	RegisterWorkflow(app, wf)
+	id := "cancel-other-replace"
+	require.NoError(t, CreateSchedule(ctx, app, Schedule{
+		ID: id, Workflow: workflowName, Every: time.Second, Overlap: OverlapCancelOther,
+	}))
+
+	first := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 1
+	}, 4*time.Second).Recent[0]
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first run's blocking activity did not start")
+	}
+
+	firstBuffered := waitForScheduleState(t, app, id, func(state scheduleState) bool {
+		return state.BufferedFire != nil
+	}, 4*time.Second).BufferedFire
+	replacedState := waitForScheduleState(t, app, id, func(state scheduleState) bool {
+		return state.BufferedFire != nil && state.Skipped >= 1 && state.BufferedFire.After(*firstBuffered)
+	}, 6*time.Second)
+	require.Len(t, replacedState.Recent, 1, "a replaced waiting fire started before its turn")
+
+	// Freeze the schedule, then read the waiting fire. Reading before taking
+	// the lock would race another one-second fire while the lock is acquired;
+	// once the lock is held no worker can apply or replace it.
+	scheduleInstance, err := findScheduleInstance(ctx, app, id)
+	require.NoError(t, err)
+	lockID := lockWorkflowInstanceForTest(t, app, scheduleInstance.InstanceID)
+	frozenInstance, err := findScheduleInstance(ctx, app, id)
+	require.NoError(t, err)
+	frozenState, err := decodeScheduleState(frozenInstance.InputData)
+	require.NoError(t, err)
+	require.NotNil(t, frozenState.BufferedFire)
+	require.GreaterOrEqual(t, frozenState.Skipped, int64(1))
+	replacedFire := *frozenState.BufferedFire
+	releaseOnce.Do(func() { close(release) })
+	unlockWorkflowInstanceForTest(t, app, scheduleInstance.InstanceID, lockID)
+
+	requireStatus(t, app, first.InstanceID, storage.StatusCancelled)
+	desc := waitForScheduleDescription(t, app, id, func(desc *ScheduleDescription) bool {
+		return len(desc.Recent) >= 2
+	}, 8*time.Second)
+	require.True(t, desc.Recent[1].FireTime.After(*firstBuffered),
+		"the started fire is not a replacement of the first waiting fire: first %s, started %s", *firstBuffered, desc.Recent[1].FireTime)
+	require.False(t, desc.Recent[1].FireTime.Before(replacedFire),
+		"the started fire %s predates the observed replacement %s", desc.Recent[1].FireTime, replacedFire)
+	require.GreaterOrEqual(t, desc.Skipped, frozenState.Skipped)
+	require.NoError(t, PauseSchedule(ctx, app, id, "stop cancel_other replace test"))
 }

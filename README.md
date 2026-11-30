@@ -513,7 +513,7 @@ err := romancy.CreateSchedule(ctx, app, romancy.Schedule{
     Input:    ReportInput{Tenant: "example"},
     Cron:     "0 2 * * *",           // or Every: 10 * time.Minute
     TimeZone: "Asia/Tokyo",
-    Overlap:  romancy.OverlapSkip,   // or OverlapBufferOne, OverlapAllowAll
+    Overlap:  romancy.OverlapSkip,   // or OverlapBufferOne, OverlapAllowAll, OverlapCancelOther
 })
 
 romancy.PauseSchedule(ctx, app, "nightly-report", "maintenance window")

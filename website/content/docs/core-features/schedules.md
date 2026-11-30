@@ -70,6 +70,7 @@ While an earlier run is still running, the overlap policy decides what a new fir
 - `OverlapSkip` (the default, also `""`): count the fire in `Skipped` and start nothing.
 - `OverlapBufferOne`: keep one fire waiting and start it when the running runs have ended; further fires are skipped.
 - `OverlapAllowAll`: start the fire anyway, so several runs can overlap.
+- `OverlapCancelOther`: keep the fire waiting and request cancellation of the running runs. Cancellation uses the ordinary workflow cancellation path, so the runs' compensations run. The waiting fire starts only after those runs have ended; further fires replace it and count as skipped.
 
 The schedule watches its runs with monitors. `Running` is the schedule's most recent knowledge: runs of another runtime can be noticed by the periodic sweep rather than immediately.
 
@@ -89,7 +90,15 @@ If a worker is down when fires come due, the schedule does not start one run for
 
 `DeleteSchedule` cancels the schedule's own workflow and returns once the schedule is gone. Runs it already started keep running. The ID can then be used again.
 
-`PauseSchedule`, `ResumeSchedule`, `UpdateSchedule` and `TriggerSchedule` return after their control message has been stored. The schedule applies the message within moments, so `DescribeSchedule` may not show the change in the exact instant the call returns. `CreateSchedule` and `DeleteSchedule` are synchronous as described above.
+`PauseSchedule`, `ResumeSchedule`, `UpdateSchedule` and `TriggerSchedule` return after the schedule has applied the control and stored the state that has it. A `DescribeSchedule` call after one of them returns shows the change. These calls wait for the schedule's answer, so pass a context with a deadline when the wait must be bounded:
+
+```go
+controlCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+defer cancel()
+err := romancy.PauseSchedule(controlCtx, app, "nightly-report", "deploying")
+```
+
+If the schedule ends before answering, they return `ErrScheduleNotFound`; a rejected update returns an error matching `ErrRequestRejected`. `CreateSchedule` and `DeleteSchedule` are synchronous as described above.
 
 ## Inspecting schedules
 

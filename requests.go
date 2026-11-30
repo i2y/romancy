@@ -162,6 +162,21 @@ func Request[Req, Resp any](ctx context.Context, app *App, instanceID, name stri
 		return zero, fmt.Errorf("%w: failed to serialize request: %w", ErrInvalidArgument, err)
 	}
 
+	return requestOnChannel[Resp](ctx, app, instanceID, name, requestChannelName(name), data, requestID)
+}
+
+// requestOnChannel is the caller side of Request with the request channel
+// chosen by the caller: channel is the logical channel whose direct channel
+// of instanceID carries the request. The reply channel, the answer states
+// and the wait are the same as Request's.
+func requestOnChannel[Resp any](
+	ctx context.Context,
+	app *App,
+	instanceID, name, channel string,
+	data json.RawMessage,
+	requestID string,
+) (Resp, error) {
+	var zero Resp
 	replyChannel := requestReplyChannel(instanceID, requestID)
 	waiter := app.registerRequestWaiter(replyChannel)
 	defer app.unregisterRequestWaiter(replyChannel, waiter)
@@ -176,7 +191,7 @@ func Request[Req, Resp any](ctx context.Context, app *App, instanceID, name stri
 	}
 	if !accepted {
 		wire := requestWireMessage{ID: requestID, Data: data}
-		if err := sendExternal(ctx, app, instanceID, requestChannelName(name), wire, true); err != nil {
+		if err := sendExternal(ctx, app, instanceID, channel, wire, true); err != nil {
 			return zero, err
 		}
 	}
