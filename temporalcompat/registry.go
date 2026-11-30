@@ -422,43 +422,7 @@ func (f *Frontend) wakeRun(ctx context.Context, runID string) {
 		f.beforeWake(runID)
 	}
 	f.poke(runID)
-	st := f.app.Storage()
-	ch := inboxChannel(runID)
-	subs, err := st.GetChannelSubscribersWaiting(ctx, ch)
-	if err != nil {
-		f.log.Warn("wake: list waiting subscribers", "run", runID, "error", err)
-		return
-	}
-	for _, sub := range subs {
-		if err := f.deliverOldest(ctx, sub.InstanceID, ch); err != nil {
-			f.log.Warn("wake: deliver", "run", runID, "error", err)
-		}
-	}
+	f.app.WakeChannelSubscribers(ctx, inboxChannel(runID))
 	f.app.WakeResumption()
 	f.awaitTallied(ctx, runID)
-}
-
-// deliverOldest hands a waiting run the oldest message of its inbox, which
-// need not be the one that woke it. A later message delivered first would
-// move the run's cursor past an earlier one whose own wake came too late,
-// the run no longer waiting, and the run would never see the earlier one.
-// The run's lock, taken before the inbox is read, keeps the run from taking
-// messages in between: an earlier wake cannot deliver one it already took.
-func (f *Frontend) deliverOldest(ctx context.Context, instanceID, ch string) error {
-	st := f.app.Storage()
-	lockID := storage.NewLockIdentity(f.app.WorkerID())
-	return f.inTx(ctx, func(tx context.Context) error {
-		if ok, err := st.TryAcquireLock(tx, instanceID, lockID, 300); err != nil || !ok {
-			return err
-		}
-		pending, err := st.GetPendingChannelMessagesForInstance(tx, instanceID, ch)
-		if err != nil {
-			return err
-		}
-		if len(pending) == 0 {
-			return st.ReleaseLock(tx, instanceID, lockID)
-		}
-		_, err = st.DeliverChannelMessageWithLock(tx, instanceID, ch, pending[0], lockID, 300)
-		return err
-	})
 }

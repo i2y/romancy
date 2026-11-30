@@ -23,7 +23,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/i2y/romancy"
-	"github.com/i2y/romancy/internal/replay"
 	"github.com/i2y/romancy/internal/storage"
 )
 
@@ -119,15 +118,7 @@ func batchStepID(k int) string { return fmt.Sprintf("batch_page:%d", k) }
 
 // runBatch is the batch workflow.
 func (f *Frontend) runBatch(ctx *romancy.WorkflowContext, in batchIn) (struct{}, error) {
-	err := f.batchLoop(ctx, in)
-	if sig := replay.AsSuspendSignal(err); sig != nil {
-		if sig.Type == replay.SuspendForRecur {
-			f.resumeRecurred(ctx.InstanceID())
-		} else {
-			f.recheckSuspended(ctx.InstanceID())
-		}
-	}
-	return struct{}{}, err
+	return struct{}{}, f.batchLoop(ctx, in)
 }
 
 // batchLoop runs one step per page. Every decision depends on the recorded

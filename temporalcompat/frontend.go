@@ -98,7 +98,8 @@ type Options struct {
 	// WaitInProcess is how close a timer (or another deadline) must be for
 	// a waiting run to wait for it in the process instead of suspending
 	// (10s). A suspended run comes back half this long before its next
-	// deadline. Keep it above romancy's message check interval (5s).
+	// deadline, so the run is already in the process when the deadline
+	// arrives.
 	WaitInProcess time.Duration
 	// HistorySizeSuggestContinueAsNew and HistoryCountSuggestContinueAsNew
 	// are the history size in bytes (4 MiB) and length in events (4096)
@@ -1376,22 +1377,6 @@ func (f *Frontend) poke(runID string) {
 		default:
 		}
 	}
-}
-
-// recheckSuspended makes sure a run that just suspended is resumed when a
-// message reached its inbox while it registered its wait: romancy then
-// leaves the instance running and unlocked for a resumption to take, and
-// the resumption loop may be in a long backoff.
-func (f *Frontend) recheckSuspended(runID string) {
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		pending, err := f.app.Storage().GetPendingChannelMessagesForInstance(ctx, runID, inboxChannel(runID))
-		if err == nil && len(pending) > 0 {
-			f.app.WakeResumption()
-		}
-	}()
 }
 
 // speculativeWT reports whether a workflow task's events are not in the

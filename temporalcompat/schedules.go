@@ -23,7 +23,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/i2y/romancy"
-	"github.com/i2y/romancy/internal/replay"
 	"github.com/i2y/romancy/internal/storage"
 	"github.com/i2y/romancy/temporalcompat/internal/schedule"
 	"github.com/i2y/romancy/temporalcompat/internal/visibility"
@@ -48,11 +47,11 @@ import (
 // transaction that ends the chain only puts a message in that instance's
 // inbox; the step reads the outcome from the chain itself.
 //
-// Timing: romancy notices an expired Receive only every few seconds (its
-// message check interval). So the process that ran a step also arms a
-// timer that wakes the instance at the next action time with an inbox
-// message, and the Receive's own timeout, a second later, is the fallback
-// when that process is gone.
+// Timing: the process that ran a step arms a timer that wakes the instance
+// at the next action time with an inbox message, so the action is not
+// scheduleFallback late. The Receive's own timeout, a second later, is the
+// fallback when that process is gone; romancy's deadline loop fires it
+// without waiting for the message-check interval.
 
 const scheduleWorkflowName = "temporalcompat/schedule"
 
@@ -168,58 +167,7 @@ func scheduleStepID(k int) string { return fmt.Sprintf("schedule_step:%d", k) }
 
 // runSchedule is the schedule workflow.
 func (f *Frontend) runSchedule(ctx *romancy.WorkflowContext, in schedIn) (struct{}, error) {
-	err := f.scheduleLoop(ctx, in)
-	if sig := replay.AsSuspendSignal(err); sig != nil {
-		if sig.Type == replay.SuspendForRecur {
-			f.resumeRecurred(ctx.InstanceID())
-		} else {
-			f.recheckSuspended(ctx.InstanceID())
-		}
-	}
-	return struct{}{}, err
-}
-
-// resumeRecurred resumes a schedule instance as soon as its recur has
-// committed. romancy's recur check, which would resume it, runs only every
-// few seconds (WithRecurCheckInterval), and a schedule's next action may be
-// due before that. This does what the check does: it takes the lock of the
-// recurred instance, sets it running and wakes the resumption loop. Should
-// the check get there first, the lock or the status stops this.
-func (f *Frontend) resumeRecurred(instanceID string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		st := f.app.Storage()
-		for range 100 {
-			time.Sleep(20 * time.Millisecond)
-			inst, err := st.GetInstance(ctx, instanceID)
-			if err != nil || inst == nil {
-				return
-			}
-			if inst.Status != storage.StatusRecurred {
-				// Running: the recur has not committed yet, or the check
-				// resumed it. Anything else: it has ended.
-				if inst.Status != storage.StatusRunning {
-					return
-				}
-				continue
-			}
-			lockID := storage.NewLockIdentity("temporalcompat-schedule")
-			ok, err := st.TryAcquireLock(ctx, instanceID, lockID, replay.LockLeaseSeconds)
-			if err != nil {
-				return
-			}
-			if !ok {
-				continue
-			}
-			err = st.UpdateInstanceStatusIfLocked(ctx, instanceID, storage.StatusRunning, "", lockID)
-			_ = st.ReleaseLock(ctx, instanceID, lockID)
-			if err == nil {
-				f.app.WakeResumption()
-			}
-			return
-		}
-	}()
+	return struct{}{}, f.scheduleLoop(ctx, in)
 }
 
 // scheduleLoop runs a step, then waits on the inbox until the next wakeup

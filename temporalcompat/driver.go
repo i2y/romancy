@@ -498,9 +498,6 @@ func (f *Frontend) run(ctx *romancy.WorkflowContext, in StartInput) (Output, err
 	if err != nil && replay.AsSuspendSignal(err) == nil {
 		r.log.Warn("run ended", "error", err)
 	}
-	if replay.AsSuspendSignal(err) != nil {
-		f.recheckSuspended(r.runID)
-	}
 	return out, err
 }
 
@@ -3016,9 +3013,10 @@ func (r *run) collect(until time.Time, needInput bool) ([]*historypb.HistoryEven
 		}
 		var opts []romancy.ReceiveOption
 		if has {
-			// romancy notices an expired wait on its own schedule (every
-			// few seconds): the run comes back ahead of the deadline and
-			// waits out the rest in the process, so timers fire on time.
+			// The run comes back ahead of the deadline and waits out the
+			// rest in the process: resuming only when the deadline arrives
+			// would add the replay and resumption of the run to the timer's
+			// latency.
 			opts = append(opts, romancy.WithReceiveTimeout(time.Until(deadline)-r.f.opts.WaitInProcess/2))
 		}
 		r.log.Info("wait: Receive on the inbox (the run suspends)", "timeout", time.Until(deadline).Round(time.Millisecond).String(),

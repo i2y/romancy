@@ -456,9 +456,9 @@ func TestStartDelay(t *testing.T) {
 	}
 }
 
-// TestTimerPrecision runs with romancy's default message check interval
-// (5s): a run that waits for a timer comes back ahead of it and fires it
-// on time instead of when romancy notices the expired wait.
+// TestTimerPrecision: a run that waits for a timer comes back ahead of it
+// and fires it on time, without adding the run's resumption and replay to
+// the timer's latency.
 func TestTimerPrecision(t *testing.T) {
 	t.Parallel()
 	const wfName = "precise-timer-workflow"
