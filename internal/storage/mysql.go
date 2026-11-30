@@ -1123,9 +1123,7 @@ func (s *MySQLStorage) GetPendingOutboxEvents(ctx context.Context, limit int) ([
 		if err := rows.Scan(&e.EventID, &e.EventType, &e.EventSource, &eventData, &e.EventDataBinary, &e.DataType, &e.ContentType, &e.Status, &e.RetryCount, &e.CreatedAt); err != nil {
 			return nil, err
 		}
-		if eventData.Valid {
-			e.EventData = []byte(eventData.String)
-		}
+		e.EventData = outboxEventData(e.DataType, eventData)
 		events = append(events, &e)
 	}
 	return events, rows.Err()
@@ -1169,9 +1167,7 @@ func (s *MySQLStorage) ClaimOutboxEvents(ctx context.Context, staleBefore time.T
 			_ = rows.Close()
 			return nil, err
 		}
-		if eventData.Valid {
-			e.EventData = []byte(eventData.String)
-		}
+		e.EventData = outboxEventData(e.DataType, eventData)
 		events = append(events, &e)
 		ids = append(ids, e.EventID)
 	}

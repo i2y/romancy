@@ -1165,9 +1165,7 @@ func scanOutboxEvents(rows *sql.Rows) ([]*OutboxEvent, error) {
 			return nil, err
 		}
 		e.CreatedAt, _ = parseSQLiteTime(createdAtStr)
-		if eventData.Valid {
-			e.EventData = []byte(eventData.String)
-		}
+		e.EventData = outboxEventData(e.DataType, eventData)
 		events = append(events, &e)
 	}
 	return events, rows.Err()

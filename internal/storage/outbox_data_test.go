@@ -66,3 +66,33 @@ func TestOutboxRowsKeepTheirBytes(t *testing.T) {
 		check(t, "ClaimOutboxEvents", claimed)
 	})
 }
+
+// A JSON row whose event_data is NULL is the JSON null: shikibu 0.4 and
+// earlier wrote a nil payload that way.
+func TestOutboxNullJSONRowsReadAsJSONNull(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, ctx context.Context, d *testDB) {
+		d.exec(t, ctx, `INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
+			VALUES (?, ?, ?, NULL, ?, ?, ?)`, "json-null", "t", "s", DataTypeJSON, "application/json", "pending")
+
+		check := func(t *testing.T, how string, events []*OutboxEvent) {
+			t.Helper()
+			if len(events) != 1 {
+				t.Fatalf("%s: %d events, want 1", how, len(events))
+			}
+			e := events[0]
+			if e.EventID != "json-null" || e.DataType != DataTypeJSON || string(e.EventData) != "null" || e.EventDataBinary != nil {
+				t.Fatalf("%s: row = %q %q %q %x", how, e.EventID, e.DataType, e.EventData, e.EventDataBinary)
+			}
+		}
+		pending, err := d.GetPendingOutboxEvents(ctx, 10)
+		if err != nil {
+			t.Fatalf("pending events: %v", err)
+		}
+		check(t, "GetPendingOutboxEvents", pending)
+		claimed, err := d.ClaimOutboxEvents(ctx, time.Now().Add(-time.Minute), 10)
+		if err != nil {
+			t.Fatalf("claim events: %v", err)
+		}
+		check(t, "ClaimOutboxEvents", claimed)
+	})
+}

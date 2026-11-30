@@ -147,6 +147,16 @@ func TestRelayer_SendsEachRowAsWritten(t *testing.T) {
 				VALUES ('e1', 't', 's', '{"a":1}', '', 'application/json', 'pending')`)
 			require.NoError(t, err)
 		}, "application/json", `{"a":1}`},
+		{"a NULL JSON row is the JSON null", func(t *testing.T, _ storage.Storage, db *sql.DB) {
+			_, err := db.Exec(`INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
+				VALUES ('e1', 't', 's', NULL, 'json', 'application/json', 'pending')`)
+			require.NoError(t, err)
+		}, "application/json", "null"},
+		{"a NULL JSON row with text/plain is its JSON text", func(t *testing.T, _ storage.Storage, db *sql.DB) {
+			_, err := db.Exec(`INSERT INTO outbox_events (event_id, event_type, event_source, event_data, data_type, content_type, status)
+				VALUES ('e1', 't', 's', NULL, 'json', 'text/plain', 'pending')`)
+			require.NoError(t, err)
+		}, "text/plain", "null"},
 		{"a binary row of another runtime", func(t *testing.T, _ storage.Storage, db *sql.DB) {
 			_, err := db.Exec(`INSERT INTO outbox_events (event_id, event_type, event_source, event_data_binary, data_type, content_type, status)
 				VALUES ('e1', 't', 's', ?, 'binary', 'image/png', 'pending')`, []byte("\x89PNG"))
@@ -164,6 +174,9 @@ func TestRelayer_SendsEachRowAsWritten(t *testing.T) {
 			require.Equal(t, "s", req.header.Get("Ce-Source"))
 			require.NotEmpty(t, req.header.Get("Ce-Id"))
 			require.NotEmpty(t, req.header.Get("Ce-Time"))
+			var status string
+			require.NoError(t, db.QueryRow(`SELECT status FROM outbox_events`).Scan(&status))
+			require.Equal(t, "published", status)
 		})
 	}
 }
