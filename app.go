@@ -942,23 +942,6 @@ func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscr
 		return a.storage.RemoveTimerSubscription(a.ctx, timer.InstanceID, timer.TimerID)
 	}
 
-	// Check if we have this workflow registered — in the instance's code
-	// version. If not, skip and let another worker handle it: consuming the
-	// timer here and then refusing the resume would strand the instance in
-	// waiting_for_timer with no timer left to fire.
-	a.workflowRunnersMu.RLock()
-	_, registered := a.workflowRunners[instance.WorkflowName]
-	wantHash := a.workflowHashes[instance.WorkflowName]
-	a.workflowRunnersMu.RUnlock()
-
-	if !registered || !sourceHashMatches(wantHash, instance.SourceHash) {
-		slog.Debug("skipping timer for a workflow this worker does not run",
-			"instance_id", timer.InstanceID,
-			"workflow_name", instance.WorkflowName,
-			"timer_id", timer.TimerID)
-		return nil
-	}
-
 	// Try to acquire lock
 	lockID := storage.NewLockIdentity(a.config.workerID)
 	acquired, err := storage.AcquireLockOrRelease(
@@ -999,9 +982,34 @@ func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscr
 		FiredAt:      time.Now(),
 	})
 
+	// The timer fires whether or not this worker runs the workflow: only the
+	// leader checks timers, so a timer it left alone would wait for a leader
+	// that runs the workflow, and enough of them would fill every batch and
+	// keep the other timers from firing. A worker that does not run the
+	// instance's workflow, in its version, leaves it running for one that
+	// does (ClaimResumableWorkflows claims only what a worker runs).
+	if !a.runsInstance(instance) {
+		_ = storage.ReleaseLockDetached(a.ctx, a.storage, timer.InstanceID, lockID)
+		slog.Debug("fired the timer of a workflow this worker does not run",
+			"instance_id", timer.InstanceID,
+			"workflow_name", instance.WorkflowName,
+			"timer_id", timer.TimerID)
+		return nil
+	}
+
 	// Resume under this epoch: the engine re-acquires the lock as the same
 	// holder, so no other run can slip in between.
 	return a.resumeWorkflowWithLockID(ctx, timer.InstanceID, lockID)
+}
+
+// runsInstance reports whether this worker runs instance: its workflow is
+// registered here, in a version that matches the instance's.
+func (a *App) runsInstance(instance *storage.WorkflowInstance) bool {
+	a.workflowRunnersMu.RLock()
+	_, registered := a.workflowRunners[instance.WorkflowName]
+	wantHash := a.workflowHashes[instance.WorkflowName]
+	a.workflowRunnersMu.RUnlock()
+	return registered && sourceHashMatches(wantHash, instance.SourceHash)
 }
 
 // errTimerNotAwaited reports a timer fireTimer removed without firing it,
