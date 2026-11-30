@@ -2,6 +2,7 @@ package temporalcompat
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"time"
 
@@ -134,3 +135,55 @@ func AdmitUpdate(ctx context.Context, f *Frontend, req *workflowservice.UpdateWo
 	_, err := f.admitUpdate(ctx, req)
 	return err
 }
+
+// RecordedRunHistoryStats is what the workflow ID's record says of its
+// current run's history: its stats (Present) and the run they are of.
+type RecordedRunHistoryStats struct {
+	RunID      string
+	StatsRunID string
+	Size       int64
+	Count      int64
+	Open       bool
+	Present    bool
+}
+
+// ReadRecordedRunHistoryStats reads the history stats of the workflow ID's
+// record (wfRecord.Stats).
+func ReadRecordedRunHistoryStats(ctx context.Context, f *Frontend, wfID string) (RecordedRunHistoryStats, error) {
+	rec, err := readRecord[wfRecord](ctx, f.app.Storage(), wfPath(f.opts.Namespace, wfID))
+	if err != nil {
+		return RecordedRunHistoryStats{}, err
+	}
+	if rec == nil {
+		return RecordedRunHistoryStats{}, fmt.Errorf("no record of workflow ID %s", wfID)
+	}
+	out := RecordedRunHistoryStats{RunID: rec.RunID, Open: rec.Open}
+	if s := rec.Stats; s != nil {
+		out.StatsRunID, out.Size, out.Count, out.Present = s.RunID, s.Size, s.Count, true
+	}
+	return out, nil
+}
+
+// ClearRecordedRunHistoryStats removes the history stats of the workflow
+// ID's record, as before the current run's first round.
+func ClearRecordedRunHistoryStats(ctx context.Context, f *Frontend, wfID string) error {
+	st := f.app.Storage()
+	path := wfPath(f.opts.Namespace, wfID)
+	return f.inTx(ctx, func(tx context.Context) error {
+		rec, version, err := lockRecord[wfRecord](tx, st, path)
+		if err != nil {
+			return err
+		}
+		if rec == nil {
+			return fmt.Errorf("no record of workflow ID %s", wfID)
+		}
+		rec.Stats = nil
+		return writeRecord(tx, st, path, rec, version)
+	})
+}
+
+// ViewCalls is how often the frontend read a run through view.
+func ViewCalls(f *Frontend) int64 { return f.viewCalls.Load() }
+
+// ResetViewCalls starts the count of view reads over.
+func ResetViewCalls(f *Frontend) { f.viewCalls.Store(0) }

@@ -88,6 +88,10 @@ type Round struct {
 	K        int    `json:"k"`
 	Receives int    `json:"receives"` // Receive calls on the inbox since the previous round
 	History  []byte `json:"history"`  // proto binary History: the events the round added
+	// HistorySize and HistoryCount are the run's history size and length
+	// after this round: the sum eventBytes counts, and the last event ID.
+	HistorySize  int64 `json:"history_size,omitempty"`
+	HistoryCount int64 `json:"history_count,omitempty"`
 	// Unhandled marks the round recorded instead of a closing one because
 	// a message reached the inbox first (roundInput.Unhandled).
 	Unhandled bool `json:"unhandled,omitempty"`
@@ -221,7 +225,14 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 			}
 			unhandled := *in.Unhandled
 			unhandled.Buffered = rec.Options
-			return unhandled, writeInbox(ctx, st, path, rec, version, in.Unhandled.Inbox)
+			rec.Stats = &runHistoryStats{RunID: in.RunID, Size: unhandled.HistorySize, Count: unhandled.HistoryCount}
+			if unhandled.Inbox > rec.Inbox {
+				rec.Inbox = unhandled.Inbox
+			}
+			if err := writeRecord(ctx, st, path, rec, version); err != nil {
+				return Round{}, abort(err)
+			}
+			return unhandled, nil
 		}
 	}
 	if !in.Round.Quiet {
@@ -241,11 +252,11 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 		if e.GetEventType() == enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED && !rec.Children {
 			// A terminate leaves the parent close policy to the run's instance.
 			rec.Children = true
-			if err := writeRecord(ctx, st, path, rec, version); err != nil {
-				return Round{}, abort(err)
-			}
-			version++
 		}
+	}
+	rec.Stats = &runHistoryStats{RunID: in.RunID, Size: in.Round.HistorySize, Count: in.Round.HistoryCount}
+	if in.Round.Inbox > rec.Inbox {
+		rec.Inbox = in.Round.Inbox
 	}
 	if c := in.Close; c != nil {
 		if err := closeRun(ctx, st, in.Namespace, in.RunID, c.Status, c.At, c.HistoryLength, nextRunID(c.Next)); err != nil {
@@ -267,31 +278,18 @@ func (f *Frontend) recordRound(ctx context.Context, in roundInput) (Round, error
 			}
 			rec.RunID, rec.Open, rec.Status, rec.RequestID, rec.Inbox, rec.Children, rec.Signals = c.Next.RunID, true, statusRunning, c.Next.RequestID, 0, false, 0
 			rec.Attached, rec.Options = nil, 0
+			rec.Stats = nil
 		} else {
 			rec.Open, rec.Status = false, c.Status
 			if err := f.notifySchedule(ctx, rec); err != nil {
 				return Round{}, abort(err)
 			}
 		}
-		if err := writeRecord(ctx, st, path, rec, version); err != nil {
-			return Round{}, abort(err)
-		}
-		return in.Round, nil
 	}
-	if err := writeInbox(ctx, st, path, rec, version, in.Round.Inbox); err != nil {
+	if err := writeRecord(ctx, st, path, rec, version); err != nil {
 		return Round{}, abort(err)
 	}
 	return in.Round, nil
-}
-
-// writeInbox advances the workflow ID record's last recorded inbox message
-// (wfRecord.Inbox), in the transaction that holds its lock.
-func writeInbox(tx context.Context, st storage.Storage, path string, rec *wfRecord, version, inbox int64) error {
-	if inbox <= rec.Inbox {
-		return nil
-	}
-	rec.Inbox = inbox
-	return writeRecord(tx, st, path, rec, version)
 }
 
 // wtRetry records that attempt 2 or later of a workflow task was handed
@@ -2682,6 +2680,17 @@ type unhandledRound struct {
 	u      *roundUpdates
 }
 
+// roundHistoryTotals is the size and length of the history after events,
+// from the size and next event ID before them.
+func roundHistoryTotals(size, nextID int64, events []*historypb.HistoryEvent) (int64, int64) {
+	count := nextID - 1
+	for _, e := range events {
+		size += eventBytes(e)
+		count = e.GetEventId()
+	}
+	return size, count
+}
+
 // record writes round k+1 and applies it. A round that closes the run
 // passes how (cl) and the round recorded instead if a message waits in the
 // inbox (alt); closed reports which one was recorded. u is what the task
@@ -2693,6 +2702,8 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		unhandled = alt.events
 	}
 	events, unhandled = withTaskIDs(events), withTaskIDs(unhandled)
+	roundSize, roundCount := roundHistoryTotals(r.histBytes, r.nextID, events)
+	unhandledSize, unhandledCount := roundHistoryTotals(r.histBytes, r.nextID, unhandled)
 	unstuck, stickyTimeout, attempt, quiet := r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound
 	r.taskUnstuck, r.stickyTimeout, r.roundAttempt, r.quietRound = false, 0, 0, false
 	if sticky == "" {
@@ -2700,6 +2711,7 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 	}
 	in := roundInput{
 		Round: Round{K: k, Receives: r.sinceRound, History: encodeEvents(events),
+			HistorySize: roundSize, HistoryCount: roundCount,
 			Sticky: sticky, StickyTimeout: stickyTimeout, Unstuck: unstuck, Inbox: r.inboxSeq, Attempt: attempt, Quiet: quiet},
 		Namespace: r.ns, WorkflowID: r.wfID, RunID: r.runID,
 	}
@@ -2712,7 +2724,9 @@ func (r *run) record(events []*historypb.HistoryEvent, sticky string, cl *closeS
 		cl.Parent = parentOf(r.attrs)
 		in.Close = cl
 		if unhandled != nil {
-			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: encodeEvents(unhandled), Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
+			in.Unhandled = &Round{K: k, Receives: r.sinceRound, History: encodeEvents(unhandled),
+				HistorySize: unhandledSize, HistoryCount: unhandledCount,
+				Unhandled: true, Unstuck: unstuck, Inbox: r.inboxSeq}
 			if alt.u != nil {
 				in.UnhandledUpdates = alt.u.changes
 			}

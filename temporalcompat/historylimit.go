@@ -40,8 +40,8 @@ import (
 // and inputs that came while the round's task ran (the round's change
 // flushed them); the server's mutable state size limit, which has no
 // counterpart here. Nor are the inputs counted that the driver of another
-// process has not recorded yet (the check reads the run's history from the
-// database).
+// process has not recorded yet (the record's stats are of its last recorded
+// round).
 
 // The reasons of the server's terminate (common.FailureReason...).
 const (
@@ -77,10 +77,19 @@ func (f *Frontend) historyLimit(wfID, runID string, size, count int64) string {
 // (ExecutionStats.HistorySize, NextEventID-1), and whether a workflow task
 // is pending: from the run's driver when it runs in this process (the
 // recorded history and what the server persisted of the task in flight),
-// else from the database.
+// else from the workflow ID's record after the run's last recorded round,
+// or from the database before the run's first round.
 func (f *Frontend) historyStats(ctx context.Context, wfID, runID string) (size, count int64, pending bool, err error) {
 	if size, count, pending, ok := f.localHistoryStats(runID); ok {
 		return size, count, pending, nil
+	}
+	st := f.app.Storage()
+	rec, err := readRecord[wfRecord](ctx, st, wfPath(f.opts.Namespace, wfID))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if rec != nil && rec.Open && rec.RunID == runID && rec.Stats != nil && rec.Stats.RunID == runID {
+		return rec.Stats.Size, rec.Stats.Count, false, nil
 	}
 	v, err := f.view(ctx, wfID, runID)
 	if err != nil {

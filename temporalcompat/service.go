@@ -1419,6 +1419,7 @@ func errWorkflowNotFound(wfID, runID string) error {
 // input, then the events of the recorded rounds, then a Terminated event if
 // it was terminated.
 func (f *Frontend) view(ctx context.Context, wfID, runID string) (*execView, error) {
+	f.viewCalls.Add(1)
 	if runID == "" {
 		var err error
 		if runID, err = f.currentRun(ctx, wfID); err != nil {

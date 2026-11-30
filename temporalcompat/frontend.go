@@ -274,6 +274,8 @@ type Frontend struct {
 	// requestIDRefLinks is Options.EnableRequestIdRefLinks; tests change
 	// it.
 	requestIDRefLinks atomic.Bool
+	// viewCalls counts the run reads through view; tests read it.
+	viewCalls atomic.Int64
 
 	// The romancy activities of a run's kernel steps (driver.go, children.go).
 	roundAct       *romancy.Activity[roundInput, Round]

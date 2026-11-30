@@ -35,6 +35,14 @@ import (
 
 const fsOwner = "temporalcompat"
 
+// runHistoryStats is the size and length of a run's history after its last
+// recorded round.
+type runHistoryStats struct {
+	RunID string `json:"run_id"`
+	Size  int64  `json:"size"`
+	Count int64  `json:"count"`
+}
+
 // wfRecord is the record of a workflow ID.
 type wfRecord struct {
 	Namespace  string `json:"namespace"`
@@ -66,6 +74,9 @@ type wfRecord struct {
 	// the current run (a WorkflowExecutionOptionsUpdated): a round tells
 	// it (Round.Buffered).
 	Options int64 `json:"options,omitempty"`
+	// Stats is the size and length of run RunID's history after its last
+	// recorded round (historyStats).
+	Stats *runHistoryStats `json:"stats,omitempty"`
 }
 
 // runRecord is the visibility record of a run: what Describe and List read
