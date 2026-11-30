@@ -123,6 +123,6 @@ A schedule with `FrameworkPython` or `FrameworkRuby` creates instances with that
 
 ## Reserved names
 
-Schedules are a romancy feature: edda and shikibu do not have them yet, though a schedule can start their workflows.
+edda and shikibu have schedules of their own, under their own prefixes (`edda.schedule`, `shikibu.schedule`). A schedule belongs to the runtime that created it, and only that runtime's functions control it.
 
 The `romancy.` prefix is reserved for the framework, for both channel names and actor names. Schedule control uses the `romancy.schedule` channel, the schedule instance ID `romancy.schedule:{id}:{uuid}`, and the actor name `romancy.schedule:{id}`. Applications should not use names with this prefix.
