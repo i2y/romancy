@@ -325,6 +325,12 @@ func TestWithStaleLockTimeout(t *testing.T) {
 	}
 }
 
+func TestWithStaleLockTimeoutRaisesValuesUnderFiveSeconds(t *testing.T) {
+	cfg := defaultConfig()
+	WithStaleLockTimeout(1500 * time.Millisecond)(cfg)
+	assert.Equal(t, 5*time.Second, cfg.staleLockTimeout)
+}
+
 func TestWithTimerCheckInterval(t *testing.T) {
 	tests := []struct {
 		name     string

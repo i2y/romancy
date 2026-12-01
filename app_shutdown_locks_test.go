@@ -34,7 +34,7 @@ func TestResumptionClaimAtShutdownIsHandedBack(t *testing.T) {
 		InputData:    []byte(`{}`),
 	}))
 
-	_, _ = app.resumeResumableWorkflows()
+	_, _, _ = app.resumeResumableWorkflows()
 
 	got, err := store.GetInstance(context.Background(), "claimed-at-shutdown")
 	require.NoError(t, err)

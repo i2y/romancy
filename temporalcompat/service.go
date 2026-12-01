@@ -1513,7 +1513,8 @@ func (f *Frontend) CurrentRunID(ctx context.Context, wfID string) (string, error
 }
 
 // ExpireLease ends the lease of the current run of a workflow ID whose
-// process died, as waiting for LockLeaseSeconds (300s) would (for tests).
+// process died, as waiting out the lease (WithStaleLockTimeout, 5 minutes
+// by default) would (for tests).
 func (f *Frontend) ExpireLease(ctx context.Context, wfID string) error {
 	runID, err := f.currentRun(ctx, wfID)
 	if err != nil {

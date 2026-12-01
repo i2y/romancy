@@ -103,9 +103,8 @@ func TestShutdownWaitsForADetachedRun(t *testing.T) {
 }
 
 // The end of a detached run wakes the resumption loop. The loop polled on
-// and backed off while the run went on, and a loop that waits for its batch
-// polls again soon after the batch ends: an instance another process makes
-// resumable right after the run suspends must not wait out the backoff.
+// and backed off while the run went on: an instance another process makes
+// resumable right after the run ends must not wait out the backoff.
 func TestDetachedRunEndWakesTheResumptionLoop(t *testing.T) {
 	app, cleanup := createTestApp(t) // not started: no loop takes the wake
 	defer cleanup()

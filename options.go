@@ -216,9 +216,16 @@ func WithStaleLockInterval(d time.Duration) Option {
 	}
 }
 
-// WithStaleLockTimeout sets the timeout after which a lock is considered stale.
+// WithStaleLockTimeout sets the lease of a worker's lock on a workflow
+// instance. A run renews it every fifth of the lease; when a worker crashes,
+// other workers take its instances over once the lease runs out. A task
+// claim older than it is reclaimed. Values under 5 seconds are raised to 5
+// seconds (storage counts a lease in whole seconds). Default: 5 minutes.
 func WithStaleLockTimeout(d time.Duration) Option {
 	return func(c *appConfig) {
+		if d < 5*time.Second {
+			d = 5 * time.Second
+		}
 		c.staleLockTimeout = d
 	}
 }
@@ -360,8 +367,8 @@ func WithNotifyReconnectDelay(d time.Duration) Option {
 	}
 }
 
-// WithMaxWorkflowsPerBatch sets the maximum number of workflows
-// to process per polling cycle. Default: 100.
+// WithMaxWorkflowsPerBatch sets the most instances one resumption claim
+// takes. A claim never takes more than the free resumption slots. Default: 100.
 func WithMaxWorkflowsPerBatch(n int) Option {
 	return func(c *appConfig) {
 		if n > 0 {

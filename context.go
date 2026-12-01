@@ -148,11 +148,14 @@ func (c *WorkflowContext) Context() context.Context {
 // process, as an integration that runs an event loop of its own inside a
 // workflow does (temporalcompat): the background loop that resumed the run
 // stops counting it against its limit (WithMaxConcurrentResumptions,
-// WithMaxConcurrentTimers) and does not wait for it before its next round,
-// so a long run does not hold back the others. The run keeps its lock and
-// goes on; Shutdown still waits for it. Detach does nothing in a run that no
-// background loop resumed (such as the first run StartWorkflow starts in
-// this process), or when it is called again.
+// WithMaxConcurrentTimers). The resumption loop does not wait for its runs,
+// so there Detach only gives back the run's slot; the loops that wait for a
+// batch before their next round (the timer loop, the stale-lock sweep and
+// the recurred-instance loop) also stop waiting for it, so a long run does
+// not hold back the others. The run keeps its lock and goes on; Shutdown
+// still waits for it. Detach does nothing in a run that no background loop
+// resumed (such as the first run StartWorkflow starts in this process), or
+// when it is called again.
 func (c *WorkflowContext) Detach() {
 	if s, ok := c.ctx.Value(runSlotKey{}).(*runSlot); ok {
 		s.detach()
@@ -361,7 +364,7 @@ func (c *WorkflowContext) fenceRun(txCtx context.Context) error {
 	if c.execCtx == nil {
 		return nil
 	}
-	return c.Storage().RefreshLock(txCtx, c.instanceID, c.execCtx.LockID(), replay.LockLeaseSeconds)
+	return c.Storage().RefreshLock(txCtx, c.instanceID, c.execCtx.LockID(), c.execCtx.LockLeaseSeconds())
 }
 
 // inFencedTransaction runs fn in a transaction that first proves the run

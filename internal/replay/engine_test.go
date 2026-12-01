@@ -592,7 +592,7 @@ func TestEngine_RecurAfterLostLeaseChangesNothing(t *testing.T) {
 		require.NoError(t, engine.RecordActivityResult(ctx, id, execCtx.LockID(), "step:1", "ok", nil))
 		require.NoError(t, store.SubscribeToChannel(ctx, id, "inbox", storage.ChannelModeBroadcast))
 		require.NoError(t, store.ReleaseLock(ctx, id, execCtx.LockID()))
-		acquired, err := store.TryAcquireLock(ctx, id, newOwner, LockLeaseSeconds)
+		acquired, err := store.TryAcquireLock(ctx, id, newOwner, int(DefaultLockLease.Seconds()))
 		require.NoError(t, err)
 		require.True(t, acquired)
 		return nil, NewRecurSuspend(id, map[string]int{"count": 2})
@@ -874,7 +874,7 @@ func TestEngine_StartWorkflowClaimedByAnotherRun(t *testing.T) {
 		WorkflowName: "named_workflow",
 		Status:       storage.StatusRunning,
 	}))
-	acquired, err := store.TryAcquireLock(ctx, "inst-claimed", storage.NewLockIdentity("worker-2"), LockLeaseSeconds)
+	acquired, err := store.TryAcquireLock(ctx, "inst-claimed", storage.NewLockIdentity("worker-2"), int(DefaultLockLease.Seconds()))
 	require.NoError(t, err)
 	require.True(t, acquired)
 

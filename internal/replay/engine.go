@@ -14,18 +14,16 @@ import (
 	"github.com/i2y/romancy/internal/storage"
 )
 
-// LockLeaseSeconds is how long a worker's lock on an instance lasts (the
-// stale-lock timeout); lockRefreshEvery is how often a running execution
-// extends it. The refresh must come often enough that a run pausing between
-// two refreshes still loses its lock before the lease runs out and another
+// DefaultLockLease is how long a worker's lock on an instance lasts when the
+// engine's caller does not configure one. A running execution extends its
+// lease every fifth of it, often enough that a run pausing between two
+// refreshes still loses its lock before the lease runs out and another
 // worker takes over.
-const (
-	LockLeaseSeconds = 300
-)
+const DefaultLockLease = 5 * time.Minute
 
-// lockRefreshEvery is how often a running execution extends its lease.
-// A var so tests can shorten it; production code should treat it as fixed.
-var lockRefreshEvery = 60 * time.Second
+// lockRefreshEvery overrides how often a running execution extends its
+// lease. A var so tests can shorten it; zero means a fifth of the lease.
+var lockRefreshEvery time.Duration
 
 // CachedResult holds both raw JSON bytes and the unmarshaled value.
 // This avoids re-serialization when the raw JSON is needed.
@@ -39,6 +37,7 @@ type Engine struct {
 	storage                           storage.Storage
 	hooks                             hooks.WorkflowHooks
 	workerID                          string
+	lockLease                         time.Duration
 	compensationRunner                CompensationRunner
 	channelWaitHook                   ChannelWaitHook
 	channelWaitPendingHook            ChannelWaitPendingHook
@@ -48,9 +47,10 @@ type Engine struct {
 // NewEngine creates a new replay engine.
 func NewEngine(s storage.Storage, h hooks.WorkflowHooks, workerID string) *Engine {
 	return &Engine{
-		storage:  s,
-		hooks:    h,
-		workerID: workerID,
+		storage:   s,
+		hooks:     h,
+		workerID:  workerID,
+		lockLease: DefaultLockLease,
 	}
 }
 
@@ -281,6 +281,12 @@ func (ec *ExecutionContext) LockID() string {
 	return ec.lockID
 }
 
+// LockLeaseSeconds returns the lease of the run's instance lock in whole
+// seconds.
+func (ec *ExecutionContext) LockLeaseSeconds() int {
+	return ec.engine.lockLeaseSeconds()
+}
+
 // Storage returns the storage interface for advanced use cases.
 func (ec *ExecutionContext) Storage() storage.Storage {
 	return ec.engine.storage
@@ -325,7 +331,7 @@ func (e *Engine) StartWorkflowWithLockID(
 	// A caller may already hold the lock under lockID (a batch claim, a lock
 	// taken with the instance): a run that cannot take it, its context
 	// cancelled at shutdown say, hands it back.
-	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, LockLeaseSeconds)
+	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, e.lockLeaseSeconds())
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
@@ -376,7 +382,7 @@ func (e *Engine) ResumeWorkflowWithLockID(
 	// A caller may already hold the lock under lockID (a batch claim, a lock
 	// taken with the instance): a run that cannot take it, its context
 	// cancelled at shutdown say, hands it back.
-	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, LockLeaseSeconds)
+	acquired, err := storage.AcquireLockOrRelease(ctx, e.storage, instanceID, lockID, e.lockLeaseSeconds())
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
@@ -466,14 +472,14 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 	lockWatch := make(chan struct{})
 	go func() {
 		defer close(lockWatch)
-		ticker := time.NewTicker(lockRefreshEvery)
+		ticker := time.NewTicker(e.lockRefreshInterval())
 		defer ticker.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if err := e.storage.RefreshLock(runCtx, instanceID, lockID, LockLeaseSeconds); errors.Is(err, storage.ErrLockNotHeld) {
+				if err := e.storage.RefreshLock(runCtx, instanceID, lockID, e.lockLeaseSeconds()); errors.Is(err, storage.ErrLockNotHeld) {
 					lockLost.Store(true)
 					stopRun()
 					return
@@ -712,7 +718,7 @@ func (e *Engine) handleTimerSuspend(ctx context.Context, instanceID string, sig 
 // ErrInstanceTerminated), nothing of fn is kept and the run ends quietly.
 func (e *Engine) fenced(ctx context.Context, instanceID, lockID, what string, fn func(context.Context) error) error {
 	run := func(txCtx context.Context) error {
-		if err := e.storage.RefreshLock(txCtx, instanceID, lockID, LockLeaseSeconds); err != nil {
+		if err := e.storage.RefreshLock(txCtx, instanceID, lockID, e.lockLeaseSeconds()); err != nil {
 			return fmt.Errorf("failed to prove lock for %s: %w", what, err)
 		}
 		return fn(txCtx)
@@ -874,6 +880,28 @@ func (e *Engine) RecordActivityResult(
 	}
 
 	return e.storage.AppendHistoryIfLocked(ctx, event, lockID)
+}
+
+// lockLeaseSeconds returns the engine's instance-lock lease in whole seconds.
+func (e *Engine) lockLeaseSeconds() int {
+	return int(e.lockLease.Seconds())
+}
+
+// lockRefreshInterval returns how often a running execution extends its
+// lease: lockRefreshEvery when a test sets it, otherwise a fifth of the lease.
+func (e *Engine) lockRefreshInterval() time.Duration {
+	if lockRefreshEvery != 0 {
+		return lockRefreshEvery
+	}
+	return e.lockLease / 5
+}
+
+// SetLockLease sets how long the engine's locks on workflow instances last.
+// A duration that is not positive leaves the lease as it was.
+func (e *Engine) SetLockLease(d time.Duration) {
+	if d > 0 {
+		e.lockLease = d
+	}
 }
 
 // CompensationRunner is a function that executes a compensation.

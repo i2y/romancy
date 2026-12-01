@@ -83,7 +83,7 @@ func TestIntegration_RecurIsOneFencedTransaction(t *testing.T) {
 			const newOwner = "worker-2#1"
 			err = start("recur-tx-stale", func(execCtx *replay.ExecutionContext) {
 				require.NoError(t, s.ReleaseLock(ctx, execCtx.InstanceID(), execCtx.LockID()))
-				acquired, err := s.TryAcquireLock(ctx, execCtx.InstanceID(), newOwner, replay.LockLeaseSeconds)
+				acquired, err := s.TryAcquireLock(ctx, execCtx.InstanceID(), newOwner, execCtx.LockLeaseSeconds())
 				require.NoError(t, err)
 				require.True(t, acquired)
 			})

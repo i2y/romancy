@@ -171,7 +171,7 @@ func TestEngine_RunThatCannotStartReleasesTheCallersLock(t *testing.T) {
 				InputData:    []byte(`{}`),
 			}))
 			lockID := storage.NewLockIdentity("worker-1")
-			acquired, err := store.TryAcquireLock(ctx, instanceID, lockID, LockLeaseSeconds)
+			acquired, err := store.TryAcquireLock(ctx, instanceID, lockID, int(DefaultLockLease.Seconds()))
 			require.NoError(t, err)
 			require.True(t, acquired)
 
