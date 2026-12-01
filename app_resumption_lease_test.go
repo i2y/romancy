@@ -3,6 +3,7 @@ package romancy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -226,13 +227,13 @@ func TestResumptionHasNoHeadOfLineWait(t *testing.T) {
 	requireInstancesStatusWithin(t, app, []string{blockingID}, storage.StatusCompleted, 3*time.Second)
 }
 
-// A run that aborts leaves its instance runnable at once. The loop must not
-// claim it again as soon as the run's slot is free: an error that lasts would
-// keep the worker busy retrying the instance and nothing else.
+// A run that aborts leaves its instance runnable at once. No slot may claim it
+// again before the poll interval ends: an error that lasts would keep every
+// free slot replaying the instance.
 func TestResumptionDoesNotRetryAnAbortedRunAtOnce(t *testing.T) {
 	const interval = 200 * time.Millisecond
 	app, cleanup := createTestApp(t,
-		WithMaxConcurrentResumptions(2),
+		WithMaxConcurrentResumptions(4),
 		WithWorkflowResumptionInterval(interval),
 	)
 	defer cleanup()
@@ -262,4 +263,45 @@ func TestResumptionDoesNotRetryAnAbortedRunAtOnce(t *testing.T) {
 	inst, err := app.Storage().GetInstance(context.Background(), "resumption-aborts")
 	require.NoError(t, err)
 	require.Equal(t, storage.StatusRunning, inst.Status, "an aborted run must leave its instance running")
+}
+
+// A run that fails leaves its instance failed, so its slot goes back at once:
+// the runs of the other instances do not wait a poll interval behind it.
+func TestResumptionFailedRunGivesItsSlotBackAtOnce(t *testing.T) {
+	const interval = time.Second
+	app, cleanup := createTestApp(t,
+		WithMaxConcurrentResumptions(1),
+		WithWorkflowResumptionInterval(interval),
+	)
+	defer cleanup()
+
+	wf := DefineWorkflow("resumption_fails", func(ctx *WorkflowContext, _ struct{}) (struct{}, error) {
+		return struct{}{}, errors.New("boom")
+	})
+	RegisterWorkflow(app, wf)
+
+	require.NoError(t, app.Start(context.Background()))
+
+	ids := []string{"fails-1", "fails-2", "fails-3", "fails-4"}
+	for _, id := range ids {
+		require.NoError(t, app.Storage().CreateInstance(context.Background(), &storage.WorkflowInstance{
+			InstanceID:   id,
+			WorkflowName: "resumption_fails",
+			Status:       storage.StatusRunning,
+			InputData:    []byte(`{}`),
+		}))
+	}
+	app.WakeResumption()
+
+	// One slot and four failing runs: held for an interval after each run,
+	// the last would fail three intervals after the first.
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			inst, err := app.Storage().GetInstance(context.Background(), id)
+			if err != nil || inst.Status != storage.StatusFailed {
+				return false
+			}
+		}
+		return true
+	}, 1500*time.Millisecond, 10*time.Millisecond, "failed runs held their slot")
 }

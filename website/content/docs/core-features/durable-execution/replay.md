@@ -667,7 +667,7 @@ A primitive records its outcome only when it returns a value or a kernel-defined
 
 - the failing primitive, and every primitive and activity after it in the same run, returns an error matching `romancy.ErrRunAborted`;
 - the run ends without completing, failing or compensating the instance and releases its lock;
-- the instance stays `running`, and a later run replays it and executes the primitive again.
+- the instance stays `running`, and a later run replays it and executes the primitive again. When the worker's resumption loop started the aborted run, the worker keeps the instance locked for one poll interval (`WithWorkflowResumptionInterval`, 1 second by default) before any worker can claim it again, so an error that lasts replays the instance about once per interval.
 
 A run that loses its lock, or whose worker shuts down, ends the same way: nothing is recorded and no compensation runs. Do not swallow `ErrRunAborted` in workflow code; return it.
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -57,4 +58,54 @@ func (s *cancelAfterClaimStorage) ClaimResumableWorkflows(ctx context.Context, w
 		return nil, ctx.Err()
 	}
 	return claimed, err
+}
+
+// A run that ends with an error can leave its instance ready to claim. The
+// app holds such an instance back from every worker's claims for the poll
+// interval, leaves a failed instance alone, and hands a hold back at once on
+// shutdown.
+func TestHoldBackRetryKeepsClaimsOffForAnInterval(t *testing.T) {
+	store, err := storage.NewSQLiteStorage(filepath.Join(t.TempDir(), "hold.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, storage.InitializeTestSchema(context.Background(), store))
+
+	const interval = 300 * time.Millisecond
+	app := NewApp(WithWorkerID("worker-1"), WithWorkflowResumptionInterval(interval))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.ctx = ctx
+	app.storage = store
+
+	for _, inst := range []*storage.WorkflowInstance{
+		{InstanceID: "aborted", WorkflowName: "held_back", Status: storage.StatusRunning},
+		{InstanceID: "at-shutdown", WorkflowName: "held_back", Status: storage.StatusRunning},
+		{InstanceID: "failed", WorkflowName: "held_back", Status: storage.StatusFailed},
+	} {
+		inst.InputData = []byte(`{}`)
+		require.NoError(t, store.CreateInstance(context.Background(), inst))
+	}
+	locked := func(id string) bool {
+		got, err := store.GetInstance(context.Background(), id)
+		require.NoError(t, err)
+		return got.LockedBy != ""
+	}
+
+	require.False(t, app.holdBackRetry(ctx, "failed"))
+	require.False(t, locked("failed"))
+
+	require.True(t, app.holdBackRetry(ctx, "aborted"))
+	versions := []storage.WorkflowVersion{{Name: "held_back"}}
+	claimed, err := store.ClaimResumableWorkflows(context.Background(), "worker-2#1", versions, 300, 1)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	require.Equal(t, "at-shutdown", claimed[0].InstanceID, "another worker claimed the held-back instance")
+	require.NoError(t, store.ReleaseLock(context.Background(), "at-shutdown", "worker-2#1"))
+	require.Eventually(t, func() bool { return !locked("aborted") }, 3*interval, 10*time.Millisecond,
+		"the hold outlasted the interval")
+
+	require.True(t, app.holdBackRetry(ctx, "at-shutdown"))
+	cancel()
+	app.wg.Wait()
+	require.False(t, locked("at-shutdown"), "the hold outlived the shutdown")
 }

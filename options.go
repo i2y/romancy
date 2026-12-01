@@ -289,6 +289,8 @@ func WithChannelMessageRetention(d time.Duration) Option {
 // WithWorkflowResumptionInterval sets the interval for the workflow resumption task.
 // This task finds workflows with status='running' that don't have an active lock
 // and resumes them. This is essential for load balancing in multi-worker environments.
+// An instance whose resumed run ended without an outcome (an aborted run) stays
+// locked for one interval before any worker can claim it again.
 // Default: 1 second (same as Edda).
 func WithWorkflowResumptionInterval(d time.Duration) Option {
 	return func(c *appConfig) {

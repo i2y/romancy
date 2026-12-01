@@ -1340,6 +1340,46 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 	return err
 }
 
+// holdBackRetry keeps an instance that a run left ready to claim after an
+// error (an aborted run, say) from every worker's claims for the poll
+// interval: it locks the instance again, under a new identity, and releases
+// it when the interval ends, or at once on shutdown. The same error may well
+// end the next run, and without the pause every free resumption slot would
+// replay the instance at once; with it, the instance runs about once per
+// interval. It reports whether it holds the instance. A failed or cancelled
+// instance, or one another worker has taken since, is left alone.
+func (a *App) holdBackRetry(ctx context.Context, instanceID string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	instance, err := a.storage.GetInstance(ctx, instanceID)
+	if err == nil && (instance == nil || instance.Status != storage.StatusRunning || instance.LockedBy != "") {
+		return false
+	}
+	// A new identity: writes still in flight from the run, under the run's
+	// identity, stay fenced off.
+	holdID := storage.NewLockIdentity(a.config.workerID)
+	acquired, err := storage.AcquireLockOrRelease(ctx, a.storage, instanceID, holdID, a.instanceLockLeaseSeconds())
+	if err != nil || !acquired {
+		return false
+	}
+	// The caller is a run counted in a.wg, so the counter is above zero and
+	// this Add may race with Shutdown's Wait.
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		select {
+		case <-time.After(a.config.workflowResumptionInterval):
+		case <-ctx.Done():
+			_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, holdID)
+			return
+		}
+		_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, holdID)
+		a.WakeResumption()
+	}()
+	return true
+}
+
 // sourceHashMatches reports whether an instance written with code version
 // have may run on a worker registered with version want; a missing hash on
 // either side matches.
@@ -2721,9 +2761,9 @@ func (s *runSlot) end() {
 
 // resumeResumableWorkflows claims at most as many ready workflows as it can
 // start in free resumption slots, starts one run for each, and returns
-// without waiting for the runs. It returns how many it claimed, whether the
-// claim filled every slot it had, and any error that occurred.
-func (a *App) resumeResumableWorkflows() (int, bool, error) {
+// without waiting for the runs. It returns how many it claimed and whether
+// the claim filled every slot it had.
+func (a *App) resumeResumableWorkflows() (claimed int, filledEverySlot bool, err error) {
 	if a.storage == nil {
 		return 0, false, nil
 	}
@@ -2740,7 +2780,7 @@ func (a *App) resumeResumableWorkflows() (int, bool, error) {
 	// Wait for one slot, then take every other slot free now, up to the
 	// batch limit. Instances beyond these slots are left unlocked for an
 	// idle worker instead of staying leased here while their runs wait.
-	if err := a.resumptionSem.Acquire(a.ctx, 1); err != nil {
+	if err = a.resumptionSem.Acquire(a.ctx, 1); err != nil {
 		return 0, false, err
 	}
 	slots := 1
@@ -2764,7 +2804,7 @@ func (a *App) resumeResumableWorkflows() (int, bool, error) {
 		releaseSlots(slots)
 		return 0, false, fmt.Errorf("failed to claim resumable workflows: %w", err)
 	}
-	filledEverySlot := len(workflows) == slots
+	filledEverySlot = len(workflows) == slots
 
 	// Slots no claim filled go back at once. When the claim filled none, that
 	// is all of them.
@@ -2787,7 +2827,7 @@ func (a *App) resumeResumableWorkflows() (int, bool, error) {
 		// The loop's goroutine is itself counted in a.wg, so the counter is
 		// above zero and this Add may race with Shutdown's Wait.
 		a.wg.Add(1)
-		ctx, slot := a.newRunSlot(func() { a.resumptionSem.Release(1); a.wg.Done(); a.WakeResumption() })
+		ctx, slot := a.newRunSlot(func() { a.resumptionSem.Release(1); a.wg.Done() })
 		go func(wf *storage.ResumableWorkflow) {
 			defer slot.end()
 
@@ -2795,22 +2835,17 @@ func (a *App) resumeResumableWorkflows() (int, bool, error) {
 			// instance (another code version, say), resumeWorkflowWithLockID
 			// frees the lease for a worker that can.
 			err := a.resumeWorkflowWithLockID(ctx, wf.InstanceID, claimEpoch)
-			if err == nil {
-				return
-			}
-			if !errors.Is(err, ErrSourceHashMismatch) {
+			if err != nil && !errors.Is(err, ErrSourceHashMismatch) {
 				slog.Debug("resume failed", "instance_id", wf.InstanceID, "error", err)
 			}
-			// A run that ends with an error, an aborted run say, can leave
-			// the instance runnable at once, and the loop claims again as
-			// soon as a slot is free. Keep the slot for the poll interval,
-			// so an error that lasts retries the instance about once per
-			// interval, as when the loop waited between batches, instead of
-			// claiming it again and again.
-			select {
-			case <-time.After(a.config.workflowResumptionInterval):
-			case <-ctx.Done():
+			if err != nil && a.holdBackRetry(ctx, wf.InstanceID) {
+				return // the hold wakes the loop when it ends
 			}
+			// Wake the loop, which may be backing off, as the end of a
+			// batch did: an instance another process made runnable while
+			// the run went on (a signal right after the run suspended,
+			// say) must not wait out the backoff.
+			a.WakeResumption()
 		}(wf)
 	}
 

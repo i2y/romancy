@@ -242,7 +242,7 @@ app := romancy.NewApp(
 | `WithRecurCheckInterval(d)` | Recurred workflow check | `5s` |
 | `WithChannelCleanupInterval(d)` | Channel message cleanup | `5m` (300s) |
 | `WithChannelMessageRetention(d)` | Message retention period | `24h` |
-| `WithWorkflowResumptionInterval(d)` | Workflow resumption frequency | `1s` |
+| `WithWorkflowResumptionInterval(d)` | Workflow resumption frequency; also how long the instance of an aborted run waits before any worker claims it again | `1s` |
 
 The timer, message-timeout and recur intervals are backstops, not the usual delay of a wait:
 
