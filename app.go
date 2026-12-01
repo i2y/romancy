@@ -2780,7 +2780,7 @@ func (a *App) resumeResumableWorkflows() (claimed int, filledEverySlot bool, err
 	// Wait for one slot, then take every other slot free now, up to the
 	// batch limit. Instances beyond these slots are left unlocked for an
 	// idle worker instead of staying leased here while their runs wait.
-	if err = a.resumptionSem.Acquire(a.ctx, 1); err != nil {
+	if err := a.resumptionSem.Acquire(a.ctx, 1); err != nil {
 		return 0, false, err
 	}
 	slots := 1
