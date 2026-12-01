@@ -155,7 +155,7 @@ In production environments with long-running Romancy app instances:
 - **Crash detection**: Romancy's background task checks for stale locks every 60 seconds
 - **Auto-resume**: Crashed workflows are automatically resumed when their lock timeout expires
   - Both normal execution and rollback execution are automatically resumed
-  - Default timeout: 5 minutes (300 seconds)
+  - The lock timeout is 5 minutes by default; set it with `WithStaleLockTimeout`
   - Workflows resume from their last checkpoint using deterministic replay
 - **Deterministic replay**: Previously executed activities return cached results from history
 - **Resume from checkpoint**: Only remaining activities execute fresh
@@ -172,7 +172,7 @@ Workflows in special waiting states are handled differently:
 
 | Workflow State | Recovery Check Interval | When Resumed |
 |----------------|------------------------|--------------|
-| Normal execution or rollback | Every 60 seconds | When lock timeout expires (default: 5 min) |
+| Normal execution or rollback | Every 60 seconds | When the lock timeout expires (5 minutes by default, `WithStaleLockTimeout`) |
 | Waiting for event | Immediate (event-driven) | When event arrives |
 | Waiting for timer | Every 10 seconds | When timer expires |
 
@@ -201,7 +201,7 @@ app := romancy.NewApp(
 
 1. Worker process crashes mid-workflow
 2. Lock remains in database (marks workflow as "in-progress")
-3. After 5 minutes, another worker detects the stale lock
+3. When the lock's lease runs out (5 minutes by default, `WithStaleLockTimeout`), another worker takes the workflow over
 4. Workflow automatically resumes from last checkpoint
 5. Previously executed activities skip (cached from history)
 6. Remaining activities execute fresh

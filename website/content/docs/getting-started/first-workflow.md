@@ -368,7 +368,7 @@ In production environments with long-running Romancy app instances:
 - **Crash detection**: Romancy's background task checks for stale locks every 60 seconds
 - **Auto-resume**: Crashed workflows are automatically resumed when their lock timeout expires
   - Both normal execution and rollback execution are automatically resumed
-  - Default timeout: 5 minutes (300 seconds)
+  - The lock timeout is 5 minutes by default; set it with `WithStaleLockTimeout`
   - Workflows resume from their last checkpoint using deterministic replay
 - **Deterministic replay**: Previously executed activities return cached results from history
 - **Resume from checkpoint**: Only remaining activities execute fresh
@@ -404,7 +404,7 @@ fmt.Printf("workflow started: %s\n", instanceID)
 // → shipping: ❌ not executed
 
 // Server restarts (automatic or manual)
-// → Romancy's background task detects stale workflow (lock > 5 minutes)
+// → Romancy's background task detects the stale workflow (its lock's lease ran out: 5 minutes by default)
 // → Automatically resumes workflow from last checkpoint
 // → inventory reservation: ⚡ replayed from history (instant)
 // → payment: ⚡ replayed from history (instant)

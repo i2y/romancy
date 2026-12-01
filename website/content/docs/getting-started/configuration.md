@@ -209,14 +209,14 @@ romancy.WithMaxConcurrentMessages(20)     // Max concurrent message handlers
 Control how many items are processed per polling cycle.
 
 ```go
-romancy.WithMaxWorkflowsPerBatch(200)  // More workflows per cycle
+romancy.WithMaxWorkflowsPerBatch(50)   // At most 50 workflows per claim
 romancy.WithMaxTimersPerBatch(200)     // More timers per cycle
 romancy.WithMaxMessagesPerBatch(200)   // More messages per cycle
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `WithMaxWorkflowsPerBatch(n)` | Workflows per polling cycle | `100` |
+| `WithMaxWorkflowsPerBatch(n)` | Most workflows one resumption claim takes (a claim never takes more than the free resumption slots) | `100` |
 | `WithMaxTimersPerBatch(n)` | Timers per polling cycle | `100` |
 | `WithMaxMessagesPerBatch(n)` | Channel messages per polling cycle | `100` |
 
@@ -235,7 +235,7 @@ app := romancy.NewApp(
 | Option | Description | Default |
 |--------|-------------|---------|
 | `WithStaleLockInterval(d)` | Stale lock cleanup frequency | `60s` |
-| `WithStaleLockTimeout(d)` | Lock timeout threshold | `5m` (300s) |
+| `WithStaleLockTimeout(d)` | Lease of a worker's lock on an instance (see below) | `5m` (300s) |
 | `WithTimerCheckInterval(d)` | Timer expiry check | `10s` |
 | `WithEventTimeoutInterval(d)` | Event timeout check | `30s` |
 | `WithMessageCheckInterval(d)` | Channel message check | `5s` |
@@ -249,6 +249,8 @@ The timer, message-timeout and recur intervals are backstops, not the usual dela
 - The leader's timer and message-timeout loops wake at the earliest pending deadline, or after their interval if that comes first. A run on the leader's process that suspends with a new deadline wakes the loop at once; a deadline registered by another worker is seen at the loop's next wake.
 - When a run calls `Recur`, the worker that ran it makes the instance runnable at once, and its resumption loop starts the next iteration. The recur sweep only catches instances whose worker stopped first.
 - SQLite and MySQL compare times to the second, so a wait can end up to about a second after its deadline there. Timers are rounded up, so a sleep never ends early.
+
+`WithStaleLockTimeout` is the lease of a worker's lock on a workflow instance. A run renews its lease every fifth of it. When a worker crashes, the other workers take its instances over once the lease runs out, so a shorter lease recovers sooner and renews more often. A task claim older than the lease is reclaimed. Values under 5 seconds are raised to 5 seconds.
 
 ## Singleton Task Configuration
 

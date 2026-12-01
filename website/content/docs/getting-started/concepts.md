@@ -337,7 +337,7 @@ app := romancy.NewApp(
 **Features:**
 
 - **Exclusive Execution**: Only one worker can execute a workflow instance at a time
-- **Stale Lock Cleanup**: Automatic cleanup of locks from crashed workers (5-minute timeout)
+- **Stale Lock Cleanup**: Automatic cleanup of locks from crashed workers, once their lease runs out (5 minutes by default, `WithStaleLockTimeout`)
 - **Automatic Resume**: Crashed workflows resume on any available worker
 
 ### How It Works
@@ -353,7 +353,7 @@ Worker 2: Tries to acquire lock for same instance A
 
 Worker 1: Crashes during execution
 
-Cleanup Task: Detects stale lock (5 minutes old)
+Cleanup Task: Detects the stale lock (its lease ran out: 5 minutes by default)
              -> Releases lock
              -> Marks workflow for resume
 

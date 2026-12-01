@@ -197,7 +197,7 @@ The [OpenTelemetry integration](/docs/integrations/opentelemetry) adds an `activ
 |---|---|---|
 | **Trigger** | The activity body returns an error | The worker dies or loses its lease |
 | **Scope** | One activity | The whole workflow run |
-| **When** | After the backoff delay | After the lease (300 s) expires and another worker claims the instance |
+| **When** | After the backoff delay | After the lease (5 minutes by default, `WithStaleLockTimeout`) expires and another worker claims the instance |
 | **Mechanism** | The retry loop | Deterministic replay from history |
 | **Transactions** | Each attempt in a new transaction | The interrupted attempt never committed; it runs again, from its first attempt |
 

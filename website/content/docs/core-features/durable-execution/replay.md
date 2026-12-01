@@ -538,9 +538,9 @@ func InspectWorkflowHandler(w http.ResponseWriter, r *http.Request) {
 
 ### 3. Crash Recovery (Automatic)
 
-A run holds its instance's lock: a 5-minute lease that the run renews every minute. A worker that shuts down (`Shutdown`) cancels its runs and gives their locks back, so the next poll of any worker resumes those instances. When a worker crashes, its leases stop being renewed and expire. Recovery needs no code of yours:
+A run holds its instance's lock: a lease of 5 minutes by default (`WithStaleLockTimeout`), which the run renews every fifth of it (every minute by default). A worker that shuts down (`Shutdown`) cancels its runs and gives their locks back, so the next poll of any worker resumes those instances. When a worker crashes, its leases stop being renewed and expire. Recovery needs no code of yours:
 
-- **Claiming expired leases**: every worker polls for `running` instances that are unlocked or whose lease expired (every second by default, `WithWorkflowResumptionInterval`, backing off while there are none), claims a batch of them and resumes them by replay
+- **Claiming expired leases**: every worker polls for `running` instances that are unlocked or whose lease expired (every second by default, `WithWorkflowResumptionInterval`, backing off while there are none), claims as many of them as it can start at once (`WithMaxConcurrentResumptions`, 10 by default) and resumes them by replay
 - **Stale lock cleanup**: the leader's cleanup tick (every 60 seconds by default, `WithStaleLockInterval`) also clears the expired locks of instances that wait for an event or a timer, so the event or the timer can resume them
 - **Crash during compensation**: Romancy runs compensations while the instance is still `running`, so a worker that crashes in the middle of them leaves it `running`. The next run replays the workflow, which fails the same way again (the activity's failure is in the history), and runs only the compensations not yet recorded as executed
 
@@ -647,7 +647,7 @@ This prevents:
 
 Romancy's database-based exclusive control prevents concurrent execution. Each run takes the instance's lock in the database, and the workflow engine does this for you:
 
-- **5-minute lease**, renewed every minute while the run lasts (a crashed worker's lease expires)
+- **A lease** of 5 minutes by default (`WithStaleLockTimeout`), renewed every fifth of it while the run lasts (a crashed worker's lease expires)
 - **Fenced writes**: every write of a run checks that the run still holds the lock, so a run that lost its lease cannot record anything
 - **Worker ID tracking** (`locked_by` shows which worker holds the lock)
 - **Stale lock cleanup** (automatic recovery after crashes)

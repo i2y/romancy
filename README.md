@@ -319,7 +319,7 @@ app := romancy.NewApp(
 
 **Features**:
 - Each workflow instance runs on only one worker at a time
-- Automatic stale lock cleanup (5-minute timeout)
+- Automatic stale lock cleanup: a crashed worker's locks expire when their lease runs out (5 minutes by default, `WithStaleLockTimeout`)
 - Crashed workflows automatically resume on any available worker
 
 ### Transactional Outbox

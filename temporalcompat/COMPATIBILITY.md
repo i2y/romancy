@@ -63,8 +63,9 @@ does not span processes:
   `FORCE_CLOSE_COMMAND`, and the inputs it was carrying are lost.
 - When a process stops, the workflow and activity tasks in flight on it are
   lost. Another process claims its runs: at once after a graceful shutdown,
-  or once the run's lease (300 seconds) expires after a crash. It then
-  replays each run and schedules the next task again.
+  or once the run's lease (the app's `WithStaleLockTimeout`, 5 minutes by
+  default) expires after a crash. It then replays each run and schedules the
+  next task again.
 - The history limit checks of a request on another process do not count the
   inputs that the driving process has not recorded yet.
 
