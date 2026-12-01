@@ -730,8 +730,14 @@ func (s *MySQLStorage) ClaimResumableWorkflows(ctx context.Context, workerID str
 	args = append(args, filterArgs...)
 	args = append(args, now, limit)
 
+	// A locking read locks every row it reads. The hint makes the claim read
+	// the candidates in claim order from idx_instances_claim (status,
+	// framework, updated_at) and stop at the limit. Without it, MySQL can sort
+	// them (it does in a small table) and lock them all, and a concurrent
+	// claim gets none (SEMANTICS §1). A server without the index ignores the
+	// hint.
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
-		SELECT instance_id, workflow_name
+		SELECT /*+ INDEX(workflow_instances idx_instances_claim) */ instance_id, workflow_name
 		FROM workflow_instances
 		WHERE status = ?
 		AND framework = 'go'
