@@ -1039,6 +1039,22 @@ func (s *MySQLStorage) RemoveTimerSubscription(ctx context.Context, instanceID, 
 	return err
 }
 
+// RemoveTimerSubscriptionByID removes a timer subscription by primary key.
+func (s *MySQLStorage) RemoveTimerSubscriptionByID(ctx context.Context, id int64) (bool, error) {
+	conn := s.getConn(ctx)
+	result, err := conn.ExecContext(ctx, `
+		DELETE FROM workflow_timer_subscriptions WHERE id = ?
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 // FindExpiredTimers finds expired timers.
 func (s *MySQLStorage) FindExpiredTimers(ctx context.Context, limit int) ([]*TimerSubscription, error) {
 	if limit <= 0 {

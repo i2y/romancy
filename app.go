@@ -940,7 +940,8 @@ func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscr
 	// A timer that outlived its instance (cancelled or finished while it
 	// slept) is dropped: firing it would resume a terminated instance.
 	if storage.IsTerminalStatus(instance.Status) {
-		return a.storage.RemoveTimerSubscription(a.ctx, timer.InstanceID, timer.TimerID)
+		_, err := a.storage.RemoveTimerSubscriptionByID(a.ctx, timer.ID)
+		return err
 	}
 
 	// Try to acquire lock
@@ -966,11 +967,16 @@ func (a *App) handleExpiredTimer(ctx context.Context, timer *storage.TimerSubscr
 	// instance waiting for a timer that no longer exists.
 	if err := a.fireTimer(timer, lockID); err != nil {
 		_ = storage.ReleaseLockDetached(a.ctx, a.storage, timer.InstanceID, lockID)
+		if errors.Is(err, errTimerOvertaken) {
+			slog.Debug("timer row was already removed", "instance_id", timer.InstanceID, "timer_id", timer.TimerID)
+			return nil
+		}
 		if errors.Is(err, errTimerNotAwaited) {
 			return nil
 		}
 		if errors.Is(err, storage.ErrInstanceTerminated) {
-			return a.storage.RemoveTimerSubscription(a.ctx, timer.InstanceID, timer.TimerID)
+			_, removeErr := a.storage.RemoveTimerSubscriptionByID(a.ctx, timer.ID)
+			return removeErr
 		}
 		return err
 	}
@@ -1013,6 +1019,9 @@ func (a *App) runsInstance(instance *storage.WorkflowInstance) bool {
 	return registered && sourceHashMatches(wantHash, instance.SourceHash)
 }
 
+// errTimerOvertaken reports that the timer row a scan read was already removed.
+var errTimerOvertaken = errors.New("timer row already removed")
+
 // errTimerNotAwaited reports a timer fireTimer removed without firing it,
 // because its instance was not waiting for a timer.
 var errTimerNotAwaited = errors.New("timer not awaited")
@@ -1030,8 +1039,12 @@ func (a *App) fireTimer(timer *storage.TimerSubscription, lockID string) (err er
 			_ = a.storage.RollbackTransaction(txCtx)
 		}
 	}()
-	if err := a.storage.RemoveTimerSubscription(txCtx, timer.InstanceID, timer.TimerID); err != nil {
+	removed, err := a.storage.RemoveTimerSubscriptionByID(txCtx, timer.ID)
+	if err != nil {
 		return err
+	}
+	if !removed {
+		return errTimerOvertaken
 	}
 	// Only an instance waiting for a timer is woken by one. A timer left
 	// behind by an earlier run is just removed: firing it would record a

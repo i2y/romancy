@@ -958,6 +958,22 @@ func (s *PostgresStorage) RemoveTimerSubscription(ctx context.Context, instanceI
 	return err
 }
 
+// RemoveTimerSubscriptionByID removes a timer subscription by primary key.
+func (s *PostgresStorage) RemoveTimerSubscriptionByID(ctx context.Context, id int64) (bool, error) {
+	conn := s.getConn(ctx)
+	result, err := conn.ExecContext(ctx, `
+		DELETE FROM workflow_timer_subscriptions WHERE id = $1
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 // FindExpiredTimers finds expired timers.
 func (s *PostgresStorage) FindExpiredTimers(ctx context.Context, limit int) ([]*TimerSubscription, error) {
 	if limit <= 0 {

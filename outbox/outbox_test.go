@@ -217,6 +217,9 @@ func (m *mockStorage) NextTimerExpiry(ctx context.Context) (time.Time, bool, err
 func (m *mockStorage) RemoveTimerSubscription(ctx context.Context, instanceID, timerID string) error {
 	return nil
 }
+func (m *mockStorage) RemoveTimerSubscriptionByID(ctx context.Context, id int64) (bool, error) {
+	return false, nil
+}
 
 // CompensationManager stubs
 func (m *mockStorage) AddCompensation(ctx context.Context, entry *storage.CompensationEntry) error {

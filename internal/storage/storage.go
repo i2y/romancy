@@ -293,6 +293,10 @@ type TimerSubscriptionManager interface {
 
 	// RemoveTimerSubscription removes a timer subscription.
 	RemoveTimerSubscription(ctx context.Context, instanceID, timerID string) error
+
+	// RemoveTimerSubscriptionByID removes a timer subscription by primary key.
+	// It reports whether a row was deleted.
+	RemoveTimerSubscriptionByID(ctx context.Context, id int64) (bool, error)
 }
 
 // OutboxManager handles the transactional outbox.
