@@ -1,6 +1,5 @@
 ---
 title: "Actor OS Vision"
-weight: 2
 ---
 
 Romancy is the Go implementation of a shared **Actor OS** kernel: the same
@@ -8,7 +7,7 @@ database-backed kernel is implemented in Go (romancy), Python (edda), and
 Ruby (shikibu), so actors written in different languages exchange messages,
 tasks, and supervision on one kernel.
 
-![Actor OS architecture: romancy (Go), edda (Python) and shikibu (Ruby) run on one kernel, a shared database schema plus SEMANTICS.md, on SQLite, PostgreSQL or MySQL](/images/actoros-architecture.svg)
+![Actor OS architecture: romancy (Go), edda (Python) and shikibu (Ruby) run on one kernel, a shared database schema plus SEMANTICS.md, on SQLite, PostgreSQL or MySQL](../images/actoros-architecture.svg)
 
 The kernel is not a server — it is a **shared database schema plus a
 semantics constitution** ([SEMANTICS.md](https://github.com/durax-io/schema/blob/main/SEMANTICS.md)),
@@ -31,10 +30,10 @@ All primitives take the `*romancy.WorkflowContext`.
 
 | Primitive | API | Behavior |
 |---|---|---|
-| Names | `RegisterName`, `UnregisterName`, `Whereis` | A name binds to one instance. Registering a name the instance already holds succeeds; a name held by another instance fails with `ErrActorNameTaken`. Only the holder can unregister a name (`ErrNotOwner` otherwise; an unbound name is a no-op). Names are freed once the holder has completed, failed or been cancelled. Names beginning with `romancy.` are reserved for the framework (for example `romancy.schedule:{id}` for [schedules](/docs/core-features/schedules)). |
+| Names | `RegisterName`, `UnregisterName`, `Whereis` | A name binds to one instance. Registering a name the instance already holds succeeds; a name held by another instance fails with `ErrActorNameTaken`. Only the holder can unregister a name (`ErrNotOwner` otherwise; an unbound name is a no-op). Names are freed once the holder has completed, failed or been cancelled. Names beginning with `romancy.` are reserved for the framework (for example `romancy.schedule:{id}` for [schedules](core-features/schedules.md)). |
 | Monitors | `Monitor`, `Unmonitor` | When the target completes, fails or is cancelled, exactly one DOWN message (`{"type":"DOWN","actor":…,"status":…}`) is published to the monitoring instance's direct channel; receive it with a `ModeDirect` subscription. A recurred instance is alive and produces no DOWN. |
 | Capabilities | `IssueCapability`, `CheckCapability`, `RevokeCapability` | Bearer tokens `cap:{kind}:{target}:{secret}`. The capability table stores only a hash of the secret. Without a capability key the issued token is also recorded in the issuing workflow's history; with one (`WithCapabilityKey`, or `DURAX_CAPABILITY_KEY`) the secret is derived from the capability ID and history holds no token. `WithCapabilityTTL` sets an expiry. Only the issuing instance can revoke a capability (`ErrNotOwner` otherwise; an unknown ID is a no-op). Kinds: `channel_pub`, `channel_sub`, `fs_write`, `actor`. A sandboxed workflow cannot issue capabilities. |
-| Sealed channels | `WithPublishCapability`, `WithReceiveCapability` | A channel with a grant requires the token, including its direct channels and CloudEvents posted to it; an expired grant still seals the channel. See [Sealed Channels](/docs/core-features/channels#sealed-channels). |
+| Sealed channels | `WithPublishCapability`, `WithReceiveCapability` | A channel with a grant requires the token, including its direct channels and CloudEvents posted to it; an expired grant still seals the channel. See [Sealed Channels](core-features/channels.md#sealed-channels). |
 | Tasks | `PostTask`, `ClaimTask`, `CompleteTask`, `FailTask`, `ListTasks`, `WaitTask`, `WaitAnyTask` | A durable work queue. `ClaimTask` takes the oldest open task; on PostgreSQL and MySQL it skips tasks that other claims in progress hold, and it returns `nil` only when no open task can be claimed now. Only the claimant may complete or fail a task (`ErrTaskConflict`); a claim older than the stale-lock timeout (`WithStaleLockTimeout`, 5 minutes by default) is reclaimed, so execution is at-least-once. `WaitTask` and `WaitAnyTask` suspend the workflow until a task settles or the timeout expires. |
 | Actor FS | `FSRead`, `FSWrite`, `FSList`, `FSDelete` | Activities only (`ErrFSOutsideActivity`). `/actor/{id}/` belongs to its owner; `/shared/` is readable by all, and writing to it needs an `fs_write` capability. Writes are compare-and-set on the version (`ErrFSConflict`). |
 | Blobs | `StorePayload`, `LoadPayload`, `BlobStat` | Content-addressed (`blob:sha256:…`), so readable by anyone who knows the hash: encrypt secrets before storing them. |

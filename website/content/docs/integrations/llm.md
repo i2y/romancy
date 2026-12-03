@@ -1,6 +1,5 @@
 ---
 title: "LLM Integration"
-weight: 3
 ---
 
 Romancy provides durable LLM calls via the [bucephalus](https://github.com/i2y/bucephalus) library. All LLM calls are automatically cached as activities, enabling deterministic replay without re-invoking the LLM API.
@@ -396,6 +395,6 @@ func main() {
 
 ## Related Documentation
 
-- [Workflows and Activities](/docs/core-features/workflows-activities)
-- [Durable Execution](/docs/core-features/durable-execution/replay)
+- [Workflows and Activities](../core-features/workflows-activities.md)
+- [Durable Execution](../core-features/durable-execution/replay.md)
 - [bucephalus Documentation](https://github.com/i2y/bucephalus)

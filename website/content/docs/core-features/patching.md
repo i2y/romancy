@@ -1,6 +1,5 @@
 ---
 title: "Patching"
-weight: 10
 ---
 
 Romancy recovers a running workflow by replaying its code. Activities, receives and other recorded steps do not run again: each returns the outcome recorded under its ID, and the IDs follow the order of the calls. Changing the code of a workflow while instances of it are still running can therefore break those instances: the new code may make its calls in a different order, or reach a recorded outcome the old code wrote for a different call.
@@ -72,6 +71,6 @@ Use source hashes when the change is too large for a branch at each changed poin
 
 ## See also
 
-- **[Deterministic Replay](/docs/core-features/durable-execution/replay)**: how Romancy replays workflow history
-- **[Recur Pattern](/docs/core-features/recur)**: bounding history and starting a fresh iteration
-- **[Workflows & Activities](/docs/core-features/workflows-activities)**: activities, IDs and workflow structure
+- **[Deterministic Replay](durable-execution/replay.md)**: how Romancy replays workflow history
+- **[Recur Pattern](recur.md)**: bounding history and starting a fresh iteration
+- **[Workflows & Activities](workflows-activities.md)**: activities, IDs and workflow structure

@@ -1,6 +1,5 @@
 ---
 title: "Workflows & Activities"
-weight: 1
 ---
 
 This guide covers the basics of creating workflows and activities in Romancy.
@@ -499,7 +498,7 @@ var concurrentWorkflow = romancy.DefineWorkflow("concurrent_workflow",
 - Goroutine-based concurrent execution
 - Any scenario where execution order is non-deterministic
 
-**Choosing manual IDs:** auto-generated IDs are `{activity name}:{n}`, and a manual ID does not advance the count. A manual `fetch_data:1` would therefore also be the ID of the next `fetchData.Execute(ctx, url)` without one, which would return the earlier call's result without running. Use IDs an auto-generated one cannot be, such as `fetch_data:url-1`, unique within the instance. Romancy logs a warning (`activity ID used twice in one run`) when a run uses an ID twice. Run only activities from goroutines: call `Sleep`, `WaitEvent`, `Receive`, `Publish` and the other workflow APIs from the workflow function itself (see [Deterministic Replay](/docs/core-features/durable-execution/replay)).
+**Choosing manual IDs:** auto-generated IDs are `{activity name}:{n}`, and a manual ID does not advance the count. A manual `fetch_data:1` would therefore also be the ID of the next `fetchData.Execute(ctx, url)` without one, which would return the earlier call's result without running. Use IDs an auto-generated one cannot be, such as `fetch_data:url-1`, unique within the instance. Romancy logs a warning (`activity ID used twice in one run`) when a run uses an ID twice. Run only activities from goroutines: call `Sleep`, `WaitEvent`, `Receive`, `Publish` and the other workflow APIs from the workflow function itself (see [Deterministic Replay](durable-execution/replay.md)).
 
 ### Best Practices
 
@@ -969,7 +968,7 @@ for _, inst := range instances {
 
 ## Next Steps
 
-- **[Durable Execution](/docs/core-features/durable-execution/replay)**: Learn how Romancy ensures workflows never lose progress
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Automatic compensation on failure
-- **[Event Handling](/docs/core-features/events/wait-event)**: Wait for external events in workflows
-- **[Examples](/docs/examples/simple)**: See workflows and activities in action
+- **[Durable Execution](durable-execution/replay.md)**: Learn how Romancy ensures workflows never lose progress
+- **[Saga Pattern](saga-compensation.md)**: Automatic compensation on failure
+- **[Event Handling](events/wait-event.md)**: Wait for external events in workflows
+- **[Examples](../examples/simple.md)**: See workflows and activities in action

@@ -1,6 +1,5 @@
 ---
 title: "Deterministic Replay"
-weight: 1
 ---
 
 Romancy uses a **deterministic replay mechanism** to ensure workflows never lose progress. This document explains how workflows are resumed after interruption and how state is restored.
@@ -23,7 +22,7 @@ When an activity is called during replay:
 2. **Cache Check**: If replaying, check if result is cached for this `activity_id`
 3. **Return Cached**: If found, return cached result **without executing the function**
 4. **Execute**: If not cached, run the function and record the result
-5. **Error Handling**: When an activity gives up (a `TerminalError`, or its retry policy is exhausted), its failure is recorded, for transactional activities too; a replay returns the recorded failure without running the function (see [Failures are recorded](/docs/core-features/retry#failures-are-recorded))
+5. **Error Handling**: When an activity gives up (a `TerminalError`, or its retry policy is exhausted), its failure is recorded, for transactional activities too; a replay returns the recorded failure without running the function (see [Failures are recorded](../retry.md#failures-are-recorded))
 
 ### Activity ID Patterns
 
@@ -111,7 +110,7 @@ func processConcurrently(ctx *romancy.WorkflowContext, data string) ([3]ProcessR
 - Give each activity call that runs concurrently its own ID with `romancy.WithActivityID`. Auto-generated IDs follow the order of the calls, which goroutines do not keep.
 - Choose IDs that an auto-generated one can never be. Auto IDs are `{activity name}:{n}`, and an explicit ID does not advance the count: with `process_a:1` as the explicit ID, the next `processA.Execute(ctx, data)` without one would also be `process_a:1`, and would return this call's result without running. An ID is used once per instance, so a helper called more than once needs a part that differs per call, such as a batch number. Romancy logs a warning (`activity ID used twice in one run`) when a run uses an ID twice.
 - Run only activities from the goroutines. Call `Sleep`, `WaitEvent`, `Receive`, `Publish` and the other workflow APIs from the workflow function itself: their history IDs also follow the order of the calls.
-- An activity called inside another activity's body takes no ID. It runs as part of the outer activity, which is the recorded unit (see [Calling an Activity from Another Activity](/docs/core-features/workflows-activities#calling-an-activity-from-another-activity)).
+- An activity called inside another activity's body takes no ID. It runs as part of the outer activity, which is the recorded unit (see [Calling an Activity from Another Activity](../workflows-activities.md#calling-an-activity-from-another-activity)).
 - Each activity runs in its own transaction. SQLite lets one transaction write at a time, so activities that write take turns there.
 
 ### How Replay Works Internally
@@ -215,7 +214,7 @@ var orderWorkflow = romancy.DefineWorkflow("order_workflow",
 ### ❌ Never Re-executed (Cached)
 
 - Completed activity business logic
-- Activities that gave up: the recorded failure is returned again (see [Failures are recorded](/docs/core-features/retry#failures-are-recorded))
+- Activities that gave up: the recorded failure is returned again (see [Failures are recorded](../retry.md#failures-are-recorded))
 - Kernel primitives called from workflow code (`RegisterName`, `Monitor`, `IssueCapability`, `PostTask`, `ClaimTask`, `ReadChannelSince`, `Publish`, `SendTo`, ...): each runs once and its outcome, an error with a kernel code included, is returned from history
 
 ### Example
@@ -697,5 +696,5 @@ This mechanism ensures workflows can resume accurately after process crashes, de
 
 ## See Also
 
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Automatic compensation on workflow failure
-- **[Event Handling](/docs/core-features/events/wait-event)**: Wait for external events in workflows
+- **[Saga Pattern](../saga-compensation.md)**: Automatic compensation on workflow failure
+- **[Event Handling](../events/wait-event.md)**: Wait for external events in workflows

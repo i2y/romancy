@@ -1,6 +1,5 @@
 ---
 title: "CloudEvents HTTP Binding"
-weight: 2
 ---
 
 Romancy fully supports the [CloudEvents HTTP Protocol Binding specification](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/http-protocol-binding), ensuring reliable event delivery and proper error handling.
@@ -133,7 +132,7 @@ Bytes are stored as bytes (a binary message), which a workflow of Edda receives 
 
 The endpoint stores the event as one message on its channel, in the form that the endpoints of Edda and Shikibu store too, so a workflow of any of them receives it:
 
-- The message's data is the event's data: JSON, or bytes (see [Publish Bytes](/docs/core-features/channels#publish-bytes)). A `Receive` of the channel returns it.
+- The message's data is the event's data: JSON, or bytes (see [Publish Bytes](../channels.md#publish-bytes)). A `Receive` of the channel returns it.
 - The message's metadata holds the event's attributes under `ce_` keys: `ce_specversion`, `ce_id`, `ce_source` and `ce_type`, and those of `ce_time`, `ce_datacontenttype`, `ce_dataschema` and `ce_subject` that the event has. `ce_extensions` holds the extension attributes, except `capabilitytoken`.
 
 `WaitEvent` returns the data with these attributes. On a message that workflow code published (`Publish`), which has no attributes, it returns the data with `Type` set to the type it waited for.
@@ -146,7 +145,7 @@ Romancy returns appropriate HTTP status codes according to the CloudEvents speci
 
 Romancy answers 202 once the event is stored: it is published to its channel, and the instance of the workflow that handles its type (registered with `WithEventHandler(true)`) is created. From then on the event is kept even if the process stops: a running worker resumes the workflows that have not handled it yet.
 
-The channel is the event's `type`. An event with the `romancyinstanceid` extension attribute is for that instance only, and is published to its direct channel `type:<instance ID>`; `WaitEvent` in the instance receives it, even when it arrived before the wait (see [Sending to One Instance](/docs/core-features/events/wait-event#sending-to-one-instance)). Such an event starts no workflow of its type.
+The channel is the event's `type`. An event with the `romancyinstanceid` extension attribute is for that instance only, and is published to its direct channel `type:<instance ID>`; `WaitEvent` in the instance receives it, even when it arrived before the wait (see [Sending to One Instance](wait-event.md#sending-to-one-instance)). Such an event starts no workflow of its type.
 
 ```bash
 curl -X POST http://localhost:8001/ \
@@ -676,7 +675,7 @@ defer resp.Body.Close()
 
 ## Related Documentation
 
-- **[Event Waiting Example](/docs/examples/events)**: Complete event-driven workflow examples
+- **[Event Waiting Example](../../examples/events.md)**: Complete event-driven workflow examples
 - **[CloudEvents Specification](https://github.com/cloudevents/spec)**: Official CloudEvents spec
 - **[HTTP Protocol Binding](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/http-protocol-binding)**: HTTP binding specification
 - **[CloudEvents Go SDK](https://github.com/cloudevents/sdk-go)**: Official Go SDK

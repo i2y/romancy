@@ -1,15 +1,13 @@
 ---
 title: "Temporal Compatibility"
-weight: 4
 ---
 
 The `temporalcompat` package serves Temporal's `WorkflowService` over gRPC on top of a Romancy app. Unmodified Temporal SDK workers and clients then run on Romancy's SQL database (SQLite, PostgreSQL or MySQL) instead of a Temporal cluster.
 
 Its reference is **Temporal server v1.28.1 with its default dynamic config**, as the Go SDK v1.52.0 sees it. The goal is the server's behavior, not just its API: the same responses and errors, and the same histories, including event IDs, attributes and the order of events that concurrent requests write.
 
-{{< callout type="warning" >}}
-`temporalcompat` is experimental. It has been checked mainly with the Go SDK. Its tests run on SQLite. On PostgreSQL 16 and MySQL 8.0, only the Quick Start below and the scenarios ([How Compatibility Is Checked](#how-compatibility-is-checked)) have been run. The frontend has no TLS and no authorization, like a server with the default config, so serve it only on a trusted network.
-{{< /callout >}}
+!!! warning
+    `temporalcompat` is experimental. It has been checked mainly with the Go SDK. Its tests run on SQLite. On PostgreSQL 16 and MySQL 8.0, only the Quick Start below and the scenarios ([How Compatibility Is Checked](#how-compatibility-is-checked)) have been run. The frontend has no TLS and no authorization, like a server with the default config, so serve it only on a trusted network.
 
 ## Quick Start
 

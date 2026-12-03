@@ -1,6 +1,5 @@
 ---
 title: "Simple Workflow"
-weight: 1
 ---
 
 This example demonstrates the basics of creating a workflow with activities in Romancy.
@@ -419,7 +418,7 @@ var concurrentWorkflow = romancy.DefineWorkflow("concurrent_workflow",
 
 ## Next Steps
 
-- **[E-commerce Example](/docs/examples/ecommerce)**: Learn about type-safe workflows
-- **[Saga Pattern](/docs/examples/saga)**: Understand compensation and rollback
-- **[Event Waiting](/docs/examples/events)**: Wait for external events in workflows
-- **[Core Concepts](/docs/getting-started/concepts)**: Deep dive into workflows and activities
+- **[E-commerce Example](ecommerce.md)**: Learn about type-safe workflows
+- **[Saga Pattern](saga.md)**: Understand compensation and rollback
+- **[Event Waiting](events.md)**: Wait for external events in workflows
+- **[Core Concepts](../getting-started/concepts.md)**: Deep dive into workflows and activities

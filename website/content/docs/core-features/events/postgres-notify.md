@@ -1,6 +1,5 @@
 ---
 title: PostgreSQL LISTEN/NOTIFY
-weight: 30
 description: Real-time notifications for workflow events using PostgreSQL LISTEN/NOTIFY
 ---
 

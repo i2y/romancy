@@ -1,6 +1,5 @@
 ---
 title: "Lifecycle Hooks"
-weight: 5
 ---
 
 Romancy provides an interface-based hook system that allows you to integrate custom observability and monitoring tools without coupling the framework to specific vendors.
@@ -245,7 +244,7 @@ func main() {
 - Spans for event waits, timers, replays and activity results answered from history
 - Error status on failures, and a span event for each activity retry
 
-See [OpenTelemetry Integration](/docs/integrations/opentelemetry) for the spans and their attributes.
+See [OpenTelemetry Integration](../integrations/opentelemetry.md) for the spans and their attributes.
 
 ### Prometheus
 
@@ -350,7 +349,7 @@ func (h *DatadogHooks) OnActivityFailed(ctx context.Context, info hooks.Activity
 }
 ```
 
-For traces, use the [OpenTelemetry hooks](/docs/integrations/opentelemetry) and send OTLP to the Datadog Agent.
+For traces, use the [OpenTelemetry hooks](../integrations/opentelemetry.md) and send OTLP to the Datadog Agent.
 
 ### Sentry Error Tracking
 
@@ -502,6 +501,6 @@ Workflow instance: abc-123-def
 
 ## See Also
 
-- **[Workflows and Activities](/docs/core-features/workflows-activities)**: Learn about basic workflow concepts
-- **[Durable Execution](/docs/core-features/durable-execution/replay)**: Understand replay and recovery
-- **[Examples](/docs/examples/simple)**: See workflows in action
+- **[Workflows and Activities](workflows-activities.md)**: Learn about basic workflow concepts
+- **[Durable Execution](durable-execution/replay.md)**: Understand replay and recovery
+- **[Examples](../examples/simple.md)**: See workflows in action

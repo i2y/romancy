@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  # Build the site for pull requests that change it, so a broken build shows
+  # before the merge. Only main deploys.
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
@@ -18,33 +24,23 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Setup Hugo
-        uses: peaceiris/actions-hugo@v3
-        with:
-          hugo-version: '0.170.1'
-          extended: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
 
-      - name: Setup Pages
-        id: pages
-        uses: actions/configure-pages@v5
-
-      - name: Build with Hugo
-        env:
-          HUGO_CACHEDIR: ${{ runner.temp }}/hugo_cache
-          HUGO_ENVIRONMENT: production
+      # Zensical is pinned: a new release cannot change or break the site
+      # unseen. Raise the version on purpose and check the build.
+      - name: Build documentation
         working-directory: website
-        run: |
-          hugo \
-            --gc \
-            --minify \
-            --baseURL "${{ steps.pages.outputs.base_url }}/"
+        run: uv run --python 3.12 --with zensical==0.1.5 -- zensical build --clean --strict
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v4
         with:
-          path: './website/public'
+          path: website/site
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:

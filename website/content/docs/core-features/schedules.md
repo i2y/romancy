@@ -1,6 +1,5 @@
 ---
 title: "Schedules"
-weight: 9
 ---
 
 A schedule starts runs of a workflow at the times of a cron expression or a fixed interval. It can be paused, resumed, triggered, updated and deleted while it runs.

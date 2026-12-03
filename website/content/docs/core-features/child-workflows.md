@@ -1,6 +1,5 @@
 ---
 title: "Child Workflows"
-weight: 8
 ---
 
 A child workflow is a workflow started by another workflow — its parent. Starting one is a recorded step, so a replay of the parent never starts the child twice, and the parent can wait for the child's result with a durable wait: the parent suspends and resumes when the child ends, on any worker.

@@ -1,6 +1,5 @@
 ---
 title: "Configuration Reference"
-weight: 5
 ---
 
 This page provides a comprehensive reference for all configuration options available when creating a Romancy `App`.
@@ -111,7 +110,7 @@ romancy.WithServiceName("order-service")
 
 ## Outbox Configuration
 
-For the transactional outbox pattern. See [Transactional Outbox](/docs/core-features/transactional-outbox) for details.
+For the transactional outbox pattern. See [Transactional Outbox](../core-features/transactional-outbox.md) for details.
 
 ### WithOutbox(enabled)
 
@@ -155,7 +154,7 @@ romancy.WithOutboxBatchSize(50)
 
 ## PostgreSQL LISTEN/NOTIFY
 
-For real-time event delivery with PostgreSQL. See [PostgreSQL LISTEN/NOTIFY](/docs/core-features/events/postgres-notify) for details.
+For real-time event delivery with PostgreSQL. See [PostgreSQL LISTEN/NOTIFY](../core-features/events/postgres-notify.md) for details.
 
 ### WithListenNotify(enabled)
 
@@ -320,7 +319,7 @@ With a key, `IssueCapability` derives a capability's secret as `HMAC-SHA256(key,
 
 ### WithHooks(hooks)
 
-Sets workflow lifecycle hooks for observability. See [Lifecycle Hooks](/docs/core-features/hooks) for details.
+Sets workflow lifecycle hooks for observability. See [Lifecycle Hooks](../core-features/hooks.md) for details.
 
 ```go
 import "github.com/i2y/romancy/hooks/otel"
@@ -461,9 +460,8 @@ dbmate --url "mysql://user:password@localhost/db" --migrations-dir schema/db/mig
 
 ### Schema Submodule (For Romancy Contributors)
 
-{{< callout type="info" >}}
-**Regular users can skip this section.** Migration files are embedded in the romancy binary, so submodule setup is not required.
-{{< /callout >}}
+!!! info
+    **Regular users can skip this section.** Migration files are embedded in the romancy binary, so submodule setup is not required.
 
 Only needed if you are contributing to romancy itself and need to modify the database schema:
 

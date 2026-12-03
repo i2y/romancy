@@ -1,6 +1,5 @@
 ---
 title: "Your First Workflow"
-weight: 4
 ---
 
 In this tutorial, you'll build a complete **order processing workflow** with compensation (Saga pattern). This workflow demonstrates:
@@ -18,7 +17,7 @@ Before starting, make sure you have Romancy installed:
 go get github.com/i2y/romancy
 ```
 
-If you haven't set up your Go environment, see the [Installation Guide](/docs/getting-started/installation).
+If you haven't set up your Go environment, see the [Installation Guide](installation.md).
 
 ## What We're Building
 
@@ -346,7 +345,7 @@ Romancy also logs the failure (`ERROR workflow failed ...`).
 
 1. Inventory reserved ✅
 2. Payment processed ✅
-3. Shipping failed ❌, three times: the default retry policy makes 3 attempts before the activity gives up (see [Automatic Retry](/docs/core-features/retry))
+3. Shipping failed ❌, three times: the default retry policy makes 3 attempts before the activity gives up (see [Automatic Retry](../core-features/retry.md))
 4. **Automatic compensation in reverse order:**
    - Refund payment ✅
    - Cancel inventory reservation ✅
@@ -489,7 +488,7 @@ For a full demonstration, you would need:
 
 ## Next Steps
 
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Deep dive into compensation
-- **[Event Handling](/docs/core-features/events/wait-event)**: Wait for external events
-- **[Transactional Outbox](/docs/core-features/transactional-outbox)**: Reliable event publishing
-- **[Examples](/docs/examples/ecommerce)**: More real-world examples
+- **[Saga Pattern](../core-features/saga-compensation.md)**: Deep dive into compensation
+- **[Event Handling](../core-features/events/wait-event.md)**: Wait for external events
+- **[Transactional Outbox](../core-features/transactional-outbox.md)**: Reliable event publishing
+- **[Examples](../examples/ecommerce.md)**: More real-world examples

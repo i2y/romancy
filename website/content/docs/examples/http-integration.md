@@ -1,6 +1,5 @@
 ---
 title: "HTTP Integration"
-weight: 5
 ---
 
 This example demonstrates how to integrate Romancy with a Go HTTP server for building workflow-powered APIs.
@@ -777,6 +776,6 @@ curl http://localhost:8001/orders/wf-xxx
 
 ## Next Steps
 
-- **[Simple Workflow](/docs/examples/simple)**: Basic workflow example
-- **[Event Waiting](/docs/examples/events)**: Deep dive into event-driven workflows
-- **[CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding)**: CloudEvents specification compliance
+- **[Simple Workflow](simple.md)**: Basic workflow example
+- **[Event Waiting](events.md)**: Deep dive into event-driven workflows
+- **[CloudEvents HTTP Binding](../core-features/events/cloudevents-http-binding.md)**: CloudEvents specification compliance

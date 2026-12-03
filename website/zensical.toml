@@ -1,0 +1,123 @@
+# Romancy documentation, built with Zensical (https://zensical.org), like the
+# edda and shikibu documentation. Build it with
+#
+#   uv run --with zensical==0.1.5 -- zensical build --clean --strict
+#
+# from this directory; the site goes to site/. `zensical serve` previews it at
+# http://localhost:8000/romancy/.
+
+[project]
+site_name = "Romancy"
+site_description = "Lightweight durable execution framework for Go"
+site_author = "Yasushi Itoh"
+site_url = "https://i2y.github.io/romancy/"
+repo_url = "https://github.com/i2y/romancy"
+repo_name = "i2y/romancy"
+edit_uri = "edit/main/website/content/"
+
+# The pages keep the paths they had with Hugo, so the URLs stay the same
+# (/romancy/docs/...).
+docs_dir = "content"
+
+# Internal notes, not published.
+exclude_docs = """
+docs/performance-issues.md
+"""
+
+copyright = """
+Copyright &copy; 2025 Yasushi Itoh
+"""
+
+nav = [
+  { "Home" = "index.md" },
+  { "Overview" = "docs/index.md" },
+  { "Getting Started" = [
+    "docs/getting-started/index.md",
+    { "Installation" = "docs/getting-started/installation.md" },
+    { "Quick Start" = "docs/getting-started/quick-start.md" },
+    { "Core Concepts" = "docs/getting-started/concepts.md" },
+    { "Your First Workflow" = "docs/getting-started/first-workflow.md" },
+    { "Configuration Reference" = "docs/getting-started/configuration.md" },
+  ]},
+  { "Actor OS Vision" = "docs/actor-os.md" },
+  { "Core Features" = [
+    "docs/core-features/index.md",
+    { "Workflows & Activities" = "docs/core-features/workflows-activities.md" },
+    { "Saga Pattern & Compensation" = "docs/core-features/saga-compensation.md" },
+    { "Channels" = "docs/core-features/channels.md" },
+    { "Recur Pattern" = "docs/core-features/recur.md" },
+    { "Lifecycle Hooks" = "docs/core-features/hooks.md" },
+    { "Transactional Outbox" = "docs/core-features/transactional-outbox.md" },
+    { "Automatic Retry" = "docs/core-features/retry.md" },
+    { "Child Workflows" = "docs/core-features/child-workflows.md" },
+    { "Requests & Values" = "docs/core-features/requests-and-values.md" },
+    { "Schedules" = "docs/core-features/schedules.md" },
+    { "Durable Execution" = [
+      "docs/core-features/durable-execution/index.md",
+      { "Deterministic Replay" = "docs/core-features/durable-execution/replay.md" },
+    ]},
+    { "Patching" = "docs/core-features/patching.md" },
+    { "Events" = [
+      "docs/core-features/events/index.md",
+      { "Event Waiting & Timers" = "docs/core-features/events/wait-event.md" },
+      { "CloudEvents HTTP Binding" = "docs/core-features/events/cloudevents-http-binding.md" },
+      { "PostgreSQL LISTEN/NOTIFY" = "docs/core-features/events/postgres-notify.md" },
+    ]},
+  ]},
+  { "Examples" = [
+    "docs/examples/index.md",
+    { "Simple Workflow" = "docs/examples/simple.md" },
+    { "E-commerce Example" = "docs/examples/ecommerce.md" },
+    { "Saga Pattern" = "docs/examples/saga.md" },
+    { "Event Waiting" = "docs/examples/events.md" },
+    { "HTTP Integration" = "docs/examples/http-integration.md" },
+  ]},
+  { "Integrations" = [
+    "docs/integrations/index.md",
+    { "MCP Integration" = "docs/integrations/mcp.md" },
+    { "OpenTelemetry Integration" = "docs/integrations/opentelemetry.md" },
+    { "LLM Integration" = "docs/integrations/llm.md" },
+    { "Temporal Compatibility" = "docs/integrations/temporal.md" },
+  ]},
+  { "Development" = "docs/development.md" },
+]
+
+[project.theme]
+variant = "classic"
+language = "en"
+features = [
+    "announce.dismiss",
+    "content.action.edit",
+    "content.code.annotate",
+    "content.code.copy",
+    "content.code.select",
+    "content.footnote.tooltips",
+    "content.tabs.link",
+    "content.tooltips",
+    "navigation.footer",
+    "navigation.indexes",
+    "navigation.instant",
+    "navigation.instant.prefetch",
+    "navigation.path",
+    "navigation.sections",
+    "navigation.top",
+    "navigation.tracking",
+    "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[project.theme.icon]
+repo = "fontawesome/brands/github"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/i2y/romancy"

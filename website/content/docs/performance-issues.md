@@ -1,7 +1,5 @@
 ---
 title: "Performance Notes"
-weight: 101
-draft: true
 ---
 
 このドキュメントは、Edda (Python版) で発見されたパフォーマンス問題をRomancyでも調査した結果です。

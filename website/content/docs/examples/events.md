@@ -1,6 +1,5 @@
 ---
 title: "Event Waiting"
-weight: 4
 ---
 
 This example demonstrates how workflows can wait for external events without blocking worker processes.
@@ -431,7 +430,7 @@ Content-Type: application/json
 - **400 Bad Request**: Invalid CloudEvent format (non-retryable) ❌
 - **500 Internal Server Error**: Server error (retryable) ⚠️
 
-See [CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding) for detailed error handling and retry logic.
+See [CloudEvents HTTP Binding](../core-features/events/cloudevents-http-binding.md) for detailed error handling and retry logic.
 
 Or programmatically using the CloudEvents Go SDK:
 
@@ -626,6 +625,6 @@ func main() {
 
 ## Next Steps
 
-- **[CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding)**: Deep dive into CloudEvents integration
-- **[Core Concepts](/docs/getting-started/concepts)**: Learn about workflows, activities, and events
-- **[Transactional Outbox](/docs/core-features/transactional-outbox)**: Reliable event publishing
+- **[CloudEvents HTTP Binding](../core-features/events/cloudevents-http-binding.md)**: Deep dive into CloudEvents integration
+- **[Core Concepts](../getting-started/concepts.md)**: Learn about workflows, activities, and events
+- **[Transactional Outbox](../core-features/transactional-outbox.md)**: Reliable event publishing

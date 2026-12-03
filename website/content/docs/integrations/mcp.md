@@ -1,6 +1,5 @@
 ---
 title: "MCP Integration"
-weight: 1
 ---
 
 Romancy provides seamless integration with the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), allowing AI assistants like Claude to interact with your durable workflows as long-running tools.
@@ -279,7 +278,7 @@ func main() {
 > - **For CloudEvents:** Use `app.Handler()` or `app.ListenAndServe()`
 > - **For MCP tools:** Use `server.Handler()` or `server.RunStdio()`
 >
-> See [CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding) for CloudEvents setup.
+> See [CloudEvents HTTP Binding](../core-features/events/cloudevents-http-binding.md) for CloudEvents setup.
 
 ## Architecture
 
@@ -325,6 +324,6 @@ These descriptions appear in the MCP tool schema, helping AI assistants understa
 
 ## Related Documentation
 
-- [Workflows and Activities](/docs/core-features/workflows-activities)
-- [Saga Pattern](/docs/core-features/saga-compensation)
+- [Workflows and Activities](../core-features/workflows-activities.md)
+- [Saga Pattern](../core-features/saga-compensation.md)
 - [MCP Protocol Specification](https://modelcontextprotocol.io/)

@@ -1,6 +1,5 @@
 ---
 title: "Automatic Retry"
-weight: 7
 ---
 
 Romancy retries a failed activity with exponential backoff before the failure reaches the workflow. The retry policy is set per activity; transient failures such as a network timeout need no retry logic in the activity itself.
@@ -181,7 +180,7 @@ var fetchQuote = romancy.DefineActivity("fetch_quote",
 
 ## Observing Retries
 
-[Lifecycle hooks](/docs/core-features/hooks) report each step of the loop:
+[Lifecycle hooks](hooks.md) report each step of the loop:
 
 | Hook | When |
 |---|---|
@@ -189,7 +188,7 @@ var fetchQuote = romancy.DefineActivity("fetch_quote",
 | `OnActivityFailed` | When the activity gives up (terminal error or exhausted policy), with the final `Attempt` |
 | `OnActivityComplete` | After the successful attempt (for a transactional activity, once it has committed) |
 
-The [OpenTelemetry integration](/docs/integrations/opentelemetry) adds an `activity_retry` event to the activity's span for each retry and records the final error on the span.
+The [OpenTelemetry integration](../integrations/opentelemetry.md) adds an `activity_retry` event to the activity's span for each retry and records the final error on the span.
 
 ## Retry vs. Crash Recovery
 
@@ -229,6 +228,6 @@ See the retry example in the examples directory on GitHub:
 
 ## Next Steps
 
-- **[Workflows and Activities](/docs/core-features/workflows-activities)**: Learn more about activity behavior
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Automatic compensation on failure
-- **[Durable Execution](/docs/core-features/durable-execution/replay)**: How Romancy ensures workflows never lose progress
+- **[Workflows and Activities](workflows-activities.md)**: Learn more about activity behavior
+- **[Saga Pattern](saga-compensation.md)**: Automatic compensation on failure
+- **[Durable Execution](durable-execution/replay.md)**: How Romancy ensures workflows never lose progress

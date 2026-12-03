@@ -1,6 +1,5 @@
 ---
 title: "OpenTelemetry Integration"
-weight: 2
 ---
 
 Romancy ships [OpenTelemetry](https://opentelemetry.io/) tracing hooks in the `github.com/i2y/romancy/hooks/otel` package. They turn the lifecycle events of workflows, activities, event waits, timers and replays into spans.
@@ -13,7 +12,7 @@ Romancy ships [OpenTelemetry](https://opentelemetry.io/) tracing hooks in the `g
 - **Spans for waits and timers**: event waits, received events, timers, replays and activity cache hits
 - **Errors and retries**: a failed workflow or activity sets its span status to error, and every retry adds a span event to the activity span
 
-The hooks record traces only. To export metrics, implement the hook methods you need yourself (see [Lifecycle Hooks](/docs/core-features/hooks)).
+The hooks record traces only. To export metrics, implement the hook methods you need yourself (see [Lifecycle Hooks](../core-features/hooks.md)).
 
 ## Installation
 
@@ -121,7 +120,7 @@ workflow/order_workflow
 
 A retry adds an `activity_retry` event to the activity span, with `romancy.attempt`, `romancy.max_attempts`, `romancy.next_delay_ms` and `romancy.error`. A failed workflow, a failed activity, a cancelled workflow and an event timeout set the span status to error.
 
-A workflow span covers one run. A run that waits, recurs or is aborted ends every span the process holds for the instance, with `romancy.suspend_reason` set to `waiting`, `recur` or `aborted` (the hooks implement `OnWorkflowSuspended`, see [Lifecycle Hooks](/docs/core-features/hooks#runs-that-suspend)). The next run, possibly on another worker, starts new spans, so a wait shows as the gap between two runs; `romancy.instance_id` ties the runs of an instance together. These spans keep an unset status: an aborted run, for example on shutdown, records its error as an event.
+A workflow span covers one run. A run that waits, recurs or is aborted ends every span the process holds for the instance, with `romancy.suspend_reason` set to `waiting`, `recur` or `aborted` (the hooks implement `OnWorkflowSuspended`, see [Lifecycle Hooks](../core-features/hooks.md#runs-that-suspend)). The next run, possibly on another worker, starts new spans, so a wait shows as the gap between two runs; `romancy.instance_id` ties the runs of an instance together. These spans keep an unset status: an aborted run, for example on shutdown, records its error as an event.
 
 ## Trace Context
 
@@ -226,6 +225,6 @@ Pass `TracingAndLogging{otelromancy.NewOTelHooks(provider)}` to `romancy.WithHoo
 
 ## Related Documentation
 
-- [Lifecycle Hooks](/docs/core-features/hooks) - Detailed hooks documentation
+- [Lifecycle Hooks](../core-features/hooks.md) - Detailed hooks documentation
 - [OpenTelemetry Documentation](https://opentelemetry.io/docs/)
 - [OpenTelemetry Go SDK](https://opentelemetry.io/docs/languages/go/)

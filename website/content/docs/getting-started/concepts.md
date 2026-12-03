@@ -1,6 +1,5 @@
 ---
 title: "Core Concepts"
-weight: 3
 ---
 
 This guide introduces the fundamental concepts of Romancy: workflows, activities, durable execution, and the Saga pattern.
@@ -405,7 +404,7 @@ var processPayment = romancy.DefineActivity("process_payment",
 
 Now that you understand the core concepts:
 
-- **[Your First Workflow](/docs/getting-started/first-workflow)**: Build a complete workflow step-by-step
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Deep dive into compensation
-- **[Durable Execution](/docs/core-features/durable-execution/replay)**: Technical details of replay
-- **[Examples](/docs/examples/simple)**: Real-world examples
+- **[Your First Workflow](first-workflow.md)**: Build a complete workflow step-by-step
+- **[Saga Pattern](../core-features/saga-compensation.md)**: Deep dive into compensation
+- **[Durable Execution](../core-features/durable-execution/replay.md)**: Technical details of replay
+- **[Examples](../examples/simple.md)**: Real-world examples

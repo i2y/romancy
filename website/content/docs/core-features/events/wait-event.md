@@ -1,6 +1,5 @@
 ---
 title: "Event Waiting & Timers"
-weight: 1
 ---
 
 Romancy provides powerful event waiting capabilities that allow workflows to pause and wait for external events or timers without blocking worker processes. This enables efficient resource utilization and event-driven workflow orchestration.
@@ -115,7 +114,7 @@ func WaitEvent[T any](
 
 `*ReceivedEvent` containing:
 
-- `Data`: Event data deserialized into the type parameter `T`: JSON data into any `T` it decodes into, text (`text/*`) into a `string`, bytes into a `[]byte`, a `string` or an `any`, which holds a `[]byte` (see [The Event's Data](/docs/core-features/events/cloudevents-http-binding#the-events-data))
+- `Data`: Event data deserialized into the type parameter `T`: JSON data into any `T` it decodes into, text (`text/*`) into a `string`, bytes into a `[]byte`, a `string` or an `any`, which holds a `[]byte` (see [The Event's Data](cloudevents-http-binding.md#the-events-data))
 - `Type`: CloudEvents type
 - `Source`: Event source
 - `Time`: Event timestamp
@@ -126,7 +125,7 @@ func WaitEvent[T any](
 - `DataContentType`: Media type of the data, if it has one
 - `Extensions`: The other attributes (for example `romancyinstanceid`)
 
-The attributes are those of an event that the CloudEvents endpoint of Romancy, Edda or Shikibu stored (see [How the Event Is Stored](/docs/core-features/events/cloudevents-http-binding#how-the-event-is-stored)). A message that workflow code published on the channel has none: `Data` is its data, and `Type` is the type waited for.
+The attributes are those of an event that the CloudEvents endpoint of Romancy, Edda or Shikibu stored (see [How the Event Is Stored](cloudevents-http-binding.md#how-the-event-is-stored)). A message that workflow code published on the channel has none: `Data` is its data, and `Type` is the type waited for.
 
 #### Error Handling
 
@@ -1006,7 +1005,7 @@ func main() {
 
 ## Related Topics
 
-- [CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding) - CloudEvents integration
-- [Workflows and Activities](/docs/core-features/workflows-activities) - Basic workflow concepts
-- [Saga Pattern](/docs/core-features/saga-compensation) - Compensation and rollback
-- [Examples: Event Waiting](/docs/examples/events) - Practical examples
+- [CloudEvents HTTP Binding](cloudevents-http-binding.md) - CloudEvents integration
+- [Workflows and Activities](../workflows-activities.md) - Basic workflow concepts
+- [Saga Pattern](../saga-compensation.md) - Compensation and rollback
+- [Examples: Event Waiting](../../examples/events.md) - Practical examples

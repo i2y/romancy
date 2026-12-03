@@ -1,6 +1,5 @@
 ---
 title: "E-commerce Example"
-weight: 2
 ---
 
 This example demonstrates type-safe workflows using Go structs with validation.
@@ -555,5 +554,5 @@ func main() {
 
 ## Next Steps
 
-- **[Saga Pattern](/docs/examples/saga)**: Add compensation to this workflow
-- **[Your First Workflow](/docs/getting-started/first-workflow)**: Step-by-step order processing tutorial
+- **[Saga Pattern](saga.md)**: Add compensation to this workflow
+- **[Your First Workflow](../getting-started/first-workflow.md)**: Step-by-step order processing tutorial

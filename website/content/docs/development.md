@@ -1,6 +1,5 @@
 ---
 title: "Development"
-weight: 100
 ---
 
 This guide explains how to set up and use the Tilt-based development environment for Romancy.

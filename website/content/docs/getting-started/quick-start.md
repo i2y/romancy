@@ -1,6 +1,5 @@
 ---
 title: "Quick Start"
-weight: 2
 ---
 
 Get started with Romancy in 5 minutes! This guide will walk you through creating your first durable workflow.
@@ -13,7 +12,7 @@ Before starting, make sure you have Romancy installed:
 go get github.com/i2y/romancy
 ```
 
-If you haven't set up your Go environment, see the [Installation Guide](/docs/getting-started/installation).
+If you haven't set up your Go environment, see the [Installation Guide](installation.md).
 
 ## Step 1: Create a Simple Workflow
 
@@ -227,7 +226,7 @@ http.Handle("/events/", http.StripPrefix("/events", app.Handler()))
 http.ListenAndServe(":8080", nil)
 ```
 
-This enables external systems to trigger workflows via CloudEvents. See [CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding) for details.
+This enables external systems to trigger workflows via CloudEvents. See [CloudEvents HTTP Binding](../core-features/events/cloudevents-http-binding.md) for details.
 
 ## Key Concepts Demonstrated
 
@@ -305,7 +304,7 @@ var exampleWorkflow = romancy.DefineWorkflow("example",
 
 Now that you've created your first workflow, learn more about:
 
-- **[Core Concepts](/docs/getting-started/concepts)**: Deep dive into workflows, activities, and durable execution
-- **[Your First Workflow](/docs/getting-started/first-workflow)**: Build a complete order processing workflow step-by-step
-- **[Examples](/docs/examples/simple)**: See more real-world examples
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Learn about compensation and rollback
+- **[Core Concepts](concepts.md)**: Deep dive into workflows, activities, and durable execution
+- **[Your First Workflow](first-workflow.md)**: Build a complete order processing workflow step-by-step
+- **[Examples](../examples/simple.md)**: See more real-world examples
+- **[Saga Pattern](../core-features/saga-compensation.md)**: Learn about compensation and rollback

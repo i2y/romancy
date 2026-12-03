@@ -1,6 +1,5 @@
 ---
 title: "Saga Pattern"
-weight: 3
 ---
 
 This example demonstrates automatic compensation (rollback) when a workflow fails.
@@ -395,5 +394,5 @@ func main() {
 
 ## Next Steps
 
-- **[Event Waiting](/docs/examples/events)**: Wait for external events
-- **[Core Concepts](/docs/getting-started/concepts)**: Deep dive into Saga pattern
+- **[Event Waiting](events.md)**: Wait for external events
+- **[Core Concepts](../getting-started/concepts.md)**: Deep dive into Saga pattern

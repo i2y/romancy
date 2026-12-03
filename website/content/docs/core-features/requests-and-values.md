@@ -1,6 +1,5 @@
 ---
 title: "Requests & Values"
-weight: 9
 ---
 
 Workflows can publish small values for outside readers, and outside code can send a request to a workflow and wait for its answer. Use values for state a UI or operator reads; use requests when the caller needs the workflow's decision.
@@ -48,7 +47,7 @@ func progressHandler(app *romancy.App) http.HandlerFunc {
 
 From workflow code `SetValue` is a recorded step: a replay does not write the value again. Inside an activity body it writes in the activity's transaction, so a failing and rolled-back activity does not publish it. Keys are non-empty, at most 200 bytes, and cannot contain `/`.
 
-Values are files of the instance's [actor filesystem](/docs/actor-os), under `/actor/{instanceID}/.durax/values/`, as the value's JSON. `FSList` of the instance's own directory lists them; leave that directory to `SetValue`. edda and shikibu use the same files, so `GetValue` reads the values of their workflows too, and theirs read the values of romancy's.
+Values are files of the instance's [actor filesystem](../actor-os.md), under `/actor/{instanceID}/.durax/values/`, as the value's JSON. `FSList` of the instance's own directory lists them; leave that directory to `SetValue`. edda and shikibu use the same files, so `GetValue` reads the values of their workflows too, and theirs read the values of romancy's.
 
 ## Requests
 
@@ -123,7 +122,7 @@ if req.Data.N < 0 {
 
 The caller receives a `*romancy.RequestRejectedError`; `errors.Is(err, romancy.ErrRequestRejected)` is true. If the request data does not decode into the workflow's `T`, Romancy rejects it with the decode error and the workflow continues with the next request.
 
-A workflow that serves requests in a loop records every request and answer in its history, so it should `Recur` from time to time ([`GetHistoryStats`](/docs/core-features/recur) tells it when). Requests sent while it recurs wait on its direct channel and reach the next iteration's `ReceiveRequest`.
+A workflow that serves requests in a loop records every request and answer in its history, so it should `Recur` from time to time ([`GetHistoryStats`](recur.md) tells it when). Requests sent while it recurs wait on its direct channel and reach the next iteration's `ReceiveRequest`.
 
 An answer committed by the caller's own process wakes `Request` at once. An answer committed by another worker is seen at the caller's next read of the reply channel, within a quarter of a second.
 
@@ -149,6 +148,6 @@ Requests are built on framework channels named `durax.request.{name}` and `durax
 
 ## See Also
 
-- **[Channels](/docs/core-features/channels)**: Publish/subscribe and direct messages
-- **[Event Waiting](/docs/core-features/events/wait-event)**: Wait for external CloudEvents
-- **[Recur Pattern](/docs/core-features/recur)**: Bounding workflow history
+- **[Channels](channels.md)**: Publish/subscribe and direct messages
+- **[Event Waiting](events/wait-event.md)**: Wait for external CloudEvents
+- **[Recur Pattern](recur.md)**: Bounding workflow history

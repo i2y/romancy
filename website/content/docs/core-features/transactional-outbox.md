@@ -1,6 +1,5 @@
 ---
 title: "Transactional Outbox"
-weight: 6
 ---
 
 Romancy provides built-in support for the **Transactional Outbox Pattern**, ensuring that events are published reliably and atomically with workflow execution.
@@ -1080,6 +1079,6 @@ When using `ctx.Session()` to access Romancy's managed session for custom databa
 
 ## See Also
 
-- **[Saga Pattern](/docs/core-features/saga-compensation)**: Combine with compensation
-- **[CloudEvents HTTP Binding](/docs/core-features/events/cloudevents-http-binding)**: CloudEvents specification compliance
-- **[Lifecycle Hooks](/docs/core-features/hooks)**: Monitor outbox events with lifecycle hooks
+- **[Saga Pattern](saga-compensation.md)**: Combine with compensation
+- **[CloudEvents HTTP Binding](events/cloudevents-http-binding.md)**: CloudEvents specification compliance
+- **[Lifecycle Hooks](hooks.md)**: Monitor outbox events with lifecycle hooks

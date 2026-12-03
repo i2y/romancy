@@ -1,6 +1,5 @@
 ---
 title: "Installation"
-weight: 1
 ---
 
 This guide will help you install Romancy and set up your development environment.
@@ -180,7 +179,7 @@ app := romancy.NewApp(
 **PostgreSQL Features:**
 
 - Row-level locking for concurrent access
-- [LISTEN/NOTIFY](/docs/core-features/events/postgres-notify) for real-time event delivery (recommended for low latency)
+- [LISTEN/NOTIFY](../core-features/events/postgres-notify.md) for real-time event delivery (recommended for low latency)
 - Supports multi-worker deployments
 
 ### MySQL 8.0+
@@ -251,10 +250,10 @@ brew install dbmate  # macOS
 dbmate --url "sqlite:workflow.db" --migrations-dir schema/db/migrations/sqlite up
 ```
 
-For more details, see the [Configuration Reference](/docs/getting-started/configuration#database-migrations).
+For more details, see the [Configuration Reference](configuration.md#database-migrations).
 
 ## Next Steps
 
-- **[Quick Start](/docs/getting-started/quick-start)**: Build your first workflow in 5 minutes
-- **[Core Concepts](/docs/getting-started/concepts)**: Learn about workflows, activities, and durable execution
-- **[Your First Workflow](/docs/getting-started/first-workflow)**: Step-by-step tutorial
+- **[Quick Start](quick-start.md)**: Build your first workflow in 5 minutes
+- **[Core Concepts](concepts.md)**: Learn about workflows, activities, and durable execution
+- **[Your First Workflow](first-workflow.md)**: Step-by-step tutorial

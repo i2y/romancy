@@ -1,6 +1,5 @@
 ---
 title: "Saga Pattern & Compensation"
-weight: 2
 ---
 
 The Saga pattern is a core feature of Romancy that enables distributed transaction management across multiple services and activities. It provides automatic compensation (rollback) when workflows fail, ensuring data consistency without requiring traditional database transactions.
@@ -619,7 +618,7 @@ var criticalActivity = romancy.DefineActivity("critical_activity",
 
 ## Related Topics
 
-- [Workflows and Activities](/docs/core-features/workflows-activities) - Learn about basic workflow concepts
-- [Durable Execution](/docs/core-features/durable-execution/replay) - Understand replay and recovery
-- [Transactional Outbox](/docs/core-features/transactional-outbox) - Ensure message delivery consistency
-- [Examples: Saga Pattern](/docs/examples/saga) - See practical examples
+- [Workflows and Activities](workflows-activities.md) - Learn about basic workflow concepts
+- [Durable Execution](durable-execution/replay.md) - Understand replay and recovery
+- [Transactional Outbox](transactional-outbox.md) - Ensure message delivery consistency
+- [Examples: Saga Pattern](../examples/saga.md) - See practical examples

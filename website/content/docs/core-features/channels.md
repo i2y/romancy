@@ -1,6 +1,5 @@
 ---
 title: "Channels"
-weight: 3
 ---
 
 Romancy provides a powerful channel-based message passing system for communication between workflows. This enables patterns like pub/sub, work queues, and direct messaging between workflow instances.
@@ -534,10 +533,10 @@ Errors include:
 
 No message is stored for these errors.
 
-When the outside caller needs an answer rather than only delivering a message, use `Request` and the workflow's `ReceiveRequest` loop; see **[Requests & Values](/docs/core-features/requests-and-values)**.
+When the outside caller needs an answer rather than only delivering a message, use `Request` and the workflow's `ReceiveRequest` loop; see **[Requests & Values](requests-and-values.md)**.
 
 ## See Also
 
-- **[Event Waiting](/docs/core-features/events/wait-event)**: Wait for external CloudEvents
-- **[Workflows & Activities](/docs/core-features/workflows-activities)**: Core workflow concepts
-- **[Transactional Outbox](/docs/core-features/transactional-outbox)**: Reliable event publishing
+- **[Event Waiting](events/wait-event.md)**: Wait for external CloudEvents
+- **[Workflows & Activities](workflows-activities.md)**: Core workflow concepts
+- **[Transactional Outbox](transactional-outbox.md)**: Reliable event publishing

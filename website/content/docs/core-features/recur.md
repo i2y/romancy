@@ -1,6 +1,5 @@
 ---
 title: "Recur Pattern"
-weight: 4
 ---
 
 Romancy provides an Erlang-style tail recursion pattern called `Recur` for long-running workflows. This pattern prevents unbounded history growth by archiving old history and continuing with fresh state.
@@ -145,9 +144,8 @@ Romancy recurs **in place**: the instance ID stays the same across iterations. C
 
 Earlier iterations remain queryable in `workflow_history_archive` (see [Archived History](#archived-history)).
 
-{{< callout type="info" >}}
-Edda (Python) and Shikibu (Ruby) also recur in place since their 2026-11-27 releases. Their earlier versions recurred onto a new instance linked to the old one by `continued_from`; `WorkflowInstance.ContinuedFrom` is set only on instances created that way.
-{{< /callout >}}
+!!! info
+    Edda (Python) and Shikibu (Ruby) also recur in place since their 2026-11-27 releases. Their earlier versions recurred onto a new instance linked to the old one by `continued_from`; `WorkflowInstance.ContinuedFrom` is set only on instances created that way.
 
 ## Use Cases
 
@@ -356,6 +354,6 @@ ORDER BY id;
 
 ## See Also
 
-- **[Deterministic Replay](/docs/core-features/durable-execution/replay)**: How workflow history works
-- **[Channels](/docs/core-features/channels)**: Message passing between workflows
-- **[Workflows & Activities](/docs/core-features/workflows-activities)**: Core concepts
+- **[Deterministic Replay](durable-execution/replay.md)**: How workflow history works
+- **[Channels](channels.md)**: Message passing between workflows
+- **[Workflows & Activities](workflows-activities.md)**: Core concepts

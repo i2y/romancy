@@ -53,13 +53,9 @@ coverage.xml
 # SQLite temporary directories
 sqlite:/
 
-# Hugo output
-website/public/
-website/resources/
-website/.hugo_build.lock
-
-# MkDocs (legacy)
-site/
+# Documentation build output (Zensical)
+website/site/
+website/.cache/
 
 # Local documentation (personal/development notes)
 local-docs/
