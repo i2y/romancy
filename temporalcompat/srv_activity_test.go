@@ -1417,7 +1417,9 @@ func TestSrvActivityActivityTaskCompleteForceCompletion(t *testing.T) {
 		description, err := s.SdkClient().DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID()) //nolint:staticcheck // as the server test
 		require.NoError(t, err)
 		require.Equal(t, 1, len(description.PendingActivities))
-		require.Equal(t, "mock error of an activity", description.PendingActivities[0].LastFailure.Message)
+		// The first attempt's failure may not be recorded yet: GetLastFailure
+		// is nil then, and the check retries instead of panicking.
+		require.Equal(t, "mock error of an activity", description.PendingActivities[0].GetLastFailure().GetMessage())
 	},
 		10*time.Second,
 		500*time.Millisecond)
@@ -1451,7 +1453,9 @@ func TestSrvActivityActivityTaskCompleteRejectCompletion(t *testing.T) {
 		description, err := s.SdkClient().DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID()) //nolint:staticcheck // as the server test
 		require.NoError(t, err)
 		require.Equal(t, 1, len(description.PendingActivities))
-		require.Equal(t, "mock error of an activity", description.PendingActivities[0].LastFailure.Message)
+		// The first attempt's failure may not be recorded yet: GetLastFailure
+		// is nil then, and the check retries instead of panicking.
+		require.Equal(t, "mock error of an activity", description.PendingActivities[0].GetLastFailure().GetMessage())
 	},
 		10*time.Second,
 		500*time.Millisecond)
