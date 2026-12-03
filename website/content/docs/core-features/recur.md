@@ -145,7 +145,7 @@ Romancy recurs **in place**: the instance ID stays the same across iterations. C
 Earlier iterations remain queryable in `workflow_history_archive` (see [Archived History](#archived-history)).
 
 !!! info
-    Edda (Python) and Shikibu (Ruby) also recur in place since their 2026-11-27 releases. Their earlier versions recurred onto a new instance linked to the old one by `continued_from`; `WorkflowInstance.ContinuedFrom` is set only on instances created that way.
+    Edda (Python) has recurred in place since v0.17.0, and Shikibu (Ruby) since v0.4.0 (both 2026-11-27). Their earlier versions recurred onto a new instance that pointed back to the old one through the `continued_from` column. Romancy does not read that column, so `WorkflowInstance.ContinuedFrom` is always empty, even for those instances.
 
 ## Use Cases
 
