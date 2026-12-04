@@ -2,6 +2,8 @@ package romancy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,48 @@ type Activity[I, O any] struct {
 	timeout        time.Duration
 	compensationFn func(ctx context.Context, input I) error
 	transactional  bool // Wrap execution in a transaction (default: true)
+}
+
+// ActivityInfo describes the activity call whose body, or compensation, is running.
+type ActivityInfo struct {
+	InstanceID     string
+	WorkflowName   string
+	ActivityID     string // the call's ID, e.g. "charge:1"; in a compensation, the ID of the call it compensates
+	Attempt        int    // 1-based attempt of the body in this execution; counts from 1 again when the call runs again after its run was lost; 1 in a compensation
+	Compensation   bool   // true while a compensation runs
+	IdempotencyKey string
+}
+
+// GetActivityInfo answers the info of the activity call running on ctx, and false outside activity bodies and compensations.
+func GetActivityInfo(ctx context.Context) (ActivityInfo, bool) {
+	wfCtx := GetWorkflowContext(ctx)
+	if wfCtx == nil || !wfCtx.hasActivityInfo {
+		return ActivityInfo{}, false
+	}
+	return wfCtx.activityInfo, true
+}
+
+// activityIdempotencyKey identifies one activity call across the times it
+// can run again: retries of one execution, and a later execution after the
+// run was lost. The Recur iteration marker keeps the reused activity IDs of
+// two iterations apart.
+func activityIdempotencyKey(instanceID string, iterationMarker int64, activityID string) string {
+	return hashIdempotencyKey("romancy.activity.v1", instanceID, iterationMarker, activityID)
+}
+
+// compensationIdempotencyKey identifies one compensation entry across the
+// times its body can run again. Its row ID is stable because compensations
+// are not reinserted for a retry.
+func compensationIdempotencyKey(instanceID string, compensationRowID int64) string {
+	return hashIdempotencyKey("romancy.compensation.v1", instanceID, compensationRowID)
+}
+
+// hashIdempotencyKey hashes the exact JSON array of its parts. Every part is
+// a string or an integer, so marshaling cannot fail.
+func hashIdempotencyKey(parts ...any) string {
+	payload, _ := json.Marshal(parts)
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // ActivityOption configures an activity.
@@ -219,8 +263,10 @@ func (a *Activity[I, O]) executeInTransaction(
 	input I,
 	activityID string,
 ) (O, error) {
+	attemptNumber := 0
 	result, err := a.executeWithRetry(ctx, activityID, func() (O, error) {
-		return a.attemptInTransaction(ctx, input, activityID)
+		attemptNumber++
+		return a.attemptInTransaction(ctx, input, activityID, attemptNumber)
 	})
 	if err == nil {
 		return result, nil
@@ -264,9 +310,10 @@ func (a *Activity[I, O]) attemptInTransaction(
 	ctx *WorkflowContext,
 	input I,
 	activityID string,
+	attempt int,
 ) (O, error) {
 	for restarts := 0; ; restarts++ {
-		result, err := a.attemptInTransactionOnce(ctx, input, activityID)
+		result, err := a.attemptInTransactionOnce(ctx, input, activityID, attempt)
 		if err == nil || restarts >= maxConflictRestarts || !storage.IsWriteConflict(err) {
 			return result, err
 		}
@@ -286,6 +333,7 @@ func (a *Activity[I, O]) attemptInTransactionOnce(
 	ctx *WorkflowContext,
 	input I,
 	activityID string,
+	attempt int,
 ) (O, error) {
 	var zero O
 
@@ -297,7 +345,7 @@ func (a *Activity[I, O]) attemptInTransactionOnce(
 	// The body reaches the transaction through this context.
 	txWorkflowCtx := ctx.WithContext(txCtx)
 
-	result, bodyErr := a.runBody(txWorkflowCtx, input)
+	result, bodyErr := a.runBody(txWorkflowCtx, input, activityBodyCall{activityID: activityID, attempt: attempt})
 	// A statement the kernel ran for the body lost a write conflict, which
 	// ended the transaction (storage.EndOnConflict), whether or not the body
 	// returned the error: the attempt runs again in a new transaction.
@@ -339,8 +387,10 @@ func (a *Activity[I, O]) executeWithoutTransaction(
 	activityID string,
 ) (O, error) {
 	// Execute the activity
+	attemptNumber := 0
 	result, err := a.executeWithRetry(ctx, activityID, func() (O, error) {
-		return a.runBody(ctx, input)
+		attemptNumber++
+		return a.runBody(ctx, input, activityBodyCall{activityID: activityID, attempt: attemptNumber})
 	})
 	if err != nil {
 		var zero O
@@ -385,10 +435,17 @@ func (a *Activity[I, O]) registerCompensation(ctx *WorkflowContext, activityID s
 	return ctx.Storage().AddCompensation(ctx.Context(), entry)
 }
 
+// activityBodyCall is the identity runBody puts on one invocation of an
+// activity body, for GetActivityInfo.
+type activityBodyCall struct {
+	activityID string
+	attempt    int
+}
+
 // runBody runs the activity function once, under the activity's timeout. The
 // function reaches ctx (and through it any transaction) with
 // GetWorkflowContext.
-func (a *Activity[I, O]) runBody(ctx *WorkflowContext, input I) (O, error) {
+func (a *Activity[I, O]) runBody(ctx *WorkflowContext, input I, call activityBodyCall) (O, error) {
 	execCtx := ctx.Context()
 	if a.timeout > 0 {
 		var cancel context.CancelFunc
@@ -401,6 +458,14 @@ func (a *Activity[I, O]) runBody(ctx *WorkflowContext, input I) (O, error) {
 	// deadline, so primitives and nested activities in the body see it too.
 	bodyCtx := ctx.WithContext(execCtx)
 	bodyCtx.inActivity = true
+	bodyCtx.activityInfo = ActivityInfo{
+		InstanceID:     ctx.InstanceID(),
+		WorkflowName:   ctx.WorkflowName(),
+		ActivityID:     call.activityID,
+		Attempt:        call.attempt,
+		IdempotencyKey: activityIdempotencyKey(ctx.InstanceID(), ctx.iterationMarker, call.activityID),
+	}
+	bodyCtx.hasActivityInfo = true
 	execCtx = ContextWithWorkflowContext(execCtx, bodyCtx)
 	return a.fn(execCtx, input)
 }

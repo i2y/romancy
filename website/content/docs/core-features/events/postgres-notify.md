@@ -47,17 +47,17 @@ Romancy uses four PostgreSQL notification channels:
 
 | Channel | Event | Purpose |
 |---------|-------|---------|
-| `romancy_workflow_resumable` | Workflow ready to resume | Message delivered, lock released |
-| `romancy_timer_expired` | Timer registered | New timer subscription created |
-| `romancy_channel_message` | Message published | New message on a channel |
-| `romancy_outbox_pending` | Outbox event added | Event ready to be relayed |
+| `workflow_resumable` | Workflow ready to resume | Message delivered, lock released |
+| `workflow_timer_expired` | Timer registered | New timer subscription created |
+| `workflow_channel_message` | Message published | New message on a channel |
+| `workflow_outbox_pending` | Outbox event added | Event ready to be relayed |
 
 ### Notification Flow
 
 1. **Event occurs** - A storage operation triggers a state change
 2. **pg_notify called** - Storage layer sends notification with JSON payload
 3. **Listener receives** - Background listener processes the notification
-4. **Immediate action** - Handler triggers workflow resumption or message delivery
+4. **Immediate action** - Handler wakes the workflow claim loop or triggers message delivery
 
 ```
 Storage Operation     PostgreSQL        Romancy Worker
@@ -110,6 +110,10 @@ Storage Operation     PostgreSQL        Romancy Worker
   "event_id": "evt_123"
 }
 ```
+
+## Shutdown Handoff
+
+When a worker shuts down, it cancels the workflow runs still in progress and each run hands its instance lock back. On PostgreSQL, a run that leaves its instance `running` and unlocked also sends a `workflow_resumable` notification for that instance. The notification wakes the claim loop on the other workers, so one of them claims and resumes the instance at once instead of waiting for an idle poll that may have backed off. The claiming worker is chosen by the normal resumption claim, including its workflow registration and source-version filters.
 
 ## Fallback Behavior
 

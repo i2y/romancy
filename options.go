@@ -31,15 +31,16 @@ type appConfig struct {
 	notifyReconnectDelay time.Duration // Delay before reconnecting after connection failure
 
 	// Background task intervals
-	staleLockInterval          time.Duration
-	staleLockTimeout           time.Duration
-	timerCheckInterval         time.Duration
-	eventTimeoutInterval       time.Duration
-	messageCheckInterval       time.Duration
-	recurCheckInterval         time.Duration
-	channelCleanupInterval     time.Duration
-	channelMessageRetention    time.Duration
-	workflowResumptionInterval time.Duration
+	staleLockInterval             time.Duration
+	staleLockTimeout              time.Duration
+	timerCheckInterval            time.Duration
+	eventTimeoutInterval          time.Duration
+	messageCheckInterval          time.Duration
+	recurCheckInterval            time.Duration
+	channelCleanupInterval        time.Duration
+	channelMessageRetention       time.Duration
+	workflowResumptionInterval    time.Duration
+	maxWorkflowResumptionInterval time.Duration
 
 	// Concurrency control
 	maxConcurrentResumptions int
@@ -305,6 +306,20 @@ func WithChannelMessageRetention(d time.Duration) Option {
 func WithWorkflowResumptionInterval(d time.Duration) Option {
 	return func(c *appConfig) {
 		c.workflowResumptionInterval = d
+	}
+}
+
+// WithMaxWorkflowResumptionInterval sets the ceiling of the resumption
+// loop's idle wait. While claims come back empty, the wait doubles from the
+// base interval (WithWorkflowResumptionInterval) up to this ceiling, plus up
+// to 30% jitter. The ceiling also bounds how long an idle worker can take to
+// pick up an instance whose lease expired after another worker crashed. A
+// value below the base interval means the base. When unset or not positive,
+// the ceiling is min(32 times the base interval, 60 seconds), the behavior
+// from before this option existed.
+func WithMaxWorkflowResumptionInterval(d time.Duration) Option {
+	return func(c *appConfig) {
+		c.maxWorkflowResumptionInterval = d
 	}
 }
 

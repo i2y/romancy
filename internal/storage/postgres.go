@@ -97,6 +97,21 @@ func (s *PostgresStorage) sendNotify(ctx context.Context, channel notify.NotifyC
 	}
 }
 
+// NotifyWorkflowResumable tells listeners that an instance is running and
+// unlocked. Like the other notifications it is sent only when LISTEN/NOTIFY
+// is enabled, and a failure is logged rather than returned: the resumption
+// poll remains the backstop.
+func (s *PostgresStorage) NotifyWorkflowResumable(ctx context.Context, instanceID, workflowName string) {
+	payload, err := json.Marshal(map[string]string{
+		"instance_id":   instanceID,
+		"workflow_name": workflowName,
+	})
+	if err != nil {
+		return
+	}
+	s.sendNotify(ctx, notify.ChannelWorkflowResumable, string(payload))
+}
+
 // getConn returns the appropriate database handle based on context.
 func (s *PostgresStorage) getConn(ctx context.Context) Executor {
 	if state, ok := ctx.Value(txKey{}).(*txState); ok {

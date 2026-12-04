@@ -216,6 +216,39 @@ To get two steps that are recorded and retried separately, call both activities 
 
 Before v0.7.3 the nested call took an ID from the workflow's counter and committed in a transaction of its own. A replay does not run the outer activity's body, so the IDs of later calls shifted, and a later call of the same activity from the workflow could receive the nested call's result. History that already holds such a record keeps it.
 
+## Activity Idempotency Keys
+
+An activity call can run its body more than once even though Romancy records its result only once. The retry policy can run it again after an error, and another run can execute it again when the first run was lost to a crash or shutdown before recording the result. Database writes in a transactional activity roll back with the failed attempt, but side effects in an external service do not. For a service that deduplicates requests, send the call's idempotency key with those requests.
+
+`GetActivityInfo` describes the activity call whose body is running:
+
+```go
+var chargeCustomer = romancy.DefineActivity("charge_customer",
+	func(ctx context.Context, input ChargeInput) (ChargeResult, error) {
+		info, _ := romancy.GetActivityInfo(ctx)
+
+		body, err := json.Marshal(input)
+		if err != nil {
+			return ChargeResult{}, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, chargeURL, bytes.NewReader(body))
+		if err != nil {
+			return ChargeResult{}, err
+		}
+		req.Header.Set("Idempotency-Key", info.IdempotencyKey)
+		// Send the request and decode the response...
+		return ChargeResult{}, nil
+	},
+	romancy.WithTransactional[ChargeInput, ChargeResult](false),
+)
+```
+
+`IdempotencyKey` is a lowercase hexadecimal SHA-256 value. For one activity call it stays the same on every retry of the same execution, and also when the call runs again after its run was lost. It differs between two instances, between two calls in one instance, and between iterations of `Recur` (activity IDs restart in each iteration). `Attempt` is the 1-based attempt number of the current execution; it is useful for logging, but it is not part of the key.
+
+An activity called inside another activity's body is part of the outer call, so it sees the outer call's `ActivityInfo` and key. If one body makes several external calls, derive a distinct key for each request, for example `info.IdempotencyKey+"/charge"` and `info.IdempotencyKey+"/receipt"`, and use each derivation consistently for the same request.
+
+A compensation has `Compensation` set to true, `Attempt` set to 1, and the `ActivityID` of the call it compensates. Its key is derived from the compensation row rather than the activity call, so it differs from the activity's key while remaining stable if the compensation itself runs again.
+
 ## Retry Policies
 
 Activities automatically retry on failure with exponential backoff. This provides resilience against transient failures like network timeouts or temporary service unavailability.

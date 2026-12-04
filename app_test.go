@@ -148,7 +148,7 @@ func TestHandlerIntegrationWithServeMux(t *testing.T) {
 	})
 }
 
-func TestCalculateBackoff(t *testing.T) {
+func TestWorkflowResumptionBackoffWithCeiling(t *testing.T) {
 	base := 1 * time.Second
 	maxBackoff := 30 * time.Second
 
@@ -163,22 +163,22 @@ func TestCalculateBackoff(t *testing.T) {
 		{"3 consecutive empty returns 8x base", 3, 8 * time.Second},
 		{"4 consecutive empty returns 16x base", 4, 16 * time.Second},
 		{"5 consecutive empty returns 32x base (capped)", 5, 30 * time.Second},
-		{"10 consecutive empty returns max (exponent capped at 5)", 10, 30 * time.Second},
+		{"10 consecutive empty returns max", 10, 30 * time.Second},
 		{"100 consecutive empty returns max", 100, 30 * time.Second},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := calculateBackoff(base, tt.consecutiveEmpty, maxBackoff)
+			result := workflowResumptionBackoff(base, maxBackoff, tt.consecutiveEmpty)
 			if result != tt.expected {
-				t.Errorf("calculateBackoff(%v, %d, %v) = %v, want %v",
-					base, tt.consecutiveEmpty, maxBackoff, result, tt.expected)
+				t.Errorf("workflowResumptionBackoff(%v, %v, %d) = %v, want %v",
+					base, maxBackoff, tt.consecutiveEmpty, result, tt.expected)
 			}
 		})
 	}
 }
 
-func TestCalculateBackoff_DifferentBase(t *testing.T) {
+func TestWorkflowResumptionBackoffWithCeiling_DifferentBase(t *testing.T) {
 	// Test with different base intervals
 	tests := []struct {
 		name             string
@@ -195,10 +195,10 @@ func TestCalculateBackoff_DifferentBase(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := calculateBackoff(tt.base, tt.consecutiveEmpty, tt.maxBackoff)
+			result := workflowResumptionBackoff(tt.base, tt.maxBackoff, tt.consecutiveEmpty)
 			if result != tt.expected {
-				t.Errorf("calculateBackoff(%v, %d, %v) = %v, want %v",
-					tt.base, tt.consecutiveEmpty, tt.maxBackoff, result, tt.expected)
+				t.Errorf("workflowResumptionBackoff(%v, %v, %d) = %v, want %v",
+					tt.base, tt.maxBackoff, tt.consecutiveEmpty, result, tt.expected)
 			}
 		})
 	}

@@ -254,6 +254,7 @@ app := romancy.NewApp(
 | `WithChannelCleanupInterval(d)` | Channel message cleanup | `5m` (300s) |
 | `WithChannelMessageRetention(d)` | Message retention period | `24h` |
 | `WithWorkflowResumptionInterval(d)` | Workflow resumption frequency; also how long the instance of an aborted run waits before any worker claims it again | `1s` |
+| `WithMaxWorkflowResumptionInterval(d)` | Ceiling of the resumption loop's idle backoff before jitter: while claims are empty, the wait doubles from the base interval up to `d` (a value below the base means the base), then up to 30% jitter is added. It also bounds how long an idle worker can take to pick up an instance whose lease expired after another worker crashed | unset: `min(32 × base, 60s)` |
 
 The timer, message-timeout and recur intervals are backstops, not the usual delay of a wait:
 

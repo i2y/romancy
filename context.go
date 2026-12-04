@@ -81,6 +81,16 @@ type WorkflowContext struct {
 	// activity.
 	inActivity bool
 
+	// iterationMarker is the history row ID of the recur record that opened
+	// this iteration, and zero in the first one. It is immutable for a run,
+	// so copies may share it without a lock.
+	iterationMarker int64
+
+	// activityInfo describes the body this copy belongs to. It is written
+	// before the body starts and then copied read-only, so it needs no lock.
+	activityInfo    ActivityInfo
+	hasActivityInfo bool
+
 	// Reference to the replay execution context (when using replay engine)
 	execCtx *replay.ExecutionContext
 
@@ -124,14 +134,15 @@ func NewWorkflowContext(
 func NewWorkflowContextFromExecution(execCtx *replay.ExecutionContext) *WorkflowContext {
 	ctx, cancel := context.WithCancel(execCtx.Context())
 	wfCtx := &WorkflowContext{
-		ctx:            ctx,
-		cancel:         cancel,
-		instanceID:     execCtx.InstanceID(),
-		isReplaying:    execCtx.IsReplaying(),
-		activityCounts: make(map[string]int),
-		usedIDs:        make(map[string]struct{}),
-		mu:             new(sync.Mutex),
-		execCtx:        execCtx,
+		ctx:             ctx,
+		cancel:          cancel,
+		instanceID:      execCtx.InstanceID(),
+		isReplaying:     execCtx.IsReplaying(),
+		activityCounts:  make(map[string]int),
+		usedIDs:         make(map[string]struct{}),
+		mu:              new(sync.Mutex),
+		execCtx:         execCtx,
+		iterationMarker: execCtx.IterationMarker(),
 		// Made here so that every copy of the context shares it
 		directSubscriptions: make(map[string]bool),
 	}
@@ -177,6 +188,9 @@ func (c *WorkflowContext) WithContext(ctx context.Context) *WorkflowContext {
 		usedIDs:             c.usedIDs,
 		mu:                  c.mu,
 		inActivity:          c.inActivity,
+		iterationMarker:     c.iterationMarker,
+		activityInfo:        c.activityInfo,
+		hasActivityInfo:     c.hasActivityInfo,
 		execCtx:             c.execCtx,
 		app:                 c.app,
 		directSubscriptions: c.directSubscriptions,

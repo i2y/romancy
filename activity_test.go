@@ -259,7 +259,7 @@ func TestActivity_executeWithRetry_SuccessOnFirstTry(t *testing.T) {
 	wfCtx := NewWorkflowContext(ctx, "inst-1", "worker-1", "workflow", nil, false)
 
 	result, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.NoError(t, err)
@@ -284,7 +284,7 @@ func TestActivity_executeWithRetry_SuccessAfterRetries(t *testing.T) {
 	wfCtx := NewWorkflowContext(ctx, "inst-1", "worker-1", "workflow", nil, false)
 
 	result, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.NoError(t, err)
@@ -306,7 +306,7 @@ func TestActivity_executeWithRetry_ExhaustedRetries(t *testing.T) {
 	wfCtx := NewWorkflowContext(ctx, "inst-1", "worker-1", "workflow", nil, false)
 
 	result, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.Error(t, err)
@@ -333,7 +333,7 @@ func TestActivity_executeWithRetry_TerminalErrorNoRetry(t *testing.T) {
 	wfCtx := NewWorkflowContext(ctx, "inst-1", "worker-1", "workflow", nil, false)
 
 	result, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.Error(t, err)
@@ -359,7 +359,7 @@ func TestActivity_executeWithRetry_ContextCancellation(t *testing.T) {
 	}()
 
 	_, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.Error(t, err)
@@ -384,7 +384,7 @@ func TestActivity_executeWithRetry_Timeout(t *testing.T) {
 	wfCtx := NewWorkflowContext(ctx, "inst-1", "worker-1", "workflow", nil, false)
 
 	_, err := activity.executeWithRetry(wfCtx, "test:1", func() (string, error) {
-		return activity.runBody(wfCtx, "input")
+		return activity.runBody(wfCtx, "input", activityBodyCall{activityID: "test:1", attempt: 1})
 	})
 
 	require.Error(t, err)

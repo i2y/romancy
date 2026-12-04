@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"math/rand"
 	"net/http"
 	"os"
@@ -423,11 +422,39 @@ func (a *App) initStorage() error {
 // compensationContext gives a compensation body the context an activity body
 // of the instance has: GetWorkflowContext works, and FS and kernel
 // primitives run directly (a compensation runs once, like an activity body,
-// and its outcome is recorded in history).
+// and its outcome is recorded in history). The activity information names
+// the compensated call, while the idempotency key names the compensation row:
+// the row is stable when the compensation runs again.
 func (a *App) compensationContext(ctx context.Context, instanceID string) (compCtx context.Context, done func()) {
-	wfCtx := NewWorkflowContext(ctx, instanceID, a.config.workerID, "", nil, false)
+	return a.compensationContextForEntry(ctx, instanceID, nil)
+}
+
+// compensationContextForEntry adds the compensation entry's identity to the
+// context when the caller knows which row it is executing.
+func (a *App) compensationContextForEntry(ctx context.Context, instanceID string, entry *storage.CompensationEntry) (compCtx context.Context, done func()) {
+	if entry == nil {
+		entry, _ = replay.CompensationEntryFromContext(ctx)
+	}
+	workflowName := ""
+	if a.storage != nil {
+		if instance, err := a.storage.GetInstance(ctx, instanceID); err == nil && instance != nil {
+			workflowName = instance.WorkflowName
+		}
+	}
+	wfCtx := NewWorkflowContext(ctx, instanceID, a.config.workerID, workflowName, nil, false)
 	wfCtx.SetApp(a)
 	wfCtx.inActivity = true
+	if entry != nil {
+		wfCtx.activityInfo = ActivityInfo{
+			InstanceID:     instanceID,
+			WorkflowName:   workflowName,
+			ActivityID:     entry.ActivityID,
+			Attempt:        1,
+			Compensation:   true,
+			IdempotencyKey: compensationIdempotencyKey(instanceID, entry.ID),
+		}
+		wfCtx.hasActivityInfo = true
+	}
 	return wfCtx.Context(), wfCtx.cancel
 }
 
@@ -470,22 +497,13 @@ func (a *App) handleWorkflowResumableNotify(ctx context.Context, channel notify.
 
 	slog.Debug("received workflow resumable notification", "instance_id", n.InstanceID)
 
-	// Signal wake channel for adaptive backoff reset
+	// Signal wake channel for adaptive backoff reset. The claim loop resumes
+	// the instance, so the listener's dispatch neither waits for a resumption
+	// slot nor bypasses the claim's workflow and version filters.
 	select {
 	case a.resumeWakeEvent <- struct{}{}:
 	default: // Non-blocking
 	}
-
-	// Trigger immediate workflow resumption
-	if err := a.resumptionSem.Acquire(ctx, 1); err != nil {
-		return
-	}
-	go func() {
-		defer a.resumptionSem.Release(1)
-		if err := a.resumeWorkflow(ctx, n.InstanceID); err != nil {
-			slog.Debug("error resuming workflow from notify", "instance_id", n.InstanceID, "error", err)
-		}
-	}()
 }
 
 // handleTimerExpiredNotify handles timer expired notifications.
@@ -586,18 +604,44 @@ func addJitter(d time.Duration) time.Duration {
 	return time.Duration(float64(d) * factor)
 }
 
-// calculateBackoff computes exponential backoff with max cap.
-// Used for adaptive polling when no work is available.
-func calculateBackoff(base time.Duration, consecutiveEmpty int, maxBackoff time.Duration) time.Duration {
-	if consecutiveEmpty == 0 {
+// workflowResumptionBackoff is the wait of the resumption loop after
+// consecutiveEmpty empty claims. The first empty claim waits twice the base
+// (count zero is the base, as this loop has always counted), and each further
+// empty claim doubles it up to ceiling. A ceiling that is not positive is
+// the historical one, min(32 times the base, 60 seconds). The doubling never
+// forms a duration past the ceiling, so even the largest count cannot
+// overflow it.
+func workflowResumptionBackoff(base, ceiling time.Duration, consecutiveEmpty int) time.Duration {
+	if base <= 0 {
 		return base
 	}
-	exp := min(consecutiveEmpty, 5) // Cap exponent to prevent overflow
-	backoff := time.Duration(float64(base) * math.Pow(2, float64(exp)))
-	if backoff > maxBackoff {
-		return maxBackoff
+	if consecutiveEmpty <= 0 {
+		return base
 	}
-	return backoff
+	if ceiling <= 0 {
+		ceiling = defaultWorkflowResumptionCeiling(base)
+	} else if ceiling < base {
+		ceiling = base
+	}
+
+	wait := base
+	for doubled := 0; doubled < consecutiveEmpty; doubled++ {
+		if wait >= ceiling || wait > ceiling/2 {
+			return ceiling
+		}
+		wait *= 2
+	}
+	return wait
+}
+
+// defaultWorkflowResumptionCeiling is the historical ceiling of the idle
+// resumption wait, without forming 32 times a large base.
+func defaultWorkflowResumptionCeiling(base time.Duration) time.Duration {
+	const maximum = 60 * time.Second
+	if base >= maximum/32 {
+		return maximum
+	}
+	return base * 32
 }
 
 // addJitterFraction adds random jitter as a fraction of the duration.
@@ -1631,7 +1675,7 @@ func (a *App) executeCompensations(ctx context.Context, instanceID, lockID strin
 		}
 
 		// Execute the compensation
-		compCtx, done := a.compensationContext(ctx, instanceID)
+		compCtx, done := a.compensationContextForEntry(ctx, instanceID, comp)
 		err := executor(compCtx, comp.Args)
 		done()
 		if err != nil {
@@ -2182,6 +2226,14 @@ func (a *App) recheckChannelWait(ctx context.Context, instanceID string, channel
 	}
 }
 
+// workflowResumableNotifier is the small part of PostgreSQL storage the app
+// uses when a cancelled run hands an instance back at shutdown. It is an
+// optional interface so the other storage drivers need no notification
+// method.
+type workflowResumableNotifier interface {
+	NotifyWorkflowResumable(ctx context.Context, instanceID, workflowName string)
+}
+
 // afterRun runs the after-run work of instanceID. A run that ended in a
 // recur is made runnable here rather than by the next leader sweep; a run
 // that suspended with a deadline kicks the leader loop that fires that kind
@@ -2191,10 +2243,15 @@ func (a *App) recheckChannelWait(ctx context.Context, instanceID string, channel
 // watchers waiting on them are woken, and its linked children are
 // cancelled. It answers nothing: a failure is logged and left to the leader
 // sweep, the backstop of a process that stops in the middle of this work.
-// Once shutdown has begun it does nothing — the sweep of another worker is
-// the backstop.
+// Once shutdown has begun none of this work runs — the sweep of another
+// worker is the backstop — except that PostgreSQL workers hear at once about
+// an instance the cancelled run handed back.
 func (a *App) afterRun(ctx context.Context, instanceID string) {
-	if a.storage == nil || (a.ctx != nil && a.ctx.Err() != nil) {
+	if a.storage == nil {
+		return
+	}
+	if a.ctx != nil && a.ctx.Err() != nil {
+		a.notifyHandedBackInstance(ctx, instanceID)
 		return
 	}
 	// The run's context may already be cancelled (the lock was lost, the
@@ -2236,6 +2293,29 @@ func (a *App) afterRun(ctx context.Context, instanceID string) {
 		return
 	}
 	a.cancelLinkedTargets(ctx, links)
+}
+
+// notifyHandedBackInstance tells PostgreSQL workers about an instance whose
+// run ended at shutdown after handing its lock back. Shutdown cancels the
+// run's context before this read, so both the read and the notification use
+// a detached, bounded context; storage is still open because Shutdown waits
+// for the run in a.wg before closing it.
+func (a *App) notifyHandedBackInstance(ctx context.Context, instanceID string) {
+	notifier, ok := a.storage.(workflowResumableNotifier)
+	if !ok {
+		return
+	}
+	ctx, cancel := storage.Detached(ctx)
+	defer cancel()
+	instance, err := a.storage.GetInstance(ctx, instanceID)
+	if err != nil {
+		slog.Debug("error reading handed-back instance", "instance_id", instanceID, "error", err)
+		return
+	}
+	if instance == nil || instance.Status != storage.StatusRunning || instance.LockedBy != "" {
+		return
+	}
+	notifier.NotifyWorkflowResumable(ctx, instance.InstanceID, instance.WorkflowName)
 }
 
 // signalDeadlineLoop leaves a wake for a deadline loop without blocking the
@@ -2708,7 +2788,6 @@ func (a *App) runWorkflowResumption() {
 	defer a.wg.Done()
 
 	consecutiveEmpty := 0
-	const maxBackoff = 60 * time.Second
 
 	for {
 		select {
@@ -2732,7 +2811,7 @@ func (a *App) runWorkflowResumption() {
 		}
 
 		// Calculate adaptive backoff
-		backoff := calculateBackoff(a.config.workflowResumptionInterval, consecutiveEmpty, maxBackoff)
+		backoff := workflowResumptionBackoff(a.config.workflowResumptionInterval, a.config.maxWorkflowResumptionInterval, consecutiveEmpty)
 		waitTime := addJitterFraction(backoff, 0.3)
 
 		// Wait with optional NOTIFY wake

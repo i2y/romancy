@@ -74,6 +74,11 @@ type ExecutionContext struct {
 	historyIndex int
 	isReplaying  bool
 
+	// iterationMarker is the history row ID of the recur record that started
+	// this iteration, and zero in the first one. Activity IDs start again in
+	// each iteration, so the marker is part of the identity of their calls.
+	iterationMarker int64
+
 	// Cached results from replay. cacheMu guards both maps: a workflow may
 	// run activities from several goroutines.
 	cacheMu       sync.RWMutex
@@ -185,6 +190,13 @@ func (ec *ExecutionContext) InstanceID() string {
 // IsReplaying returns true if the workflow is being replayed.
 func (ec *ExecutionContext) IsReplaying() bool {
 	return ec.isReplaying
+}
+
+// IterationMarker returns the history row ID of the recur record that
+// started this iteration, and zero in the first iteration. It is stable for
+// every replay of the same iteration because history row IDs do not change.
+func (ec *ExecutionContext) IterationMarker() int64 {
+	return ec.iterationMarker
 }
 
 // GenerateActivityID generates a unique activity ID for the given activity name.
@@ -427,6 +439,7 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 	cachedErrors := make(map[string]error)
 	patchHistory := NewPatchHistory()
 	historyCount := 0
+	var iterationMarker int64
 
 	for {
 		event, ok := iter.Next()
@@ -434,6 +447,9 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 			break
 		}
 		historyCount++
+		if iterationMarker == 0 && event.ActivityID == "recur" && event.EventType == storage.HistoryActivityCompleted {
+			iterationMarker = event.ID
+		}
 
 		switch event.EventType {
 		case storage.HistoryActivityCompleted, storage.HistoryChannelMessageReceived:
@@ -500,6 +516,7 @@ func (e *Engine) executeWorkflow(ctx context.Context, instanceID, workflowName s
 		history:         nil, // History is processed via iterator, not stored
 		historyIndex:    0,
 		isReplaying:     isReplaying,
+		iterationMarker: iterationMarker,
 		cachedResults:   cachedResults,
 		cachedErrors:    cachedErrors,
 		patches:         NewPatchDecider(patchHistory),
@@ -904,6 +921,19 @@ func (e *Engine) SetLockLease(d time.Duration) {
 	}
 }
 
+// compensationEntryContextKey carries the compensation entry whose body the
+// engine is invoking. The runner signature predates the activity information
+// API, so the entry travels on the context instead of changing that type.
+type compensationEntryContextKey struct{}
+
+// CompensationEntryFromContext returns the compensation entry whose body is
+// being invoked. It is internal to romancy: storage rows are not part of the
+// public compensation-runner contract.
+func CompensationEntryFromContext(ctx context.Context) (*storage.CompensationEntry, bool) {
+	entry, ok := ctx.Value(compensationEntryContextKey{}).(*storage.CompensationEntry)
+	return entry, ok
+}
+
 // CompensationRunner is a function that executes a compensation.
 // It receives the compensated instance, the function name and the
 // JSON-encoded argument.
@@ -975,7 +1005,7 @@ func (e *Engine) executeCompensations(ctx context.Context, instanceID, lockID st
 			continue
 		}
 
-		execErr := e.compensationRunner(ctx, instanceID, entry.ActivityName, entry.Args)
+		execErr := e.compensationRunner(context.WithValue(ctx, compensationEntryContextKey{}, entry), instanceID, entry.ActivityName, entry.Args)
 		if execErr != nil {
 			// Record failure in history
 			_ = e.recordCompensationResult(ctx, instanceID, lockID, entry, false, execErr.Error())
