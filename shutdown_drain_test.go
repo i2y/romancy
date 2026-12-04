@@ -434,3 +434,23 @@ func TestShutdownDrainRestartsARecurredInstanceAtOnce(t *testing.T) {
 	store := openShutdownDrainTestStorage(t, dbPath)
 	requireRunningUnlocked(t, store, instanceID)
 }
+
+// An App started again after Shutdown runs workflows, and shuts down again.
+func TestAppStartedAgainAfterShutdownRunsWorkflows(t *testing.T) {
+	app, _ := newShutdownDrainTestApp(t, WithShutdownTimeout(5*time.Second))
+	workflow := DefineWorkflow("restart_after_shutdown", func(ctx *WorkflowContext, n int) (int, error) {
+		return n + 1, nil
+	})
+	RegisterWorkflow(app, workflow)
+
+	for round := 1; round <= 2; round++ {
+		require.NoError(t, app.Start(context.Background()), "start %d", round)
+		instanceID, err := StartWorkflow(context.Background(), app, workflow, round)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			instance, err := app.GetInstance(context.Background(), instanceID)
+			return err == nil && instance != nil && instance.Status == storage.StatusCompleted
+		}, 5*time.Second, 10*time.Millisecond, "the workflow of round %d did not complete", round)
+		require.NoError(t, app.Shutdown(context.Background()), "shutdown %d", round)
+	}
+}

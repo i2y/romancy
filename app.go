@@ -168,6 +168,12 @@ func (a *App) Start(ctx context.Context) error {
 		return fmt.Errorf("app already running")
 	}
 
+	// An App started again after Shutdown admits runs again, and its next
+	// Shutdown closes a new channel. Runs still going from the earlier Start
+	// keep the channel they were admitted with.
+	a.stopping.Store(false)
+	a.stopRequested = make(chan struct{})
+
 	// Create the sibling contexts of the runs and the accepted-event work:
 	// cancelling the runs at shutdown must not cancel work an event already
 	// accepted.
@@ -1378,7 +1384,9 @@ func (a *App) isStopping() bool {
 type engineRunKey struct{}
 
 type engineRun struct {
-	app  *App
+	app *App
+	// stop is the stopRequested of the Start the run was admitted under.
+	stop <-chan struct{}
 	once sync.Once
 }
 
@@ -1397,10 +1405,18 @@ func (a *App) beginEngineRun(ctx context.Context) (context.Context, *engineRun, 
 		return ctx, nil, false
 	}
 	a.activeRuns.Add(1)
+	stop := a.stopRequested
 	a.mu.Unlock()
 
-	run := &engineRun{app: a}
+	run := &engineRun{app: a, stop: stop}
 	return context.WithValue(ctx, engineRunKey{}, run), run, true
+}
+
+// currentStopRequested returns the stopRequested of the current Start.
+func (a *App) currentStopRequested() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stopRequested
 }
 
 func (a *App) releaseRunLock(ctx context.Context, instanceID, lockID string) {

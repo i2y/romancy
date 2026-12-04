@@ -61,7 +61,10 @@ func StopRequested(ctx context.Context) <-chan struct{} {
 	if wfCtx == nil || wfCtx.app == nil {
 		return nil
 	}
-	return wfCtx.app.stopRequested
+	if run, ok := ctx.Value(engineRunKey{}).(*engineRun); ok && run.app == wfCtx.app {
+		return run.stop
+	}
+	return wfCtx.app.currentStopRequested()
 }
 
 // WorkflowContext provides context for workflow execution.
