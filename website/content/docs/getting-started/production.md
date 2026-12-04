@@ -72,7 +72,7 @@ After a graceful shutdown, the instances are unlocked at once:
 
 After a crash, a kill or an out-of-memory exit, the locks stay until their lease runs out. The lease is `WithStaleLockTimeout`, 5 minutes by default, and a running worker renews it every fifth of that time. A shorter lease hands the instances over sooner, but it means more renewals, and a worker that stops for longer than the lease (a long GC pause, a paused VM) loses its instances to another worker. The stopped worker's database writes are then rejected, but the effects of its activities outside the database can happen twice.
 
-A restarted process is a new lock holder even when it has the same worker ID, so it waits for the old leases like any other worker.
+A restarted process is a new lock holder even when it has the same worker ID, so it waits for the old leases like any other worker. With [`WithExclusiveWorkerID`](configuration.md#withexclusiveworkeridid), a process restarted with the same ID takes the old process's locks back as soon as it starts. Use it only with an ID that one process holds at a time, such as a Kubernetes pod name or a Fly Machine ID.
 
 ## Side effects happen at least once
 

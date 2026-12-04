@@ -16,8 +16,9 @@ type appConfig struct {
 	databaseURL string
 
 	// Service identity
-	serviceName string
-	workerID    string
+	serviceName     string
+	workerID        string
+	exclusiveWorker bool
 
 	// Features
 	outboxEnabled     bool
@@ -180,6 +181,21 @@ func WithServiceName(name string) Option {
 func WithWorkerID(id string) Option {
 	return func(c *appConfig) {
 		c.workerID = id
+		c.exclusiveWorker = false
+	}
+}
+
+// WithExclusiveWorkerID sets the worker ID and promises that at most one
+// running App uses it at a time. At Start, before any background task, the
+// App releases the locks still held under this ID, which only an earlier
+// process can have left: the instance locks of Go workflow instances and the
+// leader lock. They are not left to wait for their leases. Start returns an
+// error if the ID is empty or contains '#'. WithWorkerID and
+// WithExclusiveWorkerID override each other; the last one applies.
+func WithExclusiveWorkerID(id string) Option {
+	return func(c *appConfig) {
+		c.workerID = id
+		c.exclusiveWorker = true
 	}
 }
 

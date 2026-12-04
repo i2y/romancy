@@ -177,6 +177,9 @@ func (m *mockStorage) TryAcquireLock(ctx context.Context, instanceID, workerID s
 	return true, nil
 }
 func (m *mockStorage) ReleaseLock(ctx context.Context, instanceID, workerID string) error { return nil }
+func (m *mockStorage) ReleaseLocksOfWorker(ctx context.Context, workerID string, systemLocks ...string) (int64, error) {
+	return 0, nil
+}
 func (m *mockStorage) RefreshLock(ctx context.Context, instanceID, workerID string, timeoutSec int) error {
 	return nil
 }

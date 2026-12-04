@@ -100,6 +100,35 @@ romancy.WithWorkerID(os.Getenv("HOSTNAME"))  // Use pod name in K8s
 
 The worker ID names the worker in logs and lifecycle hooks. Locks are still per process: two processes configured with the same worker ID hold distinct instance locks and cannot hold the leader lock at the same time.
 
+### WithExclusiveWorkerID(id)
+
+Sets the worker ID and promises that only one running App uses it at a time. A process restarted with the same ID then takes back at once the locks its earlier process left, instead of waiting for their leases.
+
+```go
+// Kubernetes: the pod name
+romancy.WithExclusiveWorkerID(os.Getenv("POD_NAME"))
+// Fly.io: the Machine ID
+romancy.WithExclusiveWorkerID(os.Getenv("FLY_MACHINE_ID"))
+```
+
+On Kubernetes, pass the pod name in with the Downward API:
+
+```yaml
+env:
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+```
+
+A pod name and a Fly Machine ID each belong to one running process at a time. A container that crashes and restarts in its pod, a StatefulSet pod replaced under the same name, and a restarted Machine keep the ID, so the new process gets its instances back without waiting. A pod that a Deployment replaces has a new name and has nothing to take back.
+
+Do not use an ID that two running Apps can share: a service name, a value every replica reads from the same configuration, the hostname of a pod with `hostNetwork` (that is the node's name), or one pod name used by two containers of the pod or by two Apps in one process. Kubernetes keeps a pod name to one pod, unless the pod is force-deleted while its node is unreachable.
+
+At `Start`, before any background task starts, Romancy releases the locks still held under this ID: the instance locks of Go workflow instances and the leader lock. The instances are left as a graceful shutdown would have left them, and the workers pick them up. Outbox events that the earlier process claimed are not included; the relayer claims them again after 5 minutes. `Start` returns an error if the ID is empty (an environment variable that is not set, for example) or contains `#`.
+
+If two running Apps do use the same ID, the later one's `Start` takes the earlier one's locks. The earlier App's runs lose their locks and stop, and fencing rejects their database writes. Effects outside the database can happen twice, as they can when a lease runs out.
+
 ### WithServiceName(name)
 
 Sets the service name for identification.

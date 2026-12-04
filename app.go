@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -125,7 +126,7 @@ func NewApp(opts ...Option) *App {
 	}
 
 	// Generate worker ID if not set
-	if config.workerID == "" {
+	if config.workerID == "" && !config.exclusiveWorker {
 		config.workerID = uuid.New().String()
 	}
 	if config.capabilityKey == nil {
@@ -167,6 +168,14 @@ func (a *App) Start(ctx context.Context) error {
 	if a.running {
 		return fmt.Errorf("app already running")
 	}
+	if a.config.exclusiveWorker {
+		if a.config.workerID == "" {
+			return fmt.Errorf("WithExclusiveWorkerID: the worker ID is empty")
+		}
+		if strings.Contains(a.config.workerID, "#") {
+			return fmt.Errorf("WithExclusiveWorkerID: the worker ID %q contains '#'", a.config.workerID)
+		}
+	}
 
 	// An App started again after Shutdown admits runs again, and its next
 	// Shutdown closes a new channel. Runs still going from the earlier Start
@@ -186,6 +195,25 @@ func (a *App) Start(ctx context.Context) error {
 	// Initialize storage
 	if err := a.initStorage(); err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
+	}
+
+	// With an exclusive worker ID, the locks still held under this ID belong
+	// to an earlier process that is gone: release them before any loop
+	// starts, instead of waiting for their leases.
+	if a.config.exclusiveWorker {
+		released, err := a.storage.ReleaseLocksOfWorker(a.ctx, a.config.workerID, leaderLockName)
+		if err != nil {
+			a.cancel()
+			a.eventCancel()
+			_ = a.storage.Close()
+			a.storage = nil
+			return fmt.Errorf("failed to release the locks of exclusive worker %q: %w", a.config.workerID, err)
+		}
+		if released > 0 {
+			slog.Info("released the instance locks of an earlier process with this exclusive worker ID",
+				"worker_id", a.config.workerID,
+				"instance_locks", released)
+		}
 	}
 
 	// Start background tasks
@@ -322,7 +350,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// the next process the whole lease.
 	if a.storage != nil {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		if err := a.storage.ReleaseSystemLock(releaseCtx, "romancy_leader", a.leaderLockID); err != nil {
+		if err := a.storage.ReleaseSystemLock(releaseCtx, leaderLockName, a.leaderLockID); err != nil {
 			slog.Debug("failed to release leader lock on shutdown", "error", err)
 		}
 		cancel()
@@ -761,7 +789,7 @@ func (a *App) tryAcquireLeadership() {
 
 	acquired, err := a.storage.TryAcquireSystemLock(
 		a.ctx,
-		"romancy_leader",
+		leaderLockName,
 		a.leaderLockID,
 		int(a.config.leaderLeaseDuration.Seconds()),
 	)
@@ -2180,6 +2208,9 @@ func (a *App) resumeWaitOnTypeAlone(ctx context.Context, instanceID, eventType s
 	_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID)
 	a.WakeResumption()
 }
+
+// leaderLockName is the system lock the leader holds.
+const leaderLockName = "romancy_leader"
 
 // cloudEventTokenExtension is the CloudEvents extension attribute that
 // carries a channel_pub capability token for a sealed channel.

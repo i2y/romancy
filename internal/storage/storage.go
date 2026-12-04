@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrWorkflowNotCancellable indicates that the workflow cannot be cancelled.
@@ -55,6 +56,21 @@ func NewLockIdentity(workerID string) string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s#%x", workerID, b[:])
+}
+
+// lockIdentityLength is the length in characters of a holder identity for
+// workerID: the worker ID, '#', and the 16 hexadecimal digits NewLockIdentity
+// adds.
+func lockIdentityLength(workerID string) int {
+	return utf8.RuneCountInString(workerID) + 17
+}
+
+// lockIdentityMatch renders the exact prefix and character lengths a holder
+// identity of workerID must have. Lengths are characters, not bytes: a worker
+// ID is text.
+func lockIdentityMatch(workerID string) (prefix string, prefixChars, holderChars int) {
+	prefix = workerID + "#"
+	return prefix, utf8.RuneCountInString(prefix), lockIdentityLength(workerID)
 }
 
 // Executor is a database executor interface that can be either *sql.DB or *sql.Tx.
@@ -231,6 +247,13 @@ type LockManager interface {
 
 	// ReleaseLock releases the lock on a workflow instance.
 	ReleaseLock(ctx context.Context, instanceID, workerID string) error
+
+	// ReleaseLocksOfWorker releases the locks held under any identity that
+	// NewLockIdentity(workerID) makes: the instance locks of this runtime's
+	// instances, and the named system locks. It answers the number of
+	// instance locks released. The worker ID is matched exactly, also on
+	// MySQL, whose default collation ignores case.
+	ReleaseLocksOfWorker(ctx context.Context, workerID string, systemLocks ...string) (int64, error)
 
 	// RefreshLock extends the lock timeout. It answers ErrLockNotHeld when the
 	// worker no longer holds the lock.

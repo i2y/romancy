@@ -812,6 +812,56 @@ func (s *SQLiteStorage) ReleaseLock(ctx context.Context, instanceID, workerID st
 	return err
 }
 
+// ReleaseLocksOfWorker releases the instance and named system locks held
+// under any lock identity of workerID, in one transaction.
+func (s *SQLiteStorage) ReleaseLocksOfWorker(ctx context.Context, workerID string, systemLocks ...string) (int64, error) {
+	if !s.InTransaction(ctx) {
+		txCtx, err := s.beginImmediate(ctx)
+		if err != nil {
+			return 0, err
+		}
+		released, err := s.ReleaseLocksOfWorker(txCtx, workerID, systemLocks...)
+		if err != nil {
+			_ = s.RollbackTransaction(txCtx)
+			return 0, err
+		}
+		if err := s.CommitTransaction(txCtx); err != nil {
+			_ = s.RollbackTransaction(txCtx)
+			return 0, err
+		}
+		return released, nil
+	}
+
+	conn := s.getConn(ctx)
+	prefix, prefixChars, holderChars := lockIdentityMatch(workerID)
+	result, err := conn.ExecContext(ctx, `
+		UPDATE workflow_instances
+		SET locked_by = NULL, locked_at = NULL, lock_expires_at = NULL, updated_at = datetime('now')
+		WHERE framework = 'go'
+		AND length(locked_by) = ?
+		AND substr(locked_by, 1, ?) = ?
+	`, holderChars, prefixChars, prefix)
+	if err != nil {
+		return 0, err
+	}
+	released, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	for _, lockName := range systemLocks {
+		if _, err := conn.ExecContext(ctx, `
+			DELETE FROM system_locks
+			WHERE lock_name = ?
+			AND length(locked_by) = ?
+			AND substr(locked_by, 1, ?) = ?
+		`, lockName, holderChars, prefixChars, prefix); err != nil {
+			return 0, err
+		}
+	}
+	return released, nil
+}
+
 // RefreshLock extends the lock expiration time.
 func (s *SQLiteStorage) RefreshLock(ctx context.Context, instanceID, workerID string, timeoutSec int) error {
 	conn := s.getConn(ctx)

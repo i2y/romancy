@@ -828,6 +828,58 @@ func (s *MySQLStorage) ReleaseLock(ctx context.Context, instanceID, workerID str
 	return err
 }
 
+// ReleaseLocksOfWorker releases the instance and named system locks held
+// under any lock identity of workerID, in one transaction. The holder is
+// compared byte for byte, not in the column's collation: the default one
+// ignores case and accents, and would release the locks of another worker ID.
+func (s *MySQLStorage) ReleaseLocksOfWorker(ctx context.Context, workerID string, systemLocks ...string) (int64, error) {
+	if !s.InTransaction(ctx) {
+		txCtx, err := s.BeginTransaction(ctx)
+		if err != nil {
+			return 0, err
+		}
+		released, err := s.ReleaseLocksOfWorker(txCtx, workerID, systemLocks...)
+		if err != nil {
+			_ = s.RollbackTransaction(txCtx)
+			return 0, err
+		}
+		if err := s.CommitTransaction(txCtx); err != nil {
+			_ = s.RollbackTransaction(txCtx)
+			return 0, err
+		}
+		return released, nil
+	}
+
+	conn := s.getConn(ctx)
+	prefix, prefixChars, holderChars := lockIdentityMatch(workerID)
+	result, err := conn.ExecContext(ctx, `
+		UPDATE workflow_instances
+		SET locked_by = NULL, locked_at = NULL, lock_expires_at = NULL, updated_at = NOW()
+		WHERE framework = 'go'
+		AND CHAR_LENGTH(locked_by) = ?
+		AND CAST(LEFT(locked_by, ?) AS BINARY) = CAST(? AS BINARY)
+	`, holderChars, prefixChars, prefix)
+	if err != nil {
+		return 0, err
+	}
+	released, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	for _, lockName := range systemLocks {
+		if _, err := conn.ExecContext(ctx, `
+			DELETE FROM system_locks
+			WHERE lock_name = ?
+			AND CHAR_LENGTH(locked_by) = ?
+			AND CAST(LEFT(locked_by, ?) AS BINARY) = CAST(? AS BINARY)
+		`, lockName, holderChars, prefixChars, prefix); err != nil {
+			return 0, err
+		}
+	}
+	return released, nil
+}
+
 // RefreshLock extends the lock expiration time.
 func (s *MySQLStorage) RefreshLock(ctx context.Context, instanceID, workerID string, timeoutSec int) error {
 	conn := s.getConn(ctx)
