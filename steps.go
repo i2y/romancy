@@ -109,6 +109,9 @@ func recordedStep[T any](ctx *WorkflowContext, name string, effect bool, fn func
 	if rec, ok := cachedStep(ctx, stepID); ok {
 		return decodeStep[T](rec, stepID)
 	}
+	if app := ctx.App(); app != nil && app.isStopping() && !ctx.waitStepsAllowed() {
+		return zero, ctx.abortRun(errStopping)
+	}
 	if !effect {
 		value, err := fn(ctx)
 		return recordStep(ctx, stepID, value, err)

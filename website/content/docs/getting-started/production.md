@@ -19,6 +19,8 @@ func main() {
 	app := romancy.NewApp(
 		romancy.WithDatabase(os.Getenv("DATABASE_URL")),
 		romancy.WithShutdownTimeout(20*time.Second),
+		// Let activities in progress finish for up to 15 seconds first.
+		romancy.WithShutdownDrainTimeout(15*time.Second),
 	)
 	// Start with a context that the signal does not cancel: cancelling it
 	// stops the workers without the steps of Shutdown below.
@@ -40,15 +42,18 @@ func main() {
 
 `Shutdown` does the following, in order:
 
-1. It answers new CloudEvents with 503.
-2. It cancels the running workflows. Each run hands its instance lock back, and another worker continues the instance by replaying it. Activities that finished are not run again.
-3. It stops the outbox relayer, which hands back the events it claimed and did not send.
-4. It waits for the runs to end and for the events it already accepted to finish their delivery.
-5. It releases the leader lock and closes the database.
+1. It answers new CloudEvents with 503, and this worker starts no new runs.
+2. With `WithShutdownDrainTimeout`, it drains first: an activity in progress can finish and be recorded, while a run that reaches new work stops there and hands its instance lock back.
+3. It cancels the runs still in progress. Each run hands its instance lock back, and another worker continues the instance by replaying it. Activities that finished are not run again.
+4. It stops the outbox relayer, which hands back the events it claimed and did not send.
+5. It waits for the runs to end and for the events it already accepted to finish their delivery.
+6. It releases the leader lock and closes the database.
 
 All of this shares one deadline: the context you pass or `WithShutdownTimeout` (30 seconds by default), whichever ends first. If the deadline passes, `Shutdown` returns an error, and an activity that ignored the cancel keeps its instance locked until the lease runs out. So:
 
 - Write activities that return when their context is cancelled: pass the context to HTTP calls and queries.
+- With a drain, an activity can also watch `romancy.StopRequested(ctx)`, which closes when shutdown begins, and finish its current unit of work before the drain ends. See [Activities and shutdown](../core-features/workflows-activities.md#activities-and-shutdown).
+- Keep the drain, when you use one, shorter than the shutdown deadline; runs cancelled after it still need time to hand their locks back.
 - Keep the deadline shorter than the platform's grace period, so that the process exits before it is killed.
 
 | Platform | Signal | Grace period before the process is stopped |
@@ -71,7 +76,7 @@ A restarted process is a new lock holder even when it has the same worker ID, so
 
 ## Side effects happen at least once
 
-An activity can run more than once: when it is retried, and on another worker when its run is cancelled at shutdown or lost in a crash. A transactional activity commits its database writes together with its recorded result, so those writes happen once. Calls to other systems, such as HTTP APIs, payments and email, are not rolled back. Send them an idempotency key that stays the same across these runs:
+An activity can run more than once: when it is retried, and on another worker when its run is cancelled at shutdown or lost in a crash. A shutdown drain (`WithShutdownDrainTimeout`) reduces these repeated calls at deploys: an activity that finishes during the drain is recorded and does not run again. It does not remove them, since an activity that does not finish in time has no recorded result. A transactional activity commits its database writes together with its recorded result, so those writes happen once. Calls to other systems, such as HTTP APIs, payments and email, are not rolled back. Send them an idempotency key that stays the same across these runs:
 
 ```go
 info, _ := romancy.GetActivityInfo(ctx)

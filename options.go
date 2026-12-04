@@ -60,7 +60,8 @@ type appConfig struct {
 	hooks hooks.WorkflowHooks
 
 	// Shutdown
-	shutdownTimeout time.Duration
+	shutdownTimeout      time.Duration
+	shutdownDrainTimeout time.Duration
 
 	// Migration settings
 	autoMigrate  bool  // Whether to run migrations on startup (default: true)
@@ -266,6 +267,20 @@ func WithHooks(h hooks.WorkflowHooks) Option {
 func WithShutdownTimeout(d time.Duration) Option {
 	return func(c *appConfig) {
 		c.shutdownTimeout = d
+	}
+}
+
+// WithShutdownDrainTimeout sets how long Shutdown lets runs in progress
+// finish their current activity before it cancels them. A run that reaches
+// new work during the drain stops there instead, leaving its instance
+// running for another worker. Values up to zero mean no drain. The drain is
+// part of the shutdown deadline set by WithShutdownTimeout.
+func WithShutdownDrainTimeout(d time.Duration) Option {
+	return func(c *appConfig) {
+		if d < 0 {
+			d = 0
+		}
+		c.shutdownDrainTimeout = d
 	}
 }
 

@@ -116,6 +116,7 @@ func ListTasks(ctx *WorkflowContext, channel, state string) ([]*storage.ActorTas
 // indefinitely; on timeout returns the last known task and the timeout
 // error.
 func WaitTask(ctx *WorkflowContext, taskID string, timeout time.Duration) (*storage.ActorTask, error) {
+	ctx = ctx.allowingWaitSteps()
 	poll := func() (*storage.ActorTask, error) {
 		return runStep(ctx, "romancy.get_task", func(ctx *WorkflowContext) (*storage.ActorTask, error) {
 			s := ctx.Storage()
@@ -142,6 +143,7 @@ func WaitTask(ctx *WorkflowContext, taskID string, timeout time.Duration) (*stor
 // WaitAnyTask blocks until any task on channel reaches a terminal state
 // and returns it (earliest done, else earliest failed).
 func WaitAnyTask(ctx *WorkflowContext, channel string, timeout time.Duration) (*storage.ActorTask, error) {
+	ctx = ctx.allowingWaitSteps()
 	return waitForTerminal(ctx, TasksChannel(channel), timeout, func() (*storage.ActorTask, error) {
 		return runStep(ctx, "romancy.find_settled_task", func(ctx *WorkflowContext) (*storage.ActorTask, error) {
 			s := ctx.Storage()

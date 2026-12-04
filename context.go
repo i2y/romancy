@@ -47,6 +47,23 @@ func GetWorkflowContext(ctx context.Context) *WorkflowContext {
 	return nil
 }
 
+// StopRequested returns a channel that is closed when the worker running an
+// activity begins to shut down, whether or not a shutdown drain is
+// configured. An activity body can use it to finish what it is doing promptly
+// instead of being cancelled when the drain ends. It returns nil when ctx
+// does not carry a workflow context; a nil channel is never ready.
+//
+// Workflow code must not branch on StopRequested: a later replay of the
+// workflow is not shutting down and would take another path, violating
+// deterministic replay.
+func StopRequested(ctx context.Context) <-chan struct{} {
+	wfCtx := GetWorkflowContext(ctx)
+	if wfCtx == nil || wfCtx.app == nil {
+		return nil
+	}
+	return wfCtx.app.stopRequested
+}
+
 // WorkflowContext provides context for workflow execution.
 // It manages activity ID generation, replay state, and history caching.
 type WorkflowContext struct {
@@ -171,6 +188,29 @@ func (c *WorkflowContext) Detach() {
 	if s, ok := c.ctx.Value(runSlotKey{}).(*runSlot); ok {
 		s.detach()
 	}
+	if run, ok := c.ctx.Value(engineRunKey{}).(*engineRun); ok {
+		run.end()
+	}
+}
+
+// waitStepsKey marks the context of a durable wait's own registration. The
+// recorded steps that decide and register the wait may run during a shutdown
+// drain, so the run can suspend instead of staying runnable; steps outside a
+// wait still stop the run.
+type waitStepsKey struct{}
+
+// allowingWaitSteps returns a copy whose recorded steps are those of a
+// durable wait's registration.
+func (c *WorkflowContext) allowingWaitSteps() *WorkflowContext {
+	if c.waitStepsAllowed() {
+		return c
+	}
+	return c.WithContext(context.WithValue(c.ctx, waitStepsKey{}, true))
+}
+
+func (c *WorkflowContext) waitStepsAllowed() bool {
+	allowed, _ := c.ctx.Value(waitStepsKey{}).(bool)
+	return allowed
 }
 
 // WithContext returns a copy of the WorkflowContext with a new underlying context.

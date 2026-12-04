@@ -238,6 +238,11 @@ var ErrInvalidArgument = errors.New("invalid argument")
 // running: before Start, or once Shutdown has begun.
 var ErrAppNotRunning = errors.New("app is not running")
 
+// errStopping stops a run at new work once Shutdown has begun. It is a
+// cause, not an outcome: the run is aborted and the instance is left for a
+// later run.
+var errStopping = errors.New("worker is shutting down")
+
 // ErrRunAborted matches the error of a run that stopped without an outcome:
 // a step hit a storage error, the run lost its lock, or the worker is shutting
 // down. Nothing of the failed step is recorded; the instance stays running

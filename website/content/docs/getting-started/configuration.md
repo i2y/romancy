@@ -352,11 +352,12 @@ app := romancy.NewApp(
 
 Sets the timeout for graceful shutdown. The deadline is this timeout or the context passed to `Shutdown`, whichever ends first. `Shutdown` works in this order:
 
-1. It refuses new CloudEvents with 503.
-2. It cancels the background loops and the runs in progress. A cancelled run hands its instance lock back and leaves the instance `running` for a later run.
-3. It stops the outbox relayer and the PostgreSQL listener. The relayer hands back claimed outbox events it has not sent, making them `pending` again rather than leaving them `processing`.
-4. It waits for the runs and loops and for accepted event work together. That event work keeps its own context while it finishes storing events and waking workflows, until it finishes or the deadline passes.
-5. It releases the leader lock.
+1. It refuses new CloudEvents with 503, and this worker starts no new runs.
+2. With a drain configured, it waits for the runs in progress, up to the drain timeout. An activity already running can finish and be recorded; a run that reaches new work stops there and leaves its instance `running` for a later run.
+3. It cancels the background loops and the runs still in progress. A cancelled run hands its instance lock back and leaves the instance `running` for a later run.
+4. It stops the outbox relayer and the PostgreSQL listener. The relayer hands back claimed outbox events it has not sent, making them `pending` again rather than leaving them `processing`.
+5. It waits for the runs and loops and for accepted event work together. That event work keeps its own context while it finishes storing events and waking workflows, until it finishes or the deadline passes.
+6. It releases the leader lock.
 
 ```go
 romancy.WithShutdownTimeout(60 * time.Second)
@@ -365,6 +366,24 @@ romancy.WithShutdownTimeout(60 * time.Second)
 If the deadline passes, `Shutdown` returns a timeout error and leaves storage open because goroutines may still be using it. Otherwise it closes storage.
 
 **Default**: `30 * time.Second`
+
+### WithShutdownDrainTimeout(duration)
+
+Sets how long `Shutdown` lets the runs in progress finish before it cancels them. The default, zero, is no drain: runs are cancelled at once. Negative values mean zero.
+
+During a drain an activity already in progress keeps its context, so it can finish its current unit of work and have its result recorded. The worker starts no new runs, and a run in progress stops before an activity or recorded step that its history does not answer. Such a run leaves its instance `running` and unlocked, ready for another worker. A run can still complete, fail, recur, or suspend into a durable wait during the drain. Activities can use `romancy.StopRequested(ctx)` to notice that the drain has begun; see [Activities and shutdown](../core-features/workflows-activities.md#activities-and-shutdown).
+
+The drain is part of the shutdown deadline set by `WithShutdownTimeout` or by the context passed to `Shutdown`, not extra time after it. Make it shorter than that deadline, so runs cancelled when the drain ends still have time to hand their locks back.
+
+```go
+app := romancy.NewApp(
+	romancy.WithDatabase("postgres://..."),
+	romancy.WithShutdownTimeout(30*time.Second),
+	romancy.WithShutdownDrainTimeout(20*time.Second),
+)
+```
+
+**Default**: `0` (no drain)
 
 ## Complete Example
 

@@ -249,6 +249,43 @@ An activity called inside another activity's body is part of the outer call, so 
 
 A compensation has `Compensation` set to true, `Attempt` set to 1, and the `ActivityID` of the call it compensates. Its key is derived from the compensation row rather than the activity call, so it differs from the activity's key while remaining stable if the compensation itself runs again.
 
+## Activities and Shutdown
+
+When a worker shuts down with a drain configured (`WithShutdownDrainTimeout`), an activity already in progress keeps its context until the drain ends. `StopRequested` closes at the start of shutdown, so a long activity can stop taking new work and finish or checkpoint the unit it is already doing:
+
+```go
+type ImportResult struct {
+	RowsImported int `json:"rows_imported"`
+}
+
+var importRows = romancy.DefineActivity("import_rows",
+	func(ctx context.Context, rows []Row) (ImportResult, error) {
+		imported := 0
+		for _, row := range rows {
+			select {
+			case <-romancy.StopRequested(ctx):
+				// Shutdown has begun. Finish at a safe boundary instead of
+				// starting every remaining row.
+				return ImportResult{RowsImported: imported}, nil
+			case <-ctx.Done():
+				return ImportResult{}, ctx.Err()
+			default:
+			}
+
+			if err := importOneRow(ctx, row); err != nil {
+				return ImportResult{}, err
+			}
+			imported++
+		}
+		return ImportResult{RowsImported: imported}, nil
+	},
+)
+```
+
+The example returns a partial result because that is a correct outcome for this activity. If a partial result is not correct for yours, return when `ctx.Done()` closes instead; the activity then has no recorded result and a later run executes it again.
+
+`StopRequested(context.Background())` is nil. Use it only in activity bodies. Workflow code must not branch on it: a later replay is not shutting down and would take another path, violating deterministic replay.
+
 ## Retry Policies
 
 Activities automatically retry on failure with exponential backoff. This provides resilience against transient failures like network timeouts or temporary service unavailability.

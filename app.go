@@ -67,6 +67,13 @@ type App struct {
 	eventCancel context.CancelFunc
 	eventWG     sync.WaitGroup
 
+	// Shutdown begins by closing stopRequested and setting stopping. During
+	// the optional drain the run context is not cancelled yet; activeRuns
+	// counts the runs that entered the replay engine and have not detached.
+	stopRequested chan struct{}
+	stopping      atomic.Bool
+	activeRuns    sync.WaitGroup
+
 	// Request calls of this process waiting for their answers, by request ID.
 	// A final answer committed in this process closes their shared channel.
 	requestWaiters   map[string]*requestWaiter
@@ -140,6 +147,7 @@ func NewApp(opts ...Option) *App {
 		resumptionSem:       semaphore.NewWeighted(int64(config.maxConcurrentResumptions)),
 		timerSem:            semaphore.NewWeighted(int64(config.maxConcurrentTimers)),
 		messageSem:          semaphore.NewWeighted(int64(config.maxConcurrentMessages)),
+		stopRequested:       make(chan struct{}),
 		resumeWakeEvent:     make(chan struct{}, 1),
 		outboxWakeEvent:     make(chan struct{}, 1),
 		timerDeadlineWake:   make(chan struct{}, 1),
@@ -190,6 +198,10 @@ func (a *App) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	a.running = false
+	a.stopping.Store(true)
+	if a.stopRequested != nil {
+		close(a.stopRequested)
+	}
 	eventCancel := a.eventCancel
 	a.mu.Unlock()
 
@@ -197,6 +209,24 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// configured timeout, whichever ends first.
 	waitCtx, cancelWait := context.WithTimeout(ctx, a.config.shutdownTimeout)
 	defer cancelWait()
+
+	// The optional drain is part of the shutdown deadline. While it lasts the
+	// run context is not cancelled: an activity in progress can finish, while
+	// the activity and step checks stop a run before its next new work. Runs
+	// that detached from their resumption slot are outside this wait.
+	if drain := a.config.shutdownDrainTimeout; drain > 0 {
+		drainCtx, cancelDrain := context.WithTimeout(waitCtx, drain)
+		drained := make(chan struct{})
+		go func() {
+			a.activeRuns.Wait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-drainCtx.Done():
+		}
+		cancelDrain()
+	}
 
 	// From here on incoming events are refused with 503. Cancel the runs and
 	// the background loops first: a cancelled run hands its instance lock back
@@ -1298,9 +1328,18 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 		}
 	}
 
+	if a.isStopping() {
+		a.releaseRunLock(ctx, instanceID, lockID)
+		return instanceID, nil
+	}
+
 	// Start workflow execution asynchronously. The run calls the
 	// OnWorkflowStart hook, as every later run of the instance does.
 	runCtx, tracked := a.beginRun()
+	if !tracked && a.isStopping() {
+		a.releaseRunLock(ctx, instanceID, lockID)
+		return instanceID, nil
+	}
 	go func() {
 		if tracked {
 			defer a.wg.Done()
@@ -1317,8 +1356,8 @@ func (a *App) startWorkflow(ctx context.Context, workflowName string, input any,
 // runs, the run is one of its background tasks: Shutdown cancels it and waits
 // for it before it closes storage, and the instance stays running for a later
 // run, as a resumed run does. The caller calls a.wg.Done when the run ends if
-// tracked is true. Before Start and once Shutdown has begun, the run is not
-// tracked.
+// tracked is true. Before Start the run is not tracked; once Shutdown has
+// begun the caller does not start it here.
 func (a *App) beginRun() (ctx context.Context, tracked bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1327,6 +1366,48 @@ func (a *App) beginRun() (ctx context.Context, tracked bool) {
 	}
 	a.wg.Add(1)
 	return a.ctx, true
+}
+
+func (a *App) isStopping() bool {
+	return a.stopping.Load()
+}
+
+// engineRunKey carries the run's drain count through the context the engine
+// and the WorkflowContext derive from, so WorkflowContext.Detach can end it
+// while the run itself goes on.
+type engineRunKey struct{}
+
+type engineRun struct {
+	app  *App
+	once sync.Once
+}
+
+func (r *engineRun) end() {
+	r.once.Do(func() { r.app.activeRuns.Done() })
+}
+
+// beginEngineRun admits a run into the engine and counts it for the drain.
+// The admission and Shutdown's stopping mark share a.mu: a run that passes
+// here is already counted when the drain begins to wait, and no later run
+// can be added after it. Returns false once Shutdown has begun.
+func (a *App) beginEngineRun(ctx context.Context) (context.Context, *engineRun, bool) {
+	a.mu.Lock()
+	if a.isStopping() {
+		a.mu.Unlock()
+		return ctx, nil, false
+	}
+	a.activeRuns.Add(1)
+	a.mu.Unlock()
+
+	run := &engineRun{app: a}
+	return context.WithValue(ctx, engineRunKey{}, run), run, true
+}
+
+func (a *App) releaseRunLock(ctx context.Context, instanceID, lockID string) {
+	if lockID == "" || a.storage == nil {
+		return
+	}
+	_ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID)
 }
 
 // instanceLockLeaseSeconds returns the lease of every lock this worker takes
@@ -1346,7 +1427,7 @@ func (a *App) createInstance(ctx context.Context, instance *storage.WorkflowInst
 	a.workflowRunnersMu.RLock()
 	_, runsHere := a.workflowRunners[instance.WorkflowName]
 	a.workflowRunnersMu.RUnlock()
-	if !runsHere || a.storage.InTransaction(ctx) {
+	if !runsHere || a.storage.InTransaction(ctx) || a.isStopping() {
 		return "", a.storage.CreateInstance(ctx, instance)
 	}
 
@@ -1377,6 +1458,11 @@ func (a *App) createInstance(ctx context.Context, instance *storage.WorkflowInst
 // to the OnWorkflowStart hook. lockID is the lock the instance was created
 // with ("" when it was created unlocked).
 func (a *App) runWorkflow(ctx context.Context, instanceID, workflowName string, input any, lockID string) error {
+	if a.isStopping() {
+		a.releaseRunLock(ctx, instanceID, lockID)
+		return nil
+	}
+
 	// Get the runner for this workflow
 	a.workflowRunnersMu.RLock()
 	runner, ok := a.workflowRunners[workflowName]
@@ -1386,8 +1472,15 @@ func (a *App) runWorkflow(ctx context.Context, instanceID, workflowName string, 
 		return fmt.Errorf("workflow %s not registered", workflowName)
 	}
 
-	err := a.engine.StartWorkflowWithLockID(ctx, instanceID, workflowName, input, runner, lockID)
-	a.afterRun(ctx, instanceID)
+	runCtx, run, admitted := a.beginEngineRun(ctx)
+	if !admitted {
+		a.releaseRunLock(ctx, instanceID, lockID)
+		return nil
+	}
+	defer run.end()
+
+	err := a.engine.StartWorkflowWithLockID(runCtx, instanceID, workflowName, input, runner, lockID)
+	a.afterRun(runCtx, instanceID)
 	return err
 }
 
@@ -1426,7 +1519,11 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 	// A caller may already hold the lock under lockID (a batch claim, a fired
 	// timer); every path that does not reach the engine frees it, so the
 	// instance is not left leased to a run that never happens.
-	release := func() { _ = storage.ReleaseLockDetached(ctx, a.storage, instanceID, lockID) }
+	release := func() { a.releaseRunLock(ctx, instanceID, lockID) }
+	if a.isStopping() {
+		release()
+		return nil
+	}
 
 	// Get the instance to find the workflow name
 	instance, err := a.storage.GetInstance(ctx, instanceID)
@@ -1457,8 +1554,15 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 		return fmt.Errorf("%w: instance %s has %q, this worker has %q", ErrSourceHashMismatch, instanceID, instance.SourceHash, wantHash)
 	}
 
-	err = a.engine.ResumeWorkflowWithLockID(ctx, instanceID, lockID, runner)
-	a.afterRun(ctx, instanceID)
+	runCtx, run, admitted := a.beginEngineRun(ctx)
+	if !admitted {
+		release()
+		return nil
+	}
+	defer run.end()
+
+	err = a.engine.ResumeWorkflowWithLockID(runCtx, instanceID, lockID, runner)
+	a.afterRun(runCtx, instanceID)
 	return err
 }
 
@@ -1471,7 +1575,7 @@ func (a *App) resumeWorkflowWithLockID(ctx context.Context, instanceID, lockID s
 // interval. It reports whether it holds the instance. A failed or cancelled
 // instance, or one another worker has taken since, is left alone.
 func (a *App) holdBackRetry(ctx context.Context, instanceID string) bool {
-	if ctx.Err() != nil {
+	if a.isStopping() || ctx.Err() != nil {
 		return false
 	}
 	instance, err := a.storage.GetInstance(ctx, instanceID)
@@ -2258,8 +2362,16 @@ func (a *App) afterRun(ctx context.Context, instanceID string) {
 	if a.storage == nil {
 		return
 	}
+	// Once Shutdown has begun, this worker starts no run, so an instance a
+	// run leaves runnable (aborted, or restarted below after a Recur) is
+	// announced to the other workers when the work below is done.
+	if a.isStopping() {
+		defer a.notifyHandedBackInstance(ctx, instanceID)
+	}
+	// A run that ended in a drain ended normally and gets the work below.
+	// After the drain the runs are cancelled, and this work is left to the
+	// sweeps of the workers that go on.
 	if a.ctx != nil && a.ctx.Err() != nil {
-		a.notifyHandedBackInstance(ctx, instanceID)
 		return
 	}
 	// The run's context may already be cancelled (the lock was lost, the
@@ -2921,7 +3033,7 @@ func (s *runSlot) end() {
 // without waiting for the runs. It returns how many it claimed and whether
 // the claim filled every slot it had.
 func (a *App) resumeResumableWorkflows() (claimed int, filledEverySlot bool, err error) {
-	if a.storage == nil {
+	if a.storage == nil || a.isStopping() || (a.ctx != nil && a.ctx.Err() != nil) {
 		return 0, false, nil
 	}
 
@@ -2972,7 +3084,7 @@ func (a *App) resumeResumableWorkflows() (claimed int, filledEverySlot bool, err
 
 	// On shutdown the claims not started are handed back instead of waiting
 	// out their lease.
-	if a.ctx.Err() != nil {
+	if a.isStopping() || (a.ctx != nil && a.ctx.Err() != nil) {
 		for _, wf := range workflows {
 			_ = storage.ReleaseLockDetached(a.ctx, a.storage, wf.InstanceID, claimEpoch)
 		}

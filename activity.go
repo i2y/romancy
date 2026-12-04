@@ -229,6 +229,15 @@ func (a *Activity[I, O]) Execute(
 		return zero, fmt.Errorf("cached result type mismatch for activity %s", activityID)
 	}
 
+	// Once Shutdown has begun, a run does not start an activity its history
+	// does not answer. The run stops here so a later worker replays to this
+	// point instead of repeating side effects; an activity already in
+	// progress is not affected by this check.
+	if app := ctx.App(); app != nil && app.isStopping() {
+		var zero O
+		return zero, ctx.abortRun(errStopping)
+	}
+
 	// Execute with or without transaction based on configuration
 	if a.transactional && ctx.Storage() != nil {
 		return a.executeInTransaction(ctx, input, activityID)
