@@ -42,8 +42,8 @@ func main() {
 
 1. It answers new CloudEvents with 503.
 2. It cancels the running workflows. Each run hands its instance lock back, and another worker continues the instance by replaying it. Activities that finished are not run again.
-3. It lets the events it already accepted finish their delivery.
-4. It stops the outbox relayer, which hands back the events it claimed and did not send.
+3. It stops the outbox relayer, which hands back the events it claimed and did not send.
+4. It waits for the runs to end and for the events it already accepted to finish their delivery.
 5. It releases the leader lock and closes the database.
 
 All of this shares one deadline: the context you pass or `WithShutdownTimeout` (30 seconds by default), whichever ends first. If the deadline passes, `Shutdown` returns an error, and an activity that ignored the cancel keeps its instance locked until the lease runs out. So:
