@@ -438,8 +438,10 @@ sequenceDiagram
 
 - Polls the database every second by default; while there is nothing to send, the interval doubles up to 30 seconds and resets as soon as events show up. On PostgreSQL, LISTEN/NOTIFY wakes the relayer when an event is written
 - Publishes events as CloudEvents (HTTP)
+- Gives one send 30 seconds by default (`SendTimeout`, or `WithOutboxSendTimeout` on the app); a timeout is a failed attempt
 - Sends a failed event again on a later poll, up to 5 attempts in all
 - Claims events atomically, so the relayers of several workers can share one database
+- When the relayer stops in the middle of a batch, hands every claimed event it has not sent back to `pending` at once instead of leaving it `processing` until `ProcessingTimeout`
 - At-least-once delivery guarantee
 
 ### The CloudEvent the Relayer Sends
@@ -503,6 +505,7 @@ relayer.Stop()
 | `MaxRetries` | `int` | `5` | Maximum number of send attempts per event |
 | `MaxBackoff` | `time.Duration` | `30s` | Longest polling interval while there is nothing to send |
 | `ProcessingTimeout` | `time.Duration` | `5m` | How long a claimed event may wait before another relayer claims it again (a relayer that crashed) |
+| `SendTimeout` | `time.Duration` | `30s` | Longest time one send may take before it counts as a failed attempt |
 | `CustomSender` | `outbox.EventSender` | CloudEvents over HTTP | Replaces the HTTP sender |
 | `WakeEvent` | `<-chan struct{}` | `nil` | Wakes the relayer at once (the app connects PostgreSQL NOTIFY here) |
 
@@ -532,7 +535,7 @@ relayer.Stop()
 - **Every Error Is Retried**: 4xx responses too, so a malformed event is sent `MaxRetries` times before it is marked `'failed'`
 - **Retry Timing**: a failed event is sent again on the next poll, about `PollInterval` later plus up to 30% jitter; there is no per-event backoff
 - **Retry Limit**: with `MaxRetries` 5, an event is sent at most 5 times
-- **Crashed Relayers**: an event claimed by a relayer that stopped is claimed again after `ProcessingTimeout`
+- **Stopped Relayers**: a relayer that stops cleanly hands back the claimed events it has not sent; only a crash leaves them claimed until `ProcessingTimeout`
 - **Duplicates**: an event sent by a relayer that crashed before marking it `'published'` is sent again, so consumers must be idempotent
 
 ---

@@ -98,6 +98,8 @@ romancy.WithWorkerID(os.Getenv("HOSTNAME"))  // Use pod name in K8s
 
 **Default**: Auto-generated UUID
 
+The worker ID names the worker in logs and lifecycle hooks. Locks are still per process: two processes configured with the same worker ID hold distinct instance locks and cannot hold the leader lock at the same time.
+
 ### WithServiceName(name)
 
 Sets the service name for identification.
@@ -151,6 +153,16 @@ romancy.WithOutboxBatchSize(50)
 ```
 
 **Default**: `100`
+
+### WithOutboxSendTimeout(duration)
+
+Sets how long one send to the broker may take. A send that reaches the timeout is a failed attempt: the event returns to `pending` and a later poll sends it again.
+
+```go
+romancy.WithOutboxSendTimeout(10 * time.Second)
+```
+
+**Default**: `30 * time.Second`
 
 ## PostgreSQL LISTEN/NOTIFY
 
@@ -337,11 +349,19 @@ app := romancy.NewApp(
 
 ### WithShutdownTimeout(duration)
 
-Sets the timeout for graceful shutdown. Within it, `Shutdown` refuses new CloudEvents (503), lets the events it accepted before finish storing and waking their workflows, cancels the background tasks and the runs in progress, and waits for them before it closes storage. A cancelled run leaves its instance `running`, and a later run continues it.
+Sets the timeout for graceful shutdown. The deadline is this timeout or the context passed to `Shutdown`, whichever ends first. `Shutdown` works in this order:
+
+1. It refuses new CloudEvents with 503.
+2. It cancels the background loops and the runs in progress. A cancelled run hands its instance lock back and leaves the instance `running` for a later run.
+3. It stops the outbox relayer and the PostgreSQL listener. The relayer hands back claimed outbox events it has not sent, making them `pending` again rather than leaving them `processing`.
+4. It waits for the runs and loops and for accepted event work together. That event work keeps its own context while it finishes storing events and waking workflows, until it finishes or the deadline passes.
+5. It releases the leader lock.
 
 ```go
 romancy.WithShutdownTimeout(60 * time.Second)
 ```
+
+If the deadline passes, `Shutdown` returns a timeout error and leaves storage open because goroutines may still be using it. Otherwise it closes storage.
 
 **Default**: `30 * time.Second`
 

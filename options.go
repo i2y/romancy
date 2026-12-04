@@ -20,10 +20,11 @@ type appConfig struct {
 	workerID    string
 
 	// Features
-	outboxEnabled   bool
-	outboxInterval  time.Duration
-	outboxBatchSize int
-	brokerURL       string
+	outboxEnabled     bool
+	outboxInterval    time.Duration
+	outboxBatchSize   int
+	outboxSendTimeout time.Duration
+	brokerURL         string
 
 	// PostgreSQL LISTEN/NOTIFY
 	useListenNotify      *bool         // nil = auto-detect, true = force enable, false = force disable
@@ -198,6 +199,15 @@ func WithOutboxInterval(d time.Duration) Option {
 func WithOutboxBatchSize(size int) Option {
 	return func(c *appConfig) {
 		c.outboxBatchSize = size
+	}
+}
+
+// WithOutboxSendTimeout sets how long one outbox send may take before it is
+// failed and the event returns to pending for a later attempt. Values up to
+// zero use the default, 30 seconds.
+func WithOutboxSendTimeout(d time.Duration) Option {
+	return func(c *appConfig) {
+		c.outboxSendTimeout = d
 	}
 }
 

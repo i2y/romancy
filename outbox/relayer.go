@@ -30,6 +30,7 @@ type Relayer struct {
 	batchSize    int
 	maxRetries   int
 	maxBackoff   time.Duration
+	sendTimeout  time.Duration
 
 	// wakeEvent is an optional channel to wake the relayer on NOTIFY events.
 	// When a message is received, the relayer immediately checks for pending events.
@@ -64,6 +65,9 @@ type RelayerConfig struct {
 	// relayer's claim blocks its events.
 	// Default: 5 minutes.
 	ProcessingTimeout time.Duration
+	// SendTimeout bounds one send to the target.
+	// Default: 30 seconds.
+	SendTimeout time.Duration
 	// CustomSender is an optional custom event sender.
 	// If nil, the default CloudEvents HTTP sender is used.
 	CustomSender EventSender
@@ -90,6 +94,9 @@ func NewRelayer(s storage.Storage, config RelayerConfig) *Relayer {
 	if config.ProcessingTimeout == 0 {
 		config.ProcessingTimeout = 5 * time.Minute
 	}
+	if config.SendTimeout <= 0 {
+		config.SendTimeout = 30 * time.Second
+	}
 
 	r := &Relayer{
 		storage:           s,
@@ -98,6 +105,7 @@ func NewRelayer(s storage.Storage, config RelayerConfig) *Relayer {
 		batchSize:         config.BatchSize,
 		maxRetries:        config.MaxRetries,
 		maxBackoff:        config.MaxBackoff,
+		sendTimeout:       config.SendTimeout,
 		processingTimeout: config.ProcessingTimeout,
 		wakeEvent:         config.WakeEvent,
 		stopCh:            make(chan struct{}),
@@ -218,46 +226,160 @@ func (r *Relayer) calculateBackoff(consecutiveEmpty int) time.Duration {
 // 'processing' so concurrent relayers take disjoint sets) and sends them.
 // Returns the number of events claimed and any error that occurred during fetch.
 func (r *Relayer) processPendingEvents(ctx context.Context) (int, error) {
-	events, err := r.storage.ClaimOutboxEvents(ctx, time.Now().Add(-r.processingTimeout), r.batchSize)
-	if err != nil {
-		return 0, err
+	// The claim runs apart from the caller's cancel: a statement cut short by
+	// the cancel can have committed, and only claims the relayer sees can be
+	// handed back instead of sitting claimed until they go stale. The relayer
+	// itself does not wait behind that statement once it stops; the continuation
+	// below releases whatever the claim returns.
+	type claimResult struct {
+		events []*storage.OutboxEvent
+		err    error
+	}
+	claimCtx, cancelClaim := storage.Detached(ctx)
+	claimed := make(chan claimResult, 1)
+	go func() {
+		events, err := r.storage.ClaimOutboxEvents(claimCtx, time.Now().Add(-r.processingTimeout), r.batchSize)
+		claimed <- claimResult{events: events, err: err}
+	}()
+	handBackClaim := func() {
+		// Stop waits for this hand-back too. In the relayer's loop the loop's
+		// own count is still held here, so this Add cannot race Stop's Wait.
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			result := <-claimed
+			cancelClaim()
+			if len(result.events) == 0 {
+				return
+			}
+			releaseCtx, cancel := storage.Detached(ctx)
+			defer cancel()
+			for _, event := range result.events {
+				_ = r.storage.ReleaseOutboxEvent(releaseCtx, event.EventID)
+			}
+		}()
+	}
+
+	var events []*storage.OutboxEvent
+	var claimErr error
+	select {
+	case result := <-claimed:
+		cancelClaim()
+		events = result.events
+		claimErr = result.err
+		if result.err != nil && len(events) == 0 {
+			return 0, result.err
+		}
+	case <-ctx.Done():
+		handBackClaim()
+		return 0, ctx.Err()
+	case <-r.stopCh:
+		handBackClaim()
+		return 0, nil
 	}
 
 	if len(events) == 0 {
 		return 0, nil
 	}
 
-	for _, event := range events {
+	// finished marks the events this batch no longer holds: sent, marked
+	// failed, or already handed back. A release is not tied to its claimant,
+	// so releasing an event twice could undo another relayer's fresh claim.
+	finished := make([]bool, len(events))
+	releaseUnsent := func() {
+		releaseCtx, cancel := storage.Detached(ctx)
+		defer cancel()
+		for i, event := range events {
+			if finished[i] {
+				continue
+			}
+			_ = r.storage.ReleaseOutboxEvent(releaseCtx, event.EventID)
+		}
+	}
+	releaseOne := func(i int) {
+		releaseCtx, cancel := storage.Detached(ctx)
+		if err := r.storage.ReleaseOutboxEvent(releaseCtx, events[i].EventID); err == nil {
+			finished[i] = true
+		}
+		cancel()
+	}
+	stopping := func() bool {
+		if ctx.Err() != nil {
+			return true
+		}
 		select {
-		case <-ctx.Done():
-			return len(events), nil
 		case <-r.stopCh:
-			return len(events), nil
+			return true
 		default:
+			return false
+		}
+	}
+
+	// A claim that returns as the relayer stops belongs to no sender yet. Hand
+	// the whole batch back rather than letting it wait out ProcessingTimeout.
+	if stopping() {
+		releaseUnsent()
+		return len(events), nil
+	}
+
+	// Stop is a channel rather than a context. Give the batch a context that
+	// follows it, so a send in flight is cut short when Stop is called as it
+	// is when the relayer's own context ends.
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
+	go func() {
+		select {
+		case <-r.stopCh:
+			cancelBatch()
+		case <-batchCtx.Done():
+		}
+	}()
+
+	for i, event := range events {
+		if batchCtx.Err() != nil {
+			releaseUnsent()
+			return len(events), nil
 		}
 
 		// Check if max retries exceeded
 		if event.RetryCount >= r.maxRetries {
-			_ = r.storage.MarkOutboxEventFailed(ctx, event.EventID)
+			if err := r.storage.MarkOutboxEventFailed(batchCtx, event.EventID); err == nil {
+				finished[i] = true
+			}
 			continue
 		}
 
 		// Increment attempts
-		_ = r.storage.IncrementOutboxAttempts(ctx, event.EventID)
+		_ = r.storage.IncrementOutboxAttempts(batchCtx, event.EventID)
 
-		// Send event
-		if err := r.sender(ctx, event); err != nil {
-			// Back to 'pending' for a later attempt instead of sitting in
-			// 'processing' until the claim goes stale.
-			_ = r.storage.ReleaseOutboxEvent(ctx, event.EventID)
+		// Send event. A send that reaches its timeout is a failed attempt like
+		// any other, so its event returns to pending for a later attempt.
+		sendCtx, cancelSend := context.WithTimeout(batchCtx, r.sendTimeout)
+		sendErr := r.sender(sendCtx, event)
+		cancelSend()
+		if sendErr != nil {
+			releaseOne(i)
+			if batchCtx.Err() != nil {
+				releaseUnsent()
+				return len(events), nil
+			}
 			continue
 		}
 
-		// Mark as sent
-		_ = r.storage.MarkOutboxEventSent(ctx, event.EventID)
+		// The send happened. Even a stop that lands now must not lose the mark
+		// and leave the event to be sent again as processing.
+		finished[i] = true
+		markCtx, cancelMark := storage.Detached(ctx)
+		_ = r.storage.MarkOutboxEventSent(markCtx, event.EventID)
+		cancelMark()
+
+		if batchCtx.Err() != nil {
+			releaseUnsent()
+			return len(events), nil
+		}
 	}
 
-	return len(events), nil
+	return len(events), claimErr
 }
 
 // defaultSender sends events using CloudEvents HTTP client.

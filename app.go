@@ -62,8 +62,11 @@ type App struct {
 	wg     sync.WaitGroup
 
 	// Incoming events being stored or waking the workflows that wait for
-	// them. Shutdown waits for them before it stops the background tasks.
-	eventWG sync.WaitGroup
+	// them. Their context is not the run context: at shutdown the runs and
+	// loops stop first, while accepted event work has until the deadline.
+	eventCtx    context.Context
+	eventCancel context.CancelFunc
+	eventWG     sync.WaitGroup
 
 	// Request calls of this process waiting for their answers, by request ID.
 	// A final answer committed in this process closes their shared channel.
@@ -91,6 +94,7 @@ type App struct {
 	timerCheckObserver func()
 
 	// Leader election state
+	leaderLockID       string
 	isLeader           atomic.Bool
 	leaderCtx          context.Context
 	leaderCancel       context.CancelFunc
@@ -122,6 +126,7 @@ func NewApp(opts ...Option) *App {
 
 	app := &App{
 		config:              config,
+		leaderLockID:        storage.NewLockIdentity(config.workerID),
 		hooks:               config.hooks,
 		workflows:           make(map[string]any),
 		workflowRunners:     make(map[string]replay.WorkflowRunner),
@@ -152,8 +157,14 @@ func (a *App) Start(ctx context.Context) error {
 		return fmt.Errorf("app already running")
 	}
 
-	// Create cancellable context
+	// Create the sibling contexts of the runs and the accepted-event work:
+	// cancelling the runs at shutdown must not cancel work an event already
+	// accepted.
 	a.ctx, a.cancel = context.WithCancel(ctx)
+	if a.eventCancel != nil {
+		a.eventCancel()
+	}
+	a.eventCtx, a.eventCancel = context.WithCancel(ctx)
 
 	// Initialize storage
 	if err := a.initStorage(); err != nil {
@@ -176,44 +187,83 @@ func (a *App) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	a.running = false
+	eventCancel := a.eventCancel
 	a.mu.Unlock()
 
-	// One deadline for the whole shutdown.
+	// One deadline for the whole shutdown: the caller's context or the
+	// configured timeout, whichever ends first.
 	waitCtx, cancelWait := context.WithTimeout(ctx, a.config.shutdownTimeout)
 	defer cancelWait()
 
-	// From here on, incoming events are refused with 503. The events
-	// accepted before finish first, while storage and the background tasks
-	// still run. If the deadline passes, cancelling the background tasks
-	// below stops their wakes: an undelivered message stays pending, and the
-	// sweep that requeues waits with pending messages resumes its waiters.
-	// The first runs of the workflows they started are background tasks
-	// (beginRun), cancelled below like the other runs.
-	waitDone(waitCtx, &a.eventWG)
-
-	// Stop outbox relayer if enabled
-	if a.outboxRelayer != nil {
-		a.outboxRelayer.Stop()
-	}
-
-	// Stop LISTEN/NOTIFY listener if enabled
-	if a.notifyListener != nil {
-		if err := a.notifyListener.Stop(ctx); err != nil {
-			slog.Debug("error stopping LISTEN/NOTIFY listener", "error", err)
-		}
-	}
-
-	// Cancel background tasks
+	// From here on incoming events are refused with 503. Cancel the runs and
+	// the background loops first: a cancelled run hands its instance lock back
+	// on a detached context, so the lock does not wait for the lease even when
+	// accepted-event work below lasts to the deadline.
 	if a.cancel != nil {
 		a.cancel()
 	}
 
-	// Wait for background tasks with timeout
-	if !waitDone(waitCtx, &a.wg) {
-		if ctx.Err() != nil {
-			return fmt.Errorf("shutdown timed out")
+	// Accepted-event work has its own context and keeps running until it
+	// finishes or the deadline passes. Once running is false only work that
+	// already holds a place can add to eventWG, so starting Wait here cannot
+	// race a first Add.
+	eventDone := make(chan struct{})
+	go func() {
+		a.eventWG.Wait()
+		close(eventDone)
+	}()
+	go func() {
+		select {
+		case <-eventDone:
+		case <-waitCtx.Done():
 		}
-		return fmt.Errorf("shutdown timed out after %v", a.config.shutdownTimeout)
+		if eventCancel != nil {
+			eventCancel()
+		}
+	}()
+
+	// Stop the outbox relayer. Stop has no context, and the shutdown does not
+	// wait for it past the deadline; cancelling the app above also cancels the
+	// relayer's sends, so this normally returns at once.
+	if a.outboxRelayer != nil {
+		stopped := make(chan struct{})
+		go func() {
+			a.outboxRelayer.Stop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-waitCtx.Done():
+		}
+	}
+
+	// Stop LISTEN/NOTIFY listener if enabled
+	if a.notifyListener != nil {
+		if err := a.notifyListener.Stop(waitCtx); err != nil {
+			slog.Debug("error stopping LISTEN/NOTIFY listener", "error", err)
+		}
+	}
+
+	// Wait for the runs and loops and for accepted-event work together. A run
+	// that is slow to hand back its lock and an event wake that is slow to
+	// finish share the same deadline; neither waits behind the other.
+	runsDone := make(chan struct{})
+	go func() {
+		a.wg.Wait()
+		close(runsDone)
+	}()
+	// Local copies: the goroutine above still reads eventDone.
+	runsLeft, eventsLeft := runsDone, eventDone
+	timedOut := false
+	for (runsLeft != nil || eventsLeft != nil) && !timedOut {
+		select {
+		case <-runsLeft:
+			runsLeft = nil
+		case <-eventsLeft:
+			eventsLeft = nil
+		case <-waitCtx.Done():
+			timedOut = true
+		}
 	}
 
 	// Release the leader lock. Without this, a fresh process starting
@@ -227,15 +277,26 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// the shutdown's cancel interrupted can have committed and still
 	// returned the context's error (the SQLite driver reports a cancel
 	// that arrives after the statement ran), leaving the lock ours while
-	// the app never knew it led. The release matches only this worker's
-	// row. Background tasks have already stopped at this point.
+	// the app never knew it led. The release matches only this process's
+	// holder. It runs detached from the deadline because an overlapping
+	// leader is already tolerated, while a leader lock left behind costs
+	// the next process the whole lease.
 	if a.storage != nil {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := a.storage.ReleaseSystemLock(releaseCtx, "romancy_leader", a.config.workerID); err != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if err := a.storage.ReleaseSystemLock(releaseCtx, "romancy_leader", a.leaderLockID); err != nil {
 			slog.Debug("failed to release leader lock on shutdown", "error", err)
 		}
 		cancel()
 		a.isLeader.Store(false)
+	}
+
+	// Past the deadline the goroutines that are still running may use storage,
+	// so it stays open and the caller gets the timeout error.
+	if timedOut {
+		if ctx.Err() != nil {
+			return fmt.Errorf("shutdown timed out")
+		}
+		return fmt.Errorf("shutdown timed out after %v", a.config.shutdownTimeout)
 	}
 
 	// Close storage
@@ -248,34 +309,29 @@ func (a *App) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// waitDone waits for wg until ctx is done, and answers whether wg finished.
-func waitDone(ctx context.Context, wg *sync.WaitGroup) bool {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 // beginEventWork reserves a place for the processing of an incoming event,
 // unless the app is not running: before Start, or once Shutdown has begun.
-// It answers the app's context, for the processing that continues after the
-// answer. The caller calls a.eventWG.Done when the processing ends; while it
-// holds the place, it may add more of its work to a.eventWG.
+// It answers the event work's context, which survives the shutdown cancel of
+// the runs and loops until the work finishes or the shutdown deadline passes.
+// The caller calls a.eventWG.Done when the processing ends; while it holds
+// the place, it may add more of its work to a.eventWG.
 func (a *App) beginEventWork() (context.Context, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.running {
 		return nil, false
 	}
+	if a.eventCtx == nil {
+		// Paths exercised without Start still need a context independent of
+		// a.ctx: cancelling the one must not cut the other's accepted work short.
+		parent := context.Background()
+		if a.ctx != nil {
+			parent = context.WithoutCancel(a.ctx)
+		}
+		a.eventCtx, a.eventCancel = context.WithCancel(parent)
+	}
 	a.eventWG.Add(1)
-	return a.ctx, true
+	return a.eventCtx, true
 }
 
 // initStorage initializes the storage backend.
@@ -574,6 +630,7 @@ func (a *App) startBackgroundTasks() {
 			TargetURL:    a.config.brokerURL,
 			PollInterval: a.config.outboxInterval,
 			BatchSize:    a.config.outboxBatchSize,
+			SendTimeout:  a.config.outboxSendTimeout,
 			WakeEvent:    a.outboxWakeEvent,
 		})
 		a.outboxRelayer.Start(a.ctx)
@@ -617,7 +674,7 @@ func (a *App) tryAcquireLeadership() {
 	acquired, err := a.storage.TryAcquireSystemLock(
 		a.ctx,
 		"romancy_leader",
-		a.config.workerID,
+		a.leaderLockID,
 		int(a.config.leaderLeaseDuration.Seconds()),
 	)
 	if err != nil {
@@ -1830,7 +1887,7 @@ var errAppNotRunning = ErrAppNotRunning
 // message pending, and the sweep that requeues waits with pending messages
 // resumes the waiters.
 func (a *App) acceptCloudEvent(ctx context.Context, event *CloudEvent, token string) error {
-	appCtx, ok := a.beginEventWork()
+	eventCtx, ok := a.beginEventWork()
 	if !ok {
 		return errAppNotRunning
 	}
@@ -1882,9 +1939,9 @@ func (a *App) acceptCloudEvent(ctx context.Context, event *CloudEvent, token str
 	a.eventWG.Add(1)
 	go func() {
 		defer a.eventWG.Done()
-		a.wakeWaitingChannelSubscribers(appCtx, message)
+		a.wakeWaitingChannelSubscribers(eventCtx, message)
 		if target != "" {
-			a.resumeWaitOnTypeAlone(appCtx, target, event.Type)
+			a.resumeWaitOnTypeAlone(eventCtx, target, event.Type)
 		}
 	}()
 	return nil

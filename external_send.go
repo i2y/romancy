@@ -25,7 +25,7 @@ func PublishToChannel[T any](ctx context.Context, app *App, channel string, data
 
 // sendExternal stores a message published outside workflow code. The storage
 // write uses the caller's context, so inside a transaction the message commits
-// or rolls back with it; only the wake runs later, on the app's context.
+// or rolls back with it; only the wake runs later, on the event-work context.
 func sendExternal[T any](ctx context.Context, app *App, instanceID, channel string, data T, direct bool, opts ...PublishOption) error {
 	if _, ok := app.beginEventWork(); !ok {
 		return ErrAppNotRunning
