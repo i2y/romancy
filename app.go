@@ -92,6 +92,10 @@ type App struct {
 	// timerCheckObserver is set only by tests that count timer checks.
 	timerCheckObserver func()
 
+	// wrapStorage, when set before Start (tests only), wraps the storage
+	// Start opens, before any background task can use it.
+	wrapStorage func(storage.Storage) storage.Storage
+
 	// Leader election state
 	leaderLockID       string
 	isLeader           atomic.Bool
@@ -396,6 +400,10 @@ func (a *App) initStorage() error {
 					"db_type", dbType)
 			}
 		}
+	}
+
+	if a.wrapStorage != nil {
+		a.storage = a.wrapStorage(a.storage)
 	}
 
 	// Create the replay engine

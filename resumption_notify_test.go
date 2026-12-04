@@ -58,10 +58,12 @@ func TestShutdownNotifiesWorkflowResumableForHandedBackInstance(t *testing.T) {
 	RegisterWorkflow(app, quick)
 
 	ctx := context.Background()
+	var recorder *recordingResumableStorage
+	app.wrapStorage = func(s storage.Storage) storage.Storage {
+		recorder = &recordingResumableStorage{Storage: s}
+		return recorder
+	}
 	require.NoError(t, app.Start(ctx))
-
-	recorder := &recordingResumableStorage{Storage: app.storage}
-	app.storage = recorder
 
 	blockingID, err := StartWorkflow(ctx, app, blocking, struct{}{})
 	require.NoError(t, err)
