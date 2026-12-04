@@ -38,6 +38,7 @@ nav = [
     { "Core Concepts" = "docs/getting-started/concepts.md" },
     { "Your First Workflow" = "docs/getting-started/first-workflow.md" },
     { "Configuration Reference" = "docs/getting-started/configuration.md" },
+    { "Running in Production" = "docs/getting-started/production.md" },
   ]},
   { "Actor OS Vision" = "docs/actor-os.md" },
   { "Core Features" = [
