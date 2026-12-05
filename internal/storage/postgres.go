@@ -102,10 +102,7 @@ func (s *PostgresStorage) sendNotify(ctx context.Context, channel notify.NotifyC
 // is enabled, and a failure is logged rather than returned: the resumption
 // poll remains the backstop.
 func (s *PostgresStorage) NotifyWorkflowResumable(ctx context.Context, instanceID, workflowName string) {
-	payload, err := json.Marshal(map[string]string{
-		"instance_id":   instanceID,
-		"workflow_name": workflowName,
-	})
+	payload, err := json.Marshal(notify.WorkflowNotification{InstanceID: instanceID, WorkflowName: workflowName})
 	if err != nil {
 		return
 	}
@@ -1002,10 +999,10 @@ func (s *PostgresStorage) RegisterTimerSubscription(ctx context.Context, sub *Ti
 	}
 
 	// Send notification for timer registered
-	timerPayload := map[string]string{
-		"instance_id": sub.InstanceID,
-		"timer_id":    sub.TimerID,
-		"expires_at":  sub.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+	timerPayload := notify.TimerNotification{
+		InstanceID: sub.InstanceID,
+		TimerID:    sub.TimerID,
+		ExpiresAt:  sub.ExpiresAt.UTC().Format(time.RFC3339Nano),
 	}
 	if payloadBytes, err := json.Marshal(timerPayload); err == nil {
 		s.sendNotify(ctx, notify.ChannelTimerExpired, string(payloadBytes))
@@ -1106,7 +1103,7 @@ func (s *PostgresStorage) AddOutboxEvent(ctx context.Context, event *OutboxEvent
 	}
 
 	// Send notification for outbox pending
-	outboxPayload := map[string]string{"event_id": event.EventID}
+	outboxPayload := notify.OutboxNotification{EventID: event.EventID, EventType: event.EventType}
 	if payloadBytes, err := json.Marshal(outboxPayload); err == nil {
 		s.sendNotify(ctx, notify.ChannelOutboxPending, string(payloadBytes))
 	}
@@ -1342,27 +1339,31 @@ func (s *PostgresStorage) PublishToChannel(ctx context.Context, channelName stri
 	}
 
 	var id int64
+	var messageID string
 	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
 		return conn.QueryRowContext(ctx, `
 			INSERT INTO channel_messages (channel, data, metadata, message_id, data_type)
 			VALUES ($1, $2, $3, gen_random_uuid()::text, 'json')
-			RETURNING id
-		`, channelName, dataStr, metadataStr).Scan(&id)
+			RETURNING id, message_id
+		`, channelName, dataStr, metadataStr).Scan(&id, &messageID)
 	})
 	if err != nil {
 		return 0, err
 	}
 
-	// Send notification for channel message
-	msgPayload := map[string]any{
-		"channel":    channelName,
-		"message_id": id,
-	}
-	if payloadBytes, err := json.Marshal(msgPayload); err == nil {
-		s.sendNotify(ctx, notify.ChannelChannelMessage, string(payloadBytes))
-	}
-
+	s.notifyChannelMessage(ctx, channelName, messageID)
 	return id, nil
+}
+
+// notifyChannelMessage tells the listeners of every runtime that a message
+// on channelName was stored. Inside a transaction the notification goes out
+// when the transaction commits, and not at all if it rolls back.
+func (s *PostgresStorage) notifyChannelMessage(ctx context.Context, channelName, messageID string) {
+	payload, err := json.Marshal(notify.ChannelMessageNotification{Channel: channelName, MessageID: messageID})
+	if err != nil {
+		return
+	}
+	s.sendNotify(ctx, notify.ChannelChannelMessage, string(payload))
 }
 
 // PublishBinaryToChannel publishes a message whose data is bytes.
@@ -1376,20 +1377,19 @@ func (s *PostgresStorage) PublishBinaryToChannel(ctx context.Context, channelNam
 	}
 
 	var id int64
+	var messageID string
 	err := s.insertOnChannel(ctx, channelName, func(conn Executor) error {
 		return conn.QueryRowContext(ctx, `
 			INSERT INTO channel_messages (channel, data_binary, metadata, message_id, data_type)
 			VALUES ($1, $2, $3, gen_random_uuid()::text, 'binary')
-			RETURNING id
-		`, channelName, data, metadataStr).Scan(&id)
+			RETURNING id, message_id
+		`, channelName, data, metadataStr).Scan(&id, &messageID)
 	})
 	if err != nil {
 		return 0, err
 	}
 
-	if payloadBytes, err := json.Marshal(map[string]any{"channel": channelName, "message_id": id}); err == nil {
-		s.sendNotify(ctx, notify.ChannelChannelMessage, string(payloadBytes))
-	}
+	s.notifyChannelMessage(ctx, channelName, messageID)
 	return id, nil
 }
 
@@ -2174,13 +2174,7 @@ func (s *PostgresStorage) DeliverChannelMessageWithLock(
 	}
 
 	// Send notification that workflow is resumable
-	wfPayload := map[string]string{
-		"instance_id":   instanceID,
-		"workflow_name": workflowName,
-	}
-	if payloadBytes, err := json.Marshal(wfPayload); err == nil {
-		s.sendNotify(ctx, notify.ChannelWorkflowResumable, string(payloadBytes))
-	}
+	s.NotifyWorkflowResumable(ctx, instanceID, workflowName)
 
 	return &ChannelDeliveryResult{
 		InstanceID:   instanceID,

@@ -35,29 +35,35 @@ func AllChannels() []NotifyChannel {
 	}
 }
 
+// The payloads are the JSON objects every runtime sends on these channels
+// (SEMANTICS §1): every runtime listens on the same channels of the same
+// database. A notification is sent after the commit it announces and is
+// only a hint, so a receiver reads just the keys it uses.
+
 // WorkflowNotification is the payload for workflow resumable notifications.
 type WorkflowNotification struct {
-	InstanceID   string `json:"instance_id"`
-	WorkflowName string `json:"workflow_name,omitempty"`
+	InstanceID   string `json:"wf_id"`
+	WorkflowName string `json:"wf_name,omitempty"`
 }
 
-// TimerNotification is the payload for timer expired notifications.
+// TimerNotification is the payload of a timer notification, sent when a
+// timer is registered (the channel's name is older than that use).
 type TimerNotification struct {
-	InstanceID string `json:"instance_id"`
-	TimerID    string `json:"timer_id"`
-	ExpiresAt  string `json:"expires_at,omitempty"`
+	InstanceID string `json:"wf_id"`
+	TimerID    string `json:"timer_id,omitempty"`
+	ExpiresAt  string `json:"expires_at"` // RFC 3339
 }
 
 // ChannelMessageNotification is the payload for channel message notifications.
 type ChannelMessageNotification struct {
-	ChannelName      string `json:"channel_name"`
-	MessageID        int64  `json:"message_id"`
-	TargetInstanceID string `json:"target_instance_id,omitempty"`
+	Channel   string `json:"ch"`
+	MessageID string `json:"msg_id,omitempty"` // channel_messages.message_id
 }
 
 // OutboxNotification is the payload for outbox pending notifications.
 type OutboxNotification struct {
-	EventID string `json:"event_id"`
+	EventID   string `json:"evt_id"`
+	EventType string `json:"evt_type,omitempty"`
 }
 
 // NotificationHandler is a callback function that handles notifications.

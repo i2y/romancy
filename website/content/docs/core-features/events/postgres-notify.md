@@ -43,7 +43,7 @@ app := romancy.NewApp(
 
 ### Notification Channels
 
-Romancy uses four PostgreSQL notification channels:
+Romancy uses four PostgreSQL notification channels. edda and shikibu use the same ones, so on a database they share, a notification from any of them wakes the others too:
 
 | Channel | Event | Purpose |
 |---------|-------|---------|
@@ -57,7 +57,7 @@ Romancy uses four PostgreSQL notification channels:
 1. **Event occurs** - A storage operation triggers a state change
 2. **pg_notify called** - Storage layer sends notification with JSON payload
 3. **Listener receives** - Background listener processes the notification
-4. **Immediate action** - Handler wakes the workflow claim loop or triggers message delivery
+4. **Immediate action** - Handler wakes the workflow claim loop, delivers a channel message to the subscribers waiting for it, or makes the leader's timer loop read the earliest timer again
 
 ```
 Storage Operation     PostgreSQL        Romancy Worker
@@ -74,12 +74,14 @@ Storage Operation     PostgreSQL        Romancy Worker
 
 ## Notification Payloads
 
+Every runtime sends the same payloads (SEMANTICS §9 in [durax-io/schema](https://github.com/durax-io/schema)). A notification is only a hint: a receiver reads the keys it uses and ignores the rest.
+
 ### Workflow Resumable
 
 ```json
 {
-  "instance_id": "wf_abc123",
-  "workflow_name": "order_processing"
+  "wf_id": "wf_abc123",
+  "wf_name": "order_processing"
 }
 ```
 
@@ -87,27 +89,31 @@ Storage Operation     PostgreSQL        Romancy Worker
 
 ```json
 {
-  "instance_id": "wf_abc123",
-  "timer_id": "timer:sleep_1",
+  "wf_id": "wf_abc123",
+  "timer_id": "sleep:1",
   "expires_at": "2025-01-15T10:30:00Z"
 }
 ```
+
+The leader reads the earliest timer again when `expires_at` falls within `WithTimerCheckInterval`. A later timer is read in time anyway.
 
 ### Channel Message
 
 ```json
 {
-  "channel_name": "orders",
-  "message_id": 42,
-  "target_instance_id": "wf_abc123"
+  "ch": "orders",
+  "msg_id": "0b6f0c1e-5d43-4c6b-9f0e-2f6d1b1f7a10"
 }
 ```
+
+`msg_id` is the message's `message_id`. The subscribers waiting on `ch` take what is pending for them, the same way they do after a publish in the same process. The publisher delivers to waiting subscribers itself, so a worker skips this delivery when its message handlers are all busy (`WithMaxConcurrentMessages`).
 
 ### Outbox Pending
 
 ```json
 {
-  "event_id": "evt_123"
+  "evt_id": "evt_123",
+  "evt_type": "order.created"
 }
 ```
 
@@ -121,9 +127,10 @@ LISTEN/NOTIFY is an optimization, not a requirement. Romancy maintains polling-b
 
 | Task | Default Interval | Purpose |
 |------|------------------|---------|
-| Workflow resumption | 1s | Find resumable workflows |
-| Timer check | 1s | Process expired timers |
-| Channel timeout | 5s | Handle timed-out channel waits |
+| Workflow resumption | 1s, backing off while idle | Find resumable workflows |
+| Timer check | at the earliest timer, at least every 10s | Process expired timers |
+| Channel timeout | at the earliest deadline, at least every 5s | Handle timed-out channel waits |
+| Requeue sweep | 60s (`WithStaleLockInterval`) | Resume waits whose message arrived but was not delivered |
 
 When LISTEN/NOTIFY is active, these tasks primarily catch edge cases:
 - Notifications lost during connection issues

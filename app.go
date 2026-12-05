@@ -578,26 +578,49 @@ func (a *App) handleWorkflowResumableNotify(ctx context.Context, channel notify.
 	}
 }
 
-// handleTimerExpiredNotify handles timer expired notifications.
+// handleTimerExpiredNotify handles the notification a process sends when it
+// registers a timer. The leader's timer loop sleeps until the earliest timer
+// it has read, or for its interval; a timer due within the interval may be
+// earlier than that, so the loop reads the earliest timer again. A timer due
+// later is in time for the read after the interval. Off the leader nothing
+// reads the kick.
 func (a *App) handleTimerExpiredNotify(ctx context.Context, channel notify.NotifyChannel, payload string) {
-	// Timer notifications are informational - the timer check loop will pick them up
-	// We just log for debugging
-	slog.Debug("received timer notification", "payload", payload)
+	if n, err := notify.ParseTimerNotification(payload); err == nil {
+		if expiresAt, err := time.Parse(time.RFC3339Nano, n.ExpiresAt); err == nil &&
+			time.Until(expiresAt) > a.config.timerCheckInterval {
+			return
+		}
+	}
+	signalDeadlineLoop(a.timerDeadlineWake)
 }
 
-// handleChannelMessageNotify handles channel message notifications.
+// handleChannelMessageNotify handles the notification a process of any
+// runtime sends when it stores a channel message: the subscribers waiting
+// on the channel take what is pending for them, as after a publish in this
+// process. The publisher delivers to waiting subscribers too, so this is a
+// second chance, and it is skipped when the deliveries this process runs
+// for notifications are at their limit (WithMaxConcurrentMessages).
 func (a *App) handleChannelMessageNotify(ctx context.Context, channel notify.NotifyChannel, payload string) {
 	n, err := notify.ParseChannelMessageNotification(payload)
-	if err != nil {
-		slog.Debug("failed to parse channel message notification", "payload", payload, "error", err)
+	if err != nil || n.Channel == "" {
+		slog.Debug("ignoring channel message notification", "payload", payload, "error", err)
 		return
 	}
-
-	slog.Debug("received channel message notification",
-		"channel_name", n.ChannelName, "message_id", n.MessageID, "target", n.TargetInstanceID)
-
-	// Trigger immediate message delivery
-	go a.wakeWaitingChannelSubscribersForNotify(ctx, n.ChannelName, n.TargetInstanceID)
+	if a.storage == nil || !a.messageSem.TryAcquire(1) {
+		return
+	}
+	wakeCtx, ok := a.beginEventWork()
+	if !ok {
+		// Shutdown has begun: the message stays pending, and the requeue
+		// sweep of a running worker resumes its waiters.
+		a.messageSem.Release(1)
+		return
+	}
+	go func() {
+		defer a.eventWG.Done()
+		defer a.messageSem.Release(1)
+		a.WakeChannelSubscribers(wakeCtx, n.Channel)
+	}()
 }
 
 // handleOutboxPendingNotify handles outbox pending notifications.
@@ -609,62 +632,6 @@ func (a *App) handleOutboxPendingNotify(ctx context.Context, channel notify.Noti
 	case a.outboxWakeEvent <- struct{}{}:
 	default: // Non-blocking
 	}
-}
-
-// wakeWaitingChannelSubscribersForNotify triggers message delivery for waiting subscribers.
-func (a *App) wakeWaitingChannelSubscribersForNotify(ctx context.Context, channelName, targetInstanceID string) {
-	if a.storage == nil {
-		return
-	}
-
-	// If targeted message, only wake the target subscriber
-	if targetInstanceID != "" {
-		a.deliverToWaitingSubscriber(ctx, targetInstanceID, channelName)
-		return
-	}
-
-	// Get waiting subscribers for this channel
-	subs, err := a.storage.GetChannelSubscribersWaiting(ctx, channelName)
-	if err != nil {
-		slog.Debug("error getting waiting subscribers", "channel", channelName, "error", err)
-		return
-	}
-
-	for _, sub := range subs {
-		if ctx.Err() != nil {
-			break
-		}
-		a.deliverToWaitingSubscriber(ctx, sub.InstanceID, channelName)
-	}
-}
-
-// deliverToWaitingSubscriber attempts to deliver messages to a single waiting subscriber.
-func (a *App) deliverToWaitingSubscriber(ctx context.Context, instanceID, channelName string) {
-	if err := a.messageSem.Acquire(ctx, 1); err != nil {
-		return
-	}
-	go func() {
-		defer a.messageSem.Release(1)
-
-		// A check without the lock, to skip the delivery when nothing is
-		// pending; under the lock the delivery picks the message itself.
-		messages, err := a.storage.GetPendingChannelMessagesForInstance(ctx, instanceID, channelName)
-		if err != nil || len(messages) == 0 {
-			return
-		}
-
-		result, err := a.storage.DeliverChannelMessageWithLock(
-			ctx, instanceID, channelName, messages[0],
-			storage.NewLockIdentity(a.config.workerID), a.instanceLockLeaseSeconds())
-		if err != nil {
-			slog.Debug("failed to deliver message from notify", "instance_id", instanceID, "error", err)
-			return
-		}
-		if result != nil {
-			slog.Debug("delivered message from notify",
-				"instance_id", instanceID, "channel", result.Channel, "message_id", result.MessageID)
-		}
-	}()
 }
 
 // addJitter adds random jitter (±25%) to a duration to prevent thundering herd.
